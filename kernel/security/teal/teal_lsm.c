@@ -21,6 +21,7 @@
 #include <linux/jiffies.h>
 #include <linux/string.h>
 #include <linux/sched.h>
+#include <linux/pid.h>
 #include <linux/dcache.h>
 #include <linux/path.h>
 #include <linux/types.h>
@@ -384,6 +385,41 @@ static struct genl_family teal_nl_family = {
 /* tealdのポートID (0は未接続状態) */
 static atomic_t teal_daemon_rx_portid = ATOMIC_INIT(0);
 static atomic_t teal_daemon_tx_portid = ATOMIC_INIT(0);
+static atomic_t teal_daemon_tgid = ATOMIC_INIT(-1);
+
+/*
+ * A numeric TGID can be recycled. Pin the actual struct pid for the
+ * lifetime of each registered daemon connection. The pointer is valid
+ * for lockless LSM readers under RCU; writers use daemon_state_lock.
+ * This is identity hardening only, NOT trusted-domain authentication.
+ */
+struct teal_daemon_owner {
+    struct rcu_head rcu;
+    struct pid *tgid_pid;
+    u64 generation;
+};
+static struct teal_daemon_owner __rcu *teal_current_daemon_owner;
+
+static void teal_daemon_owner_free_rcu(struct rcu_head *rcu)
+{
+    struct teal_daemon_owner *owner =
+        container_of(rcu, struct teal_daemon_owner, rcu);
+
+    put_pid(owner->tgid_pid);
+    kfree(owner);
+}
+
+static bool teal_daemon_is_current_owner(void)
+{
+    struct teal_daemon_owner *owner;
+    bool match;
+
+    rcu_read_lock();
+    owner = rcu_dereference(teal_current_daemon_owner);
+    match = owner && owner->tgid_pid == task_tgid(current);
+    rcu_read_unlock();
+    return match;
+}
 /* 0=RECOVERING/disconnected; 1=READY. Independent of AUDIT/ENFORCE.
  * All 0->1 transitions require authorized DAEMON_READY with matching
  * committed epoch/digest. A disconnect or epoch change closes the gate.
@@ -489,30 +525,48 @@ static void teal_verified_sessions_clear(void)
 }
 
 /*
- * 登録済みtealdのTXソケットから
- * 送信された制御コマンドだけを許可する。
+ * A registered Netlink port ID identifies a socket, not the task using it.
+ * In particular, a socket inherited by fork() or passed with SCM_RIGHTS
+ * keeps its port ID. Reject control commands issued from a different TGID.
+ *
+ * This is a narrow *post-registration* sender-binding check. It does NOT
+ * authenticate RX REGISTER itself: a privileged fake daemon can still
+ * register after a disconnect until the trusted-daemon domain is implemented.
+ *
+ * Called only by Generic Netlink control handlers, never on the LSM fast path.
  */
 static inline int
 teal_nl_check_authorized(const struct genl_info *info)
 {
-    u32 registered_portid;
+    unsigned long flags;
+    u32 registered_rx, registered_tx;
+    int registered_tgid;
+    struct teal_daemon_owner *owner;
+    bool is_owner;
 
     if (!info)
         return -EINVAL;
 
-    /* TEALはinit_netでのみ通信する */
     if (genl_info_net(info) != &init_net)
         return -EPERM;
 
-    registered_portid =
-        (u32)atomic_read(&teal_daemon_tx_portid);
+    /* Snapshot the connection owner atomically with respect to the
+     * REGISTER and NETLINK_URELEASE state transitions.
+     */
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    registered_rx = (u32)atomic_read(&teal_daemon_rx_portid);
+    registered_tx = (u32)atomic_read(&teal_daemon_tx_portid);
+    registered_tgid = atomic_read(&teal_daemon_tgid);
+    owner = rcu_dereference_protected(teal_current_daemon_owner,
+                          lockdep_is_held(&teal_daemon_state_lock));
+    is_owner = owner && owner->tgid_pid == task_tgid(current);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
-    /* TXソケットが未登録 */
-    if (registered_portid == 0)
+    if (!registered_rx || !registered_tx || registered_tgid <= 0)
         return -ENOTCONN;
 
-    /* STEP 3: 送信元PortIDの照合 */
-    if (info->snd_portid != registered_portid)
+    if (info->snd_portid != registered_tx ||
+        current->tgid != registered_tgid || !is_owner)
         return -EPERM;
 
     return 0;
@@ -774,8 +828,6 @@ void teal_get_current_comm(char *buf, size_t len)
 
 }
 EXPORT_SYMBOL(teal_get_current_comm);
-
-static atomic_t teal_daemon_tgid = ATOMIC_INIT(-1);
 
 /* tealdとの同期が成立した現在のPolicy Epoch */
 static atomic_t teal_current_epoch = ATOMIC_INIT(0);
@@ -2393,6 +2445,8 @@ static int teal_nl_recv_register(struct sk_buff *skb,
 {
     unsigned long flags;
     u32 portid, lane, next_epoch = 0;
+    struct teal_daemon_owner *new_owner = NULL, *old_owner = NULL;
+    struct teal_daemon_owner *bound_owner;
     int ret = 0;
 
     if (!info)
@@ -2422,7 +2476,8 @@ static int teal_nl_recv_register(struct sk_buff *skb,
 
         spin_lock_irqsave(&teal_daemon_state_lock, flags);
         if (atomic_read(&teal_daemon_rx_portid) != 0 ||
-            atomic_read(&teal_daemon_tx_portid) != 0)
+            atomic_read(&teal_daemon_tx_portid) != 0 ||
+            rcu_access_pointer(teal_current_daemon_owner))
             ret = -EBUSY;
         spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
@@ -2436,9 +2491,20 @@ static int teal_nl_recv_register(struct sk_buff *skb,
 
         next_epoch = teal_last_epoch + 1;
 
+        /* Allocate before destructive session reset: allocation failure
+         * must not disturb an existing committed Guard or epoch.
+         */
+        new_owner = kzalloc(sizeof(*new_owner), GFP_KERNEL);
+        if (!new_owner) {
+            ret = -ENOMEM;
+            goto out_ticket_unlock;
+        }
+        new_owner->tgid_pid = get_pid(task_tgid(current));
+
         /* Staged updates belong to the prior daemon generation only. */
         teal_guard_discard_staging();
-        atomic64_inc(&teal_guard_daemon_generation);
+        new_owner->generation =
+            atomic64_inc_return(&teal_guard_daemon_generation);
         /* 旧teald接続のセッション台帳も破棄（新規PAM通知で再登録）。 */
         teal_verified_sessions_clear();
         /* Close READY before invalidating the old Epoch and tickets. */
@@ -2450,6 +2516,8 @@ static int teal_nl_recv_register(struct sk_buff *skb,
         spin_lock_irqsave(&teal_daemon_state_lock, flags);
         atomic_set(&teal_daemon_tgid, current->tgid);
         atomic_set(&teal_daemon_rx_portid, portid);
+        rcu_assign_pointer(teal_current_daemon_owner, new_owner);
+        new_owner = NULL; /* ownership transferred to registered state */
         spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
 out_ticket_unlock:
@@ -2467,6 +2535,9 @@ out_ticket_unlock:
                 atomic_set(&teal_daemon_rx_portid, 0);
                 atomic_set(&teal_daemon_tx_portid, 0);
                 atomic_set(&teal_daemon_tgid, 0);
+                old_owner = rcu_dereference_protected(teal_current_daemon_owner,
+                           lockdep_is_held(&teal_daemon_state_lock));
+                RCU_INIT_POINTER(teal_current_daemon_owner, NULL);
                 atomic_set(&teal_current_epoch, 0);
                 atomic_set(&teal_daemon_ready, 0);
             }
@@ -2481,12 +2552,16 @@ out_ticket_unlock:
 
         /* TX REGISTER: 既存RXセッションへの参加 */
         spin_lock_irqsave(&teal_daemon_state_lock, flags);
+        bound_owner = rcu_dereference_protected(teal_current_daemon_owner,
+                           lockdep_is_held(&teal_daemon_state_lock));
 
         if (atomic_read(&teal_daemon_rx_portid) == 0) {
             ret = -ENOTCONN;
         } else if (atomic_read(&teal_daemon_tx_portid) != 0) {
             ret = -EBUSY;
-        } else if (atomic_read(&teal_daemon_tgid) != current->tgid) {
+        } else if (atomic_read(&teal_daemon_tgid) != current->tgid ||
+                   !bound_owner ||
+                   bound_owner->tgid_pid != task_tgid(current)) {
             ret = -EPERM;
         } else if ((u32)atomic_read(&teal_daemon_rx_portid) == portid) {
             ret = -EINVAL;
@@ -2512,6 +2587,12 @@ out_ticket_unlock:
 
 out_lifecycle_unlock:
     mutex_unlock(&teal_daemon_lifecycle_mutex);
+    if (new_owner) {
+        put_pid(new_owner->tgid_pid);
+        kfree(new_owner);
+    }
+    if (old_owner)
+        call_rcu(&old_owner->rcu, teal_daemon_owner_free_rcu);
     return ret;
 }
 
@@ -2522,6 +2603,7 @@ static int teal_nl_notifier(struct notifier_block *nb,
     struct netlink_notify *n = _ptr;
     unsigned long flags;
     bool disconnected = false;
+    struct teal_daemon_owner *old_owner = NULL;
 
     if (event != NETLINK_URELEASE || !n ||
         n->protocol != NETLINK_GENERIC || n->net != &init_net)
@@ -2537,6 +2619,9 @@ static int teal_nl_notifier(struct notifier_block *nb,
         atomic_set(&teal_daemon_rx_portid, 0);
         atomic_set(&teal_daemon_tx_portid, 0);
         atomic_set(&teal_daemon_tgid, 0);
+        old_owner = rcu_dereference_protected(teal_current_daemon_owner,
+                           lockdep_is_held(&teal_daemon_state_lock));
+        RCU_INIT_POINTER(teal_current_daemon_owner, NULL);
 
         /* Fast-path tickets and normal decision service are both disabled. */
         atomic_set(&teal_daemon_ready, 0);
@@ -2548,6 +2633,8 @@ static int teal_nl_notifier(struct notifier_block *nb,
 
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
+    if (old_owner)
+        call_rcu(&old_owner->rcu, teal_daemon_owner_free_rcu);
     if (disconnected) {
         pr_info("TEAL: teald portid=%u disconnected\n", n->portid);
         schedule_work(&teal_daemon_disconnect_work);
@@ -3122,8 +3209,7 @@ static inline void teal_disable_once(const char *why)
 
 static inline bool teal_should_bypass_current(void)
 {
-    int dtgid = atomic_read(&teal_daemon_tgid);
-    if (dtgid > 0 && (int)current->tgid == dtgid)
+    if (teal_daemon_is_current_owner())
         return true;
     if (current->flags & PF_KTHREAD)
         return true;
@@ -4546,6 +4632,18 @@ static void __exit teal_exit(void)
     // 2. Netlink 通知の解除
     netlink_unregister_notifier(&teal_nl_nb);
     cancel_work_sync(&teal_daemon_disconnect_work);
+    {
+        struct teal_daemon_owner *old_owner;
+        unsigned long flags;
+
+        spin_lock_irqsave(&teal_daemon_state_lock, flags);
+        old_owner = rcu_dereference_protected(teal_current_daemon_owner,
+                           lockdep_is_held(&teal_daemon_state_lock));
+        RCU_INIT_POINTER(teal_current_daemon_owner, NULL);
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+        if (old_owner)
+            call_rcu(&old_owner->rcu, teal_daemon_owner_free_rcu);
+    }
 
     cancel_delayed_work_sync(&teal_gc_work);
     

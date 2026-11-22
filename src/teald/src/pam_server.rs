@@ -92,6 +92,60 @@ fn is_authorized_pam_peer(uid: u32) -> bool {
     uid == 0
 }
 
+// Snapshot the kernel-maintained audit identity of the *connecting process*.
+// This is a consistency check, not proof that pam_teal.so was invoked.
+// SO_PEERCRED pins credentials at connect time, but /proc/<pid> does not
+// preserve process identity if that task has exited; fail closed if unavailable.
+#[derive(Debug, Clone, Copy)]
+struct PamPeerAuditIdentity {
+    pid: i32,
+    session_id: u32,
+    loginuid: u32,
+}
+
+fn read_proc_audit_id(pid: i32, name: &str) -> io::Result<u32> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/{name}"))?;
+    let value = raw.trim().parse::<u32>().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid proc audit identity")
+    })?;
+    if value == u32::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unset proc audit identity",
+        ));
+    }
+    Ok(value)
+}
+
+fn read_pam_peer_audit_identity(pid: i32) -> io::Result<PamPeerAuditIdentity> {
+    if pid <= 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid peer PID"));
+    }
+    Ok(PamPeerAuditIdentity {
+        pid,
+        session_id: read_proc_audit_id(pid, "sessionid")?,
+        loginuid: read_proc_audit_id(pid, "loginuid")?,
+    })
+}
+
+fn verify_pam_event_peer(
+    event: &PamLoginNotification,
+    peer: PamPeerAuditIdentity,
+) -> io::Result<()> {
+    if event.audit_session_id != Some(peer.session_id)
+        || event.loginuid != Some(peer.loginuid)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "PAM audit identity mismatch (peer pid={}, sid={}, auid={})",
+                peer.pid, peer.session_id, peer.loginuid
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// PAM イベントの受信を開始する。失敗した場合は受信を開始しない。
 /// 既存の呼び出し側との互換性のため、戻り値は () のままとする。
 pub async fn start_pam_listener() {
@@ -220,6 +274,27 @@ async fn handle_pam_connection(stream: UnixStream) {
         return;
     }
 
+    // Capture the peer's actual kernel audit identity before waiting for input.
+    // A sender cannot substitute an arbitrary sid/loginuid in its JSON payload.
+    let Some(pid) = cred.pid() else {
+        eprintln!("[SECURITY] teald-PAM: root peer has no PID");
+        return;
+    };
+    let pid: i32 = match pid.try_into() {
+        Ok(pid) => pid,
+        Err(_) => {
+            eprintln!("[SECURITY] teald-PAM: peer PID out of range");
+            return;
+        }
+    };
+    let peer = match read_pam_peer_audit_identity(pid) {
+        Ok(peer) => peer,
+        Err(err) => {
+            eprintln!("[SECURITY] teald-PAM: cannot establish peer audit identity pid={pid}: {err}");
+            return;
+        }
+    };
+
     let bytes = match read_pam_payload(stream).await {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -229,7 +304,20 @@ async fn handle_pam_connection(stream: UnixStream) {
     };
 
     match serde_json::from_slice::<PamLoginNotification>(&bytes) {
-        Ok(event) => process_pam_event(event).await,
+        Ok(event) => {
+            if let Err(err) = verify_pam_event_peer(&event, peer) {
+                eprintln!("[SECURITY] teald-PAM: rejecting forged notification: {err}");
+                return;
+            }
+            eprintln!(
+                "[TEAL-AUDIT] PAM_PEER action={} peer_pid={} sid={:?} loginuid={:?}",
+                event.action,
+                cred.pid().unwrap_or(0),
+                event.audit_session_id,
+                event.loginuid
+            );
+            process_pam_event(event).await;
+        },
         Err(err) => {
             // 受信した本文そのものはログへ出さない。
             eprintln!(
@@ -369,6 +457,32 @@ mod tests {
     use super::*;
     use crate::state::{init_state, APP_STATE};
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn pam_peer_audit_identity_must_match_notification() {
+        let peer = PamPeerAuditIdentity {
+            pid: 123,
+            session_id: 42,
+            loginuid: 1000,
+        };
+        let mut event = PamLoginNotification {
+            action: "login".into(),
+            uid: 1000,
+            session_tty: "ssh".into(),
+            audit_session_id: Some(42),
+            loginuid: Some(1000),
+            source_ip: None,
+            auth_method: None,
+        };
+        assert!(verify_pam_event_peer(&event, peer).is_ok());
+        event.audit_session_id = Some(43);
+        assert!(verify_pam_event_peer(&event, peer).is_err());
+        event.audit_session_id = Some(42);
+        event.loginuid = Some(0);
+        assert!(verify_pam_event_peer(&event, peer).is_err());
+        event.loginuid = None;
+        assert!(verify_pam_event_peer(&event, peer).is_err());
+    }
 
     #[test]
     fn pam_peer_uid_policy() {

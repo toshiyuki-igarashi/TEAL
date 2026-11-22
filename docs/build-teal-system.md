@@ -33,8 +33,29 @@ First, install the necessary build tools (excluding Rust):
 ```bash
 sudo apt update
 sudo apt install -y \
-  build-essential bc bison flex libssl-dev libelf-dev dwarves \
-  clang-17 llvm-17 lld-17 curl wget git
+    build-essential \
+    bc \
+    bison \
+    flex \
+    libssl-dev \
+    libelf-dev \
+    libncurses-dev \
+    dwarves \
+    clang-17 \
+    llvm-17 \
+    lld-17 \
+    libclang-17-dev \
+    curl \
+    wget \
+    git \
+    xz-utils \
+    rsync \
+    cpio \
+    jq \
+    ripgrep \
+    pkg-config \
+    libtss2-dev \
+    libpam0g-dev
 ```
 
 Next, install rustup via the official installer to manage the Rust toolchain. When prompted, choose "1) Proceed with installation (default)".
@@ -135,6 +156,42 @@ Within the `menuconfig` interface (you can press the `/` key to search for speci
 2. Verify that **`Enable different security models`** (or direct `CONFIG_SECURITY` related entries) is enabled.
 3. Locate **`Security hooks for pathname based access control`** (which corresponds to `CONFIG_SECURITY_PATH`) and enable it by ensuring it is marked as `[*]` or `<*>`.
 
+#### TPM 2.0 Support (Required for TPM-Based TEAL Experiments)
+
+TPM support is **optional for the basic TEAL LSM build**, but **required** for experiments involving TPM PCRs, sealing, and the planned Trusted Process bootstrap. The following configuration was tested on Ubuntu 24.04.5 LTS with the custom Linux 6.8.12 kernel and a QEMU/KVM guest using an emulated TPM 2.0 CRB device.
+
+**Kernel configuration**
+
+Under `make LLVM=-17 O=../kernel_build_v6.8 menuconfig`, navigate to **Device Drivers → Character devices → TPM Hardware Support**, and enable the following options as built-ins (`y`):
+
+| Kconfig option | Setting | Purpose |
+| --- | --- | --- |
+| `CONFIG_TCG_TPM` | `y` | TPM subsystem; required |
+| `CONFIG_TCG_CRB` | `y` | TPM 2.0 Command Response Buffer driver; required for the `tpm-crb` VM device |
+| `CONFIG_TCG_TIS` | `y` | TPM FIFO/TIS driver; optional for the present CRB VM, useful for compatibility |
+| `CONFIG_TCG_TIS_CORE` | `y` | Core TIS support, automatically selected by `CONFIG_TCG_TIS` |
+| `CONFIG_HW_RANDOM_TPM` | `y` | TPM hardware-random interface; optional |
+
+The verified build also used `CONFIG_ACPI=y` and `CONFIG_HW_RANDOM=y`, required for the corresponding CRB/random options. Only `CONFIG_TCG_TPM=y` and `CONFIG_TCG_CRB=y` are essential for the current CRB-based guest configuration.
+
+To configure the external build directory without navigating `menuconfig`:
+
+```bash
+cd ~/linux-6.8.12
+./scripts/config --file ../kernel_build_v6.8/.config --enable TCG_TPM
+./scripts/config --file ../kernel_build_v6.8/.config --enable TCG_CRB
+./scripts/config --file ../kernel_build_v6.8/.config --enable TCG_TIS
+./scripts/config --file ../kernel_build_v6.8/.config --enable HW_RANDOM_TPM
+make LLVM=-17 O=../kernel_build_v6.8 olddefconfig
+
+grep -E '^CONFIG_(ACPI|HW_RANDOM|TCG_TPM|TCG_CRB|TCG_TIS|TCG_TIS_CORE|HW_RANDOM_TPM)=' \
+    ../kernel_build_v6.8/.config
+```
+
+> **Build-directory note:** All changes must target `../kernel_build_v6.8/.config`, because this guide builds the kernel with `O=../kernel_build_v6.8`. Changing only the source tree's `.config` has no effect on this external build.
+
+For QEMU/KVM development guests, see **Appendix G: QEMU/KVM and libvirt guest configuration (development VM only)** for virtual TPM setup and verification.
+
 ### Optional: Enable Lock Debugging (Development Only)
 
 When building a kernel for TEAL development and debugging, enable lock dependency checking to detect potential deadlocks, incorrect lock ordering, and other locking issues.
@@ -176,9 +233,6 @@ sudo update-grub
 
 ```bash
 cd ~/TEAL/src
-
-sudo apt update
-sudo apt install pkg-config libtss2-dev  libpam0g-dev
 
 rustup update
 cargo build --release
@@ -920,3 +974,36 @@ If TEAL fails to start or the system becomes unstable, follow these steps:
    Hard reboot the machine, hold `Shift` or `Esc` to access the GRUB menu, and select your original stock Ubuntu kernel (e.g., 6.8.0-xx-generic) to recover the system.
 3. **Module Loading Issues:**
    Run `dmesg | grep -i teal` to check for kernel-level initialization errors, LSM registration failures, or Fast Path cache allocation issues.
+
+#### G. QEMU/KVM and libvirt guest configuration (development VM only)
+
+On the **host**, install `swtpm`, `swtpm-tools`, and `libtpms0`. In virt-manager, shut the guest down completely, then select **Add Hardware → TPM** with **Type: Emulated**, **Model: CRB**, and **Version: 2.0**. The VM can retain its existing BIOS firmware for basic TPM API tests; converting an existing BIOS installation to UEFI is not required for these tests.
+
+The expected libvirt definition is:
+
+```xml
+<tpm model='tpm-crb'>
+  <backend type='emulator' version='2.0'/>
+</tpm>
+```
+
+Verify it on the host (substitute your VM name if different):
+
+```bash
+virsh -c qemu:///system dumpxml --inactive ubuntu24.04 | grep -A 4 '<tpm'
+```
+
+Boot the rebuilt kernel in the **guest**, then verify TPM device availability and TPM 2.0 capabilities:
+
+```bash
+uname -r
+ls -l /dev/tpm*             # Expect /dev/tpm0 and /dev/tpmrm0
+sudo dmesg | grep -iE 'tpm|crb'
+sudo apt install tpm2-tools
+sudo tpm2_getcap properties-fixed
+sudo tpm2_pcrread sha256:0,2,4,7
+```
+
+**Verified development result (2026-11-21):** The Linux 6.8.12 guest exposed `/dev/tpm0` and `/dev/tpmrm0`; `tpm2_getcap properties-fixed` reported TPM family `2.0` (IBM software TPM), and `tpm2_pcrread sha256:0,2,4,7` successfully returned PCR values. These are device-functionality tests, not a claim that the kernel or TEAL binaries have been authenticated.
+
+**Security boundary and future work:** A software TPM is suitable for functional tests but does not defend against a malicious VM host. PCR values alone do not prove the booted kernel is trusted: they must be checked against an authenticated measurement chain and trusted reference values. This BIOS-based development guest does not thereby acquire UEFI Secure Boot, measured UKI, kernel lockdown, or IMA appraisal. Establishing verified/measured boot and safely binding its result to TEAL's one-time Trusted Process admission remains separate implementation work. Do not treat successful `tpm2_pcrread` as authorization to seal the Trusted listener registry or enable network access.
