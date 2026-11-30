@@ -8,8 +8,13 @@ use blst::min_pk::{PublicKey, Signature};
 use blst::BLST_ERROR;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
@@ -101,6 +106,7 @@ async fn handle_admin_connection(
         // committed digest without exposing a new kernel command.
         "GUARD_VERIFY" => handle_guard_verify(&cmd, uid, nl_tx).await,
         "LIST" => handle_list(&cmd, uid).await,
+        "STAGE_INIT" => handle_stage_init(&cmd, uid).await,
         "REGISTER" => handle_register(&cmd, uid).await,
         "TICKET" => handle_ticket(&cmd, uid, nl_tx).await,
         "APPROVE" => handle_approve(&cmd, uid, nl_tx).await,
@@ -136,6 +142,366 @@ async fn handle_admin_connection(
 
     let _ = stream.write_all(response.as_bytes()).await;
     event
+}
+
+// --- Privileged staging initialization (no MPA; policy-update authorization) ---
+
+const STAGE_REVIEW_GROUP: &str = "teal-review";
+
+fn parse_stage_init(cmd: &str) -> Result<bool, &'static str> {
+    match cmd {
+        "STAGE_INIT" => Ok(false),
+        "STAGE_INIT FORCE" => Ok(true),
+        _ => Err("usage: STAGE_INIT [FORCE]"),
+    }
+}
+
+fn authorize_stage_init(
+    uid: u32,
+    control: Option<&CompiledMgmtControl>,
+) -> Result<(), &'static str> {
+    let control = control.ok_or("POLICY_UPDATE control is not configured")?;
+    if !control.initiator_uids.contains(&uid) {
+        return Err("STAGE_INIT not permitted for this UID");
+    }
+    // Deliberately do not evaluate control.mpa here. That policy applies to
+    // activation (POLICY_UPDATE), not to preparation (STAGE_INIT).
+    Ok(())
+}
+
+async fn handle_stage_init(cmd: &str, uid: u32) -> (String, Option<InternalEvent>) {
+    let force = match parse_stage_init(cmd) {
+        Ok(force) => force,
+        Err(err) => return (format!("ERR {err}\n"), None),
+    };
+    // Take the lifecycle lock so that STAGE_INIT cannot race the policy
+    // directory switch or creation of a pending POLICY_UPDATE request.
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+    let mgmt = management();
+    if let Err(reason) = authorize_stage_init(uid, mgmt.controls.policy_update.as_ref()) {
+        return (format!("ERR {reason}\n"), None);
+    }
+    if MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire) {
+        return ("ERR management finalization in progress\n".into(), None);
+    }
+    let epoch = policy_snapshot().epoch;
+    {
+        let state = app_state().lock().await;
+        if state.slow.pending_ctl.is_some() {
+            return (
+                "ERR management command pending; stage-init refused\n".into(),
+                None,
+            );
+        }
+    }
+    let result = tokio::task::spawn_blocking(move || prepare_staging_directory(uid, force)).await;
+    let reply = match result {
+        Ok(Ok(count)) if policy_snapshot().epoch == epoch => {
+            eprintln!(
+                "{}[AUDIT] STAGE_INIT uid={uid} force={force} files={count}",
+                ktime_prefix()
+            );
+            format!("OK staged {count} files\n")
+        }
+        Ok(Ok(_)) => "ERR policy epoch changed during STAGE_INIT\n".into(),
+        Ok(Err(e)) => {
+            eprintln!(
+                "{}[AUDIT] STAGE_INIT denied uid={uid} reason={e}",
+                ktime_prefix()
+            );
+            format!("ERR STAGE_INIT: {e}\n")
+        }
+        Err(e) => format!("ERR STAGE_INIT worker: {e}\n"),
+    };
+    (reply, None)
+}
+
+/// Linux flock(2) accepts an O_RDONLY descriptor with LOCK_EX. The same lock
+/// inode is used by diff (LOCK_SH) and by this privileged staging operation.
+fn staging_exclusive_lock() -> Result<File, String> {
+    let meta = fs::symlink_metadata(crate::bundle::STAGE_LOCK_PATH)
+        .map_err(|e| format!("stat staging lock: {e}"))?;
+    if !meta.file_type().is_file() || meta.uid() != 0 {
+        return Err("unsafe staging lock (must be a root-owned regular file)".into());
+    }
+    if (meta.mode() & 0o7777) != 0o644 || meta.nlink() != 1 {
+        return Err("unsafe staging lock permissions/link count".into());
+    }
+    let lock = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(crate::bundle::STAGE_LOCK_PATH)
+        .map_err(|e| format!("open staging lock: {e}"))?;
+    let opened = lock
+        .metadata()
+        .map_err(|e| format!("fstat staging lock: {e}"))?;
+    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err("staging lock inode changed during open".into());
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!("lock staging: {}", std::io::Error::last_os_error()));
+    }
+    Ok(lock)
+}
+
+fn group_id(name: &str) -> Result<u32, String> {
+    let name = CString::new(name).map_err(|e| e.to_string())?;
+    let ptr = unsafe { libc::getgrnam(name.as_ptr()) };
+    if ptr.is_null() {
+        return Err("required review group does not exist".into());
+    }
+    Ok(unsafe { (*ptr).gr_gid })
+}
+
+fn set_owner(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } != 0 {
+        return Err(format!(
+            "chown {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn set_acl(path: &Path, args: &[String]) -> Result<(), String> {
+    let status = Command::new("/usr/bin/setfacl")
+        .args(args)
+        .arg("--")
+        .arg(path)
+        .status()
+        .map_err(|e| format!("setfacl {}: {e}", path.display()))?;
+    if !status.success() {
+        return Err(format!("setfacl {} exited {status}", path.display()));
+    }
+    Ok(())
+}
+
+/// Reject non-regular objects. Never follow symlinks in either policy tree.
+fn copy_policy_tree(src: &Path, dst: &Path, root: bool) -> Result<usize, String> {
+    let mut count = 0;
+    for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let label = name.to_string_lossy();
+        if label.starts_with('.') || (root && label == "new") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let kind = fs::symlink_metadata(&from)
+            .map_err(|e| e.to_string())?
+            .file_type();
+        if kind.is_dir() {
+            fs::create_dir(&to).map_err(|e| format!("mkdir {}: {e}", to.display()))?;
+            count += copy_policy_tree(&from, &to, false)?;
+        } else if kind.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("copy {}: {e}", from.display()))?;
+            count += 1;
+        } else {
+            return Err(format!(
+                "refusing symlink/special policy entry {}",
+                from.display()
+            ));
+        }
+    }
+    Ok(count)
+}
+
+fn walk_regular_tree<F>(dir: &Path, visitor: &mut F) -> Result<(), String>
+where
+    F: FnMut(&Path, bool) -> Result<(), String>,
+{
+    let kind = fs::symlink_metadata(dir)
+        .map_err(|e| e.to_string())?
+        .file_type();
+    if !kind.is_dir() {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|e| e.to_string())?
+            .file_type();
+        if kind.is_dir() {
+            walk_regular_tree(&path, visitor)?;
+        } else if kind.is_file() {
+            visitor(&path, false)?;
+        } else {
+            return Err(format!("unsafe policy entry: {}", path.display()));
+        }
+    }
+    visitor(dir, true)
+}
+
+fn configure_editable_stage(dir: &Path, editor_uid: u32) -> Result<(), String> {
+    let review_gid = group_id(STAGE_REVIEW_GROUP)?;
+    walk_regular_tree(dir, &mut |path, is_dir| {
+        set_owner(path, editor_uid, review_gid)?;
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(if is_dir { 0o2750 } else { 0o640 }),
+        )
+        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+
+        // --set replaces inherited ACL entries. An explicit mask avoids
+        // setfacl's automatic mask recalculation reintroducing execute bits.
+        // The default ACL applies to newly created children, not to this dir.
+        let acl = if is_dir {
+            format!(
+                "u::rwx,g::r-x,g:{STAGE_REVIEW_GROUP}:r-x,m::r-x,o::---,\
+                 d:u::rwx,d:g::r-x,d:g:{STAGE_REVIEW_GROUP}:r-x,d:m::r-x,d:o::---"
+            )
+        } else {
+            format!("u::rw-,g::r--,g:{STAGE_REVIEW_GROUP}:r--,m::r--,o::---")
+        };
+        set_acl(path, &["--set".into(), acl])?;
+        Ok(())
+    })
+}
+
+/// After rename, /etc/teal.d must NEVER remain owned by the editor.
+/// Preserve read-only access for the reviewer group and policy_update initiators.
+fn secure_active_tree(dir: &Path, editor_uid: u32, active_gid: u32) -> Result<(), String> {
+    walk_regular_tree(dir, &mut |path, is_dir| {
+        set_owner(path, 0, active_gid)?;
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(if is_dir { 0o750 } else { 0o640 }),
+        )
+        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+
+        // Explicit access/default masks and a complete replacement prevent
+        // stale inherited ACL entries from granting write/execute access.
+        let acl = if is_dir {
+            format!(
+                "u::rwx,u:{editor_uid}:r-x,g::r-x,g:{STAGE_REVIEW_GROUP}:r-x,m::r-x,o::---,\
+                 d:u::rwx,d:u:{editor_uid}:r-x,d:g::r-x,\
+                 d:g:{STAGE_REVIEW_GROUP}:r-x,d:m::r-x,d:o::---"
+            )
+        } else {
+            format!("u::rw-,u:{editor_uid}:r--,g::r--,g:{STAGE_REVIEW_GROUP}:r--,m::r--,o::---")
+        };
+        set_acl(path, &["--set".into(), acl])?;
+        Ok(())
+    })
+}
+
+fn prepare_staging_directory(uid: u32, force: bool) -> Result<usize, String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("teald must run as root".into());
+    }
+    let _lock = staging_exclusive_lock()?;
+    let base = Path::new(DEFAULT_TEAL_DIR);
+    let stage = Path::new(STAGE_TEAL_DIR);
+    let base_meta = fs::symlink_metadata(base).map_err(|e| e.to_string())?;
+    if !base_meta.is_dir() || base_meta.uid() != 0 || (base_meta.mode() & 0o022) != 0 {
+        return Err("unsafe active policy directory ownership/mode".into());
+    }
+    let previous = match fs::symlink_metadata(stage) {
+        Ok(meta) if meta.is_dir() => Some(meta),
+        Ok(_) => return Err("staging path is not a directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(_) = previous {
+        if !force
+            && fs::read_dir(stage)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+        {
+            return Err("staging already contains files (use --force)".into());
+        }
+    }
+    let tmp = base.join(format!(".stage-init-{}", Uuid::new_v4()));
+    fs::create_dir(&tmp).map_err(|e| format!("create temp staging: {e}"))?;
+    let build = (|| {
+        let count = copy_policy_tree(base, &tmp, true)?;
+        configure_editable_stage(&tmp, uid)?;
+        Ok::<_, String>(count)
+    })();
+    let count = match build {
+        Ok(count) => count,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+    let old = base.join(format!(".stage-old-{}", Uuid::new_v4()));
+    if previous.is_some() {
+        if let Err(e) = fs::rename(stage, &old) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!("move old staging: {e}"));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, stage) {
+        if previous.is_some() && fs::rename(&old, stage).is_err() {
+            eprintln!("[CRITICAL] STAGE_INIT rollback failed; stopping teald");
+            std::process::exit(1);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("activate staging: {e}"));
+    }
+    if previous.is_some() {
+        // Failed cleanup does not damage the newly installed staging tree.
+        if let Err(e) = fs::remove_dir_all(old) {
+            eprintln!("[WARN] STAGE_INIT old staging cleanup: {e}");
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod stage_init_tests {
+    use super::*;
+    #[test]
+    fn stage_init_parser_is_strict() {
+        assert_eq!(parse_stage_init("STAGE_INIT"), Ok(false));
+        assert_eq!(parse_stage_init("STAGE_INIT FORCE"), Ok(true));
+        for bad in [
+            "STAGE_INIT force",
+            "STAGE_INIT FORCE EXTRA",
+            "STAGE_INIT ",
+            "STAGE_INIT\nFORCE",
+        ] {
+            assert!(parse_stage_init(bad).is_err());
+        }
+    }
+    #[test]
+    fn stage_init_reuses_initiator_roles_not_mpa() {
+        let mut ctl = CompiledMgmtControl {
+            description: None,
+            initiator_uids: HashSet::from([1003]),
+            mpa: CompiledMgmtMpa::Enabled(CompiledMgmtMpaEnabled {
+                threshold: 1,
+                approver_roles: HashSet::from(["security_officer".into()]),
+                timeout_minutes: 30,
+            }),
+        };
+        assert!(authorize_stage_init(1003, Some(&ctl)).is_ok());
+        assert!(authorize_stage_init(1000, Some(&ctl)).is_err());
+        assert!(authorize_stage_init(0, Some(&ctl)).is_err());
+        assert!(authorize_stage_init(1003, None).is_err());
+        ctl.mpa = CompiledMgmtMpa::Disabled;
+        assert!(authorize_stage_init(1003, Some(&ctl)).is_ok());
+    }
+    #[test]
+    fn copy_policy_tree_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        fs::write(input.path().join("policy.json"), "{}").unwrap();
+        assert_eq!(
+            copy_policy_tree(input.path(), output.path(), true).unwrap(),
+            1
+        );
+        symlink("/etc/passwd", input.path().join("bad.json")).unwrap();
+        assert!(copy_policy_tree(input.path(), output.path(), true).is_err());
+    }
 }
 
 // --- Read-only notification administration ---
@@ -870,9 +1236,10 @@ async fn handle_list(_cmd: &str, _uid: u32) -> (String, Option<InternalEvent>) {
         };
 
         s.push_str(&format!(
-            "ID: {} | audit_id: {} | UID: {} | Status: {} | MPA: {}/{} | Roles: {:?} | timeout_minutes: {}\n",
+            "ID: {} | audit_id: {} | target_hash: {} | UID: {} | Status: {} | MPA: {}/{} | Roles: {:?} | timeout_minutes: {}\n",
             label,
             ctl.audit_id,
+            if ctl.kind == MgmtCtlKind::PolicyUpdate { ctl.target_hash.as_str() } else { "-" },
             ctl.initiator_uid,
             ctl.mpa_state.is_fulfilled(),
             ctl.mpa_state.approvals.len(),
@@ -986,6 +1353,13 @@ async fn handle_signed_decision(
     apply_decision(kind, args, nl_tx).await
 }
 
+fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn parse_args(cmd: &str, kind: DecisionKind, uid: u32) -> Result<SignedCmdArgs, String> {
     let mut it = cmd.split_whitespace();
 
@@ -1011,6 +1385,20 @@ fn parse_args(cmd: &str, kind: DecisionKind, uid: u32) -> Result<SignedCmdArgs, 
         None
     };
 
+    let is_policy_approval =
+        matches!(kind, DecisionKind::Approve) && id.eq_ignore_ascii_case("POLICY_UPDATE");
+    let staged_hash = if is_policy_approval {
+        let hash = it.next().ok_or("ERR missing staged_hash\n")?;
+        if !is_valid_sha256_hex(hash) {
+            return Err(
+                "ERR invalid staged_hash: expected 64 lowercase hex characters\n".to_string(),
+            );
+        }
+        Some(hash.to_owned())
+    } else {
+        None
+    };
+
     let sig_hex = it.next().ok_or("ERR missing signature\n")?.to_string();
 
     if it.next().is_some() {
@@ -1023,6 +1411,7 @@ fn parse_args(cmd: &str, kind: DecisionKind, uid: u32) -> Result<SignedCmdArgs, 
         account: String::new(),
         sig_hex,
         audit_id,
+        staged_hash,
     })
 }
 
@@ -1059,7 +1448,21 @@ fn decision_message(kind: DecisionKind, args: &SignedCmdArgs) -> Result<String, 
     if matches!(kind, DecisionKind::Approve | DecisionKind::Deny) && is_mgmt_id(&args.id) {
         let audit_id = args.audit_id.as_deref().ok_or("Missing audit_id")?;
 
-        Ok(format!("{}:{}:{}", kind.as_str(), args.id, audit_id))
+        if matches!(kind, DecisionKind::Approve) && args.id.eq_ignore_ascii_case("POLICY_UPDATE") {
+            let hash = args.staged_hash.as_deref().ok_or("Missing staged_hash")?;
+            if !is_valid_sha256_hex(hash) {
+                return Err("Invalid staged_hash".to_string());
+            }
+            Ok(format!(
+                "{}:{}:{}:{}",
+                kind.as_str(),
+                args.id,
+                audit_id,
+                hash
+            ))
+        } else {
+            Ok(format!("{}:{}:{}", kind.as_str(), args.id, audit_id))
+        }
     } else {
         Ok(format!("{}:{}", kind.as_str(), args.id))
     }
@@ -1148,6 +1551,16 @@ async fn apply_decision(
     }
 }
 
+// Prevent new pending management requests during an MPA finalization.
+static MGMT_APPROVAL_EXECUTING: AtomicBool = AtomicBool::new(false);
+
+struct MgmtApprovalExecution;
+impl Drop for MgmtApprovalExecution {
+    fn drop(&mut self) {
+        MGMT_APPROVAL_EXECUTING.store(false, Ordering::Release);
+    }
+}
+
 enum ApprovalResult {
     Pending,
     CtlReady(Box<MgmtPendingCtl>),
@@ -1170,7 +1583,16 @@ async fn process_approval(
         }
 
         ApprovalResult::CtlReady(pending_ctl) => {
-            finalize_ctl_approval(*pending_ctl, nl_tx).await.map(Some)
+            let _execution = MgmtApprovalExecution;
+            let result = finalize_ctl_approval(*pending_ctl.clone(), nl_tx).await;
+            if let Err(ref error) = result {
+                eprintln!(
+                    "{}[AUDIT] management finalization FAILED kind={} audit_id={} target_hash={} error={}",
+                    ktime_prefix(), pending_ctl.kind.as_str(), pending_ctl.audit_id,
+                    pending_ctl.target_hash, error,
+                );
+            }
+            result.map(Some)
         }
 
         ApprovalResult::DraftReady => Ok(finalize_draft_approval(&args.id).await),
@@ -1220,6 +1642,20 @@ async fn process_approve_draft(args: &SignedCmdArgs) -> Result<bool, String> {
     check_fully_approved(args, &mut pending.mpa_state, expected_epoch)
 }
 
+fn validate_management_approval_hash(
+    pending: &MgmtPendingCtl,
+    args: &SignedCmdArgs,
+) -> Result<(), String> {
+    if pending.kind == MgmtCtlKind::PolicyUpdate {
+        if args.staged_hash.as_deref() != Some(pending.target_hash.as_str()) {
+            return Err("POLICY_UPDATE staged_hash does not match pending target_hash".to_string());
+        }
+    } else if args.staged_hash.is_some() {
+        return Err("staged_hash is only valid for POLICY_UPDATE".to_string());
+    }
+    Ok(())
+}
+
 async fn process_approve_ctl(args: &SignedCmdArgs) -> Result<Option<MgmtPendingCtl>, String> {
     let mut st = app_state().lock().await;
 
@@ -1237,13 +1673,19 @@ async fn process_approve_ctl(args: &SignedCmdArgs) -> Result<Option<MgmtPendingC
         return Err("Management audit_id mismatch".to_string());
     }
 
+    // Reject mismatched hashes before recording an approval signature.
+    validate_management_approval_hash(pending, args)?;
+
     let fulfilled = check_fully_approved(args, &mut pending.mpa_state, pending.epoch)?;
 
     if !fulfilled {
         return Ok(None);
     }
 
-    // MPA成立とPendingの取得を同一Mutex内で実行
+    // Reserve the execution slot while the AppState mutex is held.
+    if MGMT_APPROVAL_EXECUTING.swap(true, Ordering::AcqRel) {
+        return Err("management approval finalization already in progress".to_string());
+    }
     Ok(st.slow.pending_ctl.take())
 }
 
@@ -1735,6 +2177,11 @@ async fn check_initiator_and_handle(
         );
     };
 
+    // For policy updates, never accept an unstructured hash into Pending state.
+    if kind == MgmtCtlKind::PolicyUpdate && !is_valid_sha256_hex(target_hash) {
+        return ("ERR invalid POLICY_UPDATE target_hash\n".to_string(), None);
+    }
+
     // 3. initiator 権限チェック
     if !control.initiator_uids.contains(&uid) {
         return (format!("ERR not permitted to {}\n", kind.as_str()), None);
@@ -1789,10 +2236,18 @@ async fn create_mgmt_pending(
     let initiator_user = resolve_account(uid).await;
 
     let audit_id = Uuid::new_v4().to_string();
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
 
     // 2. 具材が揃ったら、一瞬だけロックを取って状態を更新する
     {
         let mut st = app_state().lock().await; // ロック取得
+
+        if MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire) {
+            return (
+                "ERR management finalization is in progress\n".to_string(),
+                None,
+            );
+        }
 
         // 既に何らかの管理コマンドがPending中ならエラーにする（排他制御）
         if let Some(existing) = &st.slow.pending_ctl {
@@ -1996,6 +2451,13 @@ async fn execute_policy_update(target_hash: &str, nl_tx: &NlWriter) -> MgmtResul
     if is_enforce() {
         return Err("Guard policy replacement in ENFORCE requires epoch-bound decision barrier (pending stage)".into());
     }
+    // STAGE_INIT and CLI readers share this stable flock inode. Take exclusive
+    // ownership before preparing the staged policy and keep it until commit.
+    // flock is blocking, so never call it on a Tokio executor thread.
+    let _stage_lock = tokio::task::spawn_blocking(staging_exclusive_lock)
+        .await
+        .map_err(|e| format!("stage lock worker failed: {e}"))??;
+
     // Stop new ticket dispatch before validation / directory switching.
     // The guard is released on all ordinary returns; fatal paths exit teald.
     let ticket_guard = nl_tx.begin_ticket_transition().map_err(|e| e.to_string())?;
@@ -2004,7 +2466,7 @@ async fn execute_policy_update(target_hash: &str, nl_tx: &NlWriter) -> MgmtResul
 
     // The caller must ensure other kernel ticket-producing paths cannot race
     // through this transition; see integration notes.
-    switch_policy_directory(&prepared).await?;
+    switch_policy_directory(&prepared, target_hash).await?;
 
     if let Err(e) = nl_tx
         .sync_guard_manifest(&prepared.new_guard, old_epoch, prepared.new_epoch)
@@ -2044,7 +2506,10 @@ async fn execute_policy_update(target_hash: &str, nl_tx: &NlWriter) -> MgmtResul
         .await
     {
         terminate_on_epoch_uncertainty(
-            "POLICY_UPDATE DAEMON_READY", old_epoch, new_epoch, &e.to_string(),
+            "POLICY_UPDATE DAEMON_READY",
+            old_epoch,
+            new_epoch,
+            &e.to_string(),
         );
     }
     drop(ticket_guard);
@@ -2073,6 +2538,8 @@ async fn prepare_policy_update(target_hash: &str) -> MgmtResult<PreparedPolicyUp
         let staged_management_path = std::path::Path::new(STAGE_TEAL_DIR).join("management.json");
         let new_management = prepare_management(&staged_management_path, &new_bundle.roles)
             .map_err(|e| format!("staged management validation failed: {:#}", e))?;
+        // Detect edits during compilation, guard, and management preparation.
+        validate_staged_policy(&target_hash)?;
         // Unique suffix prevents backup-directory collisions.
         let backup_dir = PathBuf::from(format!(
             "/var/lib/teal/epochs/epoch_{}_{}_{}",
@@ -2107,25 +2574,81 @@ fn compile_staged_bundle() -> MgmtResult<CompiledBundle> {
         .map_err(|e| format!("staged bundle compilation failed: {:#}", e))
 }
 
-async fn switch_policy_directory(update: &PreparedPolicyUpdate) -> MgmtResult<()> {
+async fn switch_policy_directory(
+    update: &PreparedPolicyUpdate,
+    expected_hash: &str,
+) -> MgmtResult<()> {
     let backup = update.backup_dir.clone();
+    let expected_hash = expected_hash.to_owned();
     tokio::task::spawn_blocking(move || {
         let base = std::path::Path::new(DEFAULT_TEAL_DIR);
         let stage_child = backup.join("new");
         std::fs::create_dir_all("/var/lib/teal/epochs")
             .map_err(|e| format!("create backup parent: {}", e))?;
-        // /etc/teal.d/new travels to backup/new with its parent.
+
+        // Re-validate and revoke editor writes before publishing the staged tree.
+        // Re-owning /etc/teal.d to root is essential: stage-init makes "new"
+        // sysadmin-owned, but the committed policy must never be sysadmin-owned.
+        validate_staged_policy(&expected_hash)?;
+        let stage = Path::new(STAGE_TEAL_DIR);
+        let editor_uid = fs::symlink_metadata(stage)
+            .map_err(|e| e.to_string())?
+            .uid();
+        let active_gid = fs::symlink_metadata(base).map_err(|e| e.to_string())?.gid();
+        secure_active_tree(stage, editor_uid, active_gid)?;
+        // The policy hash is content-based; detect mutation after chmod/chown.
+        validate_staged_policy(&expected_hash)?;
         std::fs::rename(base, &backup).map_err(|e| format!("backup current policy: {}", e))?;
         if let Err(e) = std::fs::rename(&stage_child, base) {
-            std::fs::rename(&backup, base).map_err(|rollback| {
-                format!("FATAL: apply failed ({e}), rollback failed ({rollback})")
-            })?;
+            if let Err(rollback) = std::fs::rename(&backup, base) {
+                fatal_policy_fs_rollback(&format!(
+                    "apply staged policy failed ({e}); restore old directory failed ({rollback})"
+                ));
+            }
             return Err(format!("apply staged policy: {}", e));
         }
-        Ok(())
+
+        // The new active directory must match the exact hash approved by MPA.
+        // This is BEFORE any kernel Guard / Epoch commit.
+        let actual = compute_directory_hash(base)
+            .map_err(|e| format!("post-switch active hash failed: {e:#}"));
+        match actual {
+            Ok(actual) if actual == expected_hash => Ok(()),
+            failure => {
+                let reason = match failure {
+                    Ok(actual) => format!(
+                        "post-switch hash mismatch: expected={}, actual={}",
+                        expected_hash, actual
+                    ),
+                    Err(e) => e,
+                };
+                // Put the untrusted candidate back under the restored staging path.
+                if let Err(e) = std::fs::rename(base, &stage_child) {
+                    fatal_policy_fs_rollback(&format!(
+                        "{reason}; move rejected candidate failed: {e}"
+                    ));
+                }
+                if let Err(e) = std::fs::rename(&backup, base) {
+                    fatal_policy_fs_rollback(&format!(
+                        "{reason}; restore old directory failed: {e}"
+                    ));
+                }
+                Err(reason)
+            }
+        }
     })
     .await
     .map_err(|e| format!("directory switch task failed: {}", e))?
+}
+
+/// Never continue with a half-switched active policy directory.
+fn fatal_policy_fs_rollback(cause: &str) -> ! {
+    eprintln!(
+        "{}[CRITICAL] POLICY_UPDATE filesystem rollback failed: {}. Stopping teald.",
+        ktime_prefix(),
+        cause
+    );
+    std::process::exit(1);
 }
 
 fn commit_policy_snapshot(
@@ -2188,13 +2711,14 @@ async fn execute_flush(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
     let digest = match compile_guard_manifest(&policy_snapshot().bundle) {
         Ok(manifest) => manifest.sha256,
         Err(e) => terminate_on_epoch_uncertainty(
-            "FLUSH Guard compile", old_epoch, new_epoch, &e.to_string(),
+            "FLUSH Guard compile",
+            old_epoch,
+            new_epoch,
+            &e.to_string(),
         ),
     };
     if let Err(e) = nl_tx.daemon_ready_verified(actual_epoch, digest).await {
-        terminate_on_epoch_uncertainty(
-            "FLUSH DAEMON_READY", old_epoch, new_epoch, &e.to_string(),
-        );
+        terminate_on_epoch_uncertainty("FLUSH DAEMON_READY", old_epoch, new_epoch, &e.to_string());
     }
     drop(ticket_guard);
     Ok(MgmtOutcome {
@@ -2317,5 +2841,180 @@ mod notify_write_tests {
         };
         assert!(authorize_notify_read(Some(&control), 0).is_err());
         assert!(authorize_notify_read(Some(&control), 1000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod policy_update_hash_approval_tests {
+    use super::*;
+
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const AUDIT: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn policy_update_approval_binds_audit_and_hash() {
+        let command = format!("APPROVE POLICY_UPDATE {AUDIT} {HASH} deadbeef");
+        let args = parse_args(&command, DecisionKind::Approve, 1001).unwrap();
+        assert_eq!(args.staged_hash.as_deref(), Some(HASH));
+        assert_eq!(
+            decision_message(DecisionKind::Approve, &args).unwrap(),
+            format!("APPROVE:POLICY_UPDATE:{AUDIT}:{HASH}")
+        );
+    }
+
+    #[test]
+    fn policy_update_approval_rejects_missing_bad_and_extra_hash() {
+        assert!(parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} deadbeef"),
+            DecisionKind::Approve,
+            1001
+        )
+        .is_err());
+        assert!(parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {} deadbeef", "A".repeat(64)),
+            DecisionKind::Approve,
+            1001
+        )
+        .is_err());
+        assert!(parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {HASH} deadbeef extra"),
+            DecisionKind::Approve,
+            1001
+        )
+        .is_err());
+        assert!(parse_args(
+            &format!("APPROVE START {AUDIT} {HASH} deadbeef"),
+            DecisionKind::Approve,
+            1001
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn bls_signature_covers_policy_update_hash() {
+        let key = blst::min_pk::SecretKey::key_gen(&[7u8; 32], &[]).unwrap();
+        let pubkey = hex::encode(key.sk_to_pk().to_bytes());
+        let mut args = parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {HASH} placeholder"),
+            DecisionKind::Approve,
+            1001,
+        )
+        .unwrap();
+        let message = decision_message(DecisionKind::Approve, &args).unwrap();
+        args.sig_hex = hex::encode(key.sign(message.as_bytes(), TEAL_DST, &[]).to_bytes());
+        assert!(verify_request(&pubkey, DecisionKind::Approve, &args).is_ok());
+        args.staged_hash =
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        assert!(verify_request(&pubkey, DecisionKind::Approve, &args).is_err());
+    }
+
+    #[test]
+    fn mismatched_approval_hash_does_not_modify_mpa_state() {
+        let pending = MgmtPendingCtl {
+            kind: MgmtCtlKind::PolicyUpdate,
+            initiator_uid: 0,
+            initiator_user: "admin".into(),
+            audit_id: AUDIT.into(),
+            target_hash: HASH.into(),
+            epoch: 1,
+            mpa_state: MpaState::default(),
+            timeout_minutes: 30,
+        };
+        let bad_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let bad = parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {bad_hash} deadbeef"),
+            DecisionKind::Approve,
+            1001,
+        )
+        .unwrap();
+        assert!(validate_management_approval_hash(&pending, &bad).is_err());
+        assert!(pending.mpa_state.approvals.is_empty());
+        let good = parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {HASH} deadbeef"),
+            DecisionKind::Approve,
+            1001,
+        )
+        .unwrap();
+        assert!(validate_management_approval_hash(&pending, &good).is_ok());
+    }
+
+    #[test]
+    fn policy_update_signature_rejects_changed_audit_and_legacy_format() {
+        let key = blst::min_pk::SecretKey::key_gen(&[33u8; 32], &[]).unwrap();
+        let pubkey = hex::encode(key.sk_to_pk().to_bytes());
+        let mut args = parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {HASH} placeholder"),
+            DecisionKind::Approve,
+            1001,
+        )
+        .unwrap();
+        let signed_message = decision_message(DecisionKind::Approve, &args).unwrap();
+        args.sig_hex = hex::encode(
+            key.sign(signed_message.as_bytes(), TEAL_DST, &[])
+                .to_bytes(),
+        );
+        assert!(verify_request(&pubkey, DecisionKind::Approve, &args).is_ok());
+        args.audit_id = Some("123e4567-e89b-12d3-a456-426614174001".into());
+        assert!(verify_request(&pubkey, DecisionKind::Approve, &args).is_err());
+        // An old client that signs without the hash must not pass new verification.
+        args.audit_id = Some(AUDIT.into());
+        args.sig_hex = hex::encode(
+            key.sign(
+                format!("APPROVE:POLICY_UPDATE:{AUDIT}").as_bytes(),
+                TEAL_DST,
+                &[],
+            )
+            .to_bytes(),
+        );
+        assert!(verify_request(&pubkey, DecisionKind::Approve, &args).is_err());
+    }
+
+    #[test]
+    fn policy_update_rejects_hash_modification_without_consuming_approval() {
+        let mut pending = MgmtPendingCtl {
+            kind: MgmtCtlKind::PolicyUpdate,
+            initiator_uid: 0,
+            initiator_user: "admin".into(),
+            audit_id: AUDIT.into(),
+            target_hash: HASH.into(),
+            epoch: 1,
+            mpa_state: MpaState::default(),
+            timeout_minutes: 30,
+        };
+        let args = parse_args(
+            &format!("APPROVE POLICY_UPDATE {AUDIT} {HASH} placeholder"),
+            DecisionKind::Approve,
+            1001,
+        )
+        .unwrap();
+        assert!(validate_management_approval_hash(&pending, &args).is_ok());
+        pending.target_hash =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+        assert!(validate_management_approval_hash(&pending, &args).is_err());
+        assert_eq!(pending.mpa_state.approvals.len(), 0);
+    }
+
+    #[test]
+    fn other_management_signatures_keep_existing_format() {
+        let args = parse_args(
+            &format!("APPROVE START {AUDIT} deadbeef"),
+            DecisionKind::Approve,
+            1001,
+        )
+        .unwrap();
+        assert_eq!(
+            decision_message(DecisionKind::Approve, &args).unwrap(),
+            format!("APPROVE:START:{AUDIT}")
+        );
+        let deny = parse_args(
+            &format!("DENY POLICY_UPDATE {AUDIT} deadbeef"),
+            DecisionKind::Deny,
+            1001,
+        )
+        .unwrap();
+        assert_eq!(
+            decision_message(DecisionKind::Deny, &deny).unwrap(),
+            format!("DENY:POLICY_UPDATE:{AUDIT}")
+        );
     }
 }

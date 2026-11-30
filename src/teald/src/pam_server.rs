@@ -105,9 +105,10 @@ struct PamPeerAuditIdentity {
 
 fn read_proc_audit_id(pid: i32, name: &str) -> io::Result<u32> {
     let raw = fs::read_to_string(format!("/proc/{pid}/{name}"))?;
-    let value = raw.trim().parse::<u32>().map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid proc audit identity")
-    })?;
+    let value = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid proc audit identity"))?;
     if value == u32::MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -119,7 +120,10 @@ fn read_proc_audit_id(pid: i32, name: &str) -> io::Result<u32> {
 
 fn read_pam_peer_audit_identity(pid: i32) -> io::Result<PamPeerAuditIdentity> {
     if pid <= 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid peer PID"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid peer PID",
+        ));
     }
     Ok(PamPeerAuditIdentity {
         pid,
@@ -132,9 +136,7 @@ fn verify_pam_event_peer(
     event: &PamLoginNotification,
     peer: PamPeerAuditIdentity,
 ) -> io::Result<()> {
-    if event.audit_session_id != Some(peer.session_id)
-        || event.loginuid != Some(peer.loginuid)
-    {
+    if event.audit_session_id != Some(peer.session_id) || event.loginuid != Some(peer.loginuid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -290,7 +292,9 @@ async fn handle_pam_connection(stream: UnixStream) {
     let peer = match read_pam_peer_audit_identity(pid) {
         Ok(peer) => peer,
         Err(err) => {
-            eprintln!("[SECURITY] teald-PAM: cannot establish peer audit identity pid={pid}: {err}");
+            eprintln!(
+                "[SECURITY] teald-PAM: cannot establish peer audit identity pid={pid}: {err}"
+            );
             return;
         }
     };
@@ -317,7 +321,7 @@ async fn handle_pam_connection(stream: UnixStream) {
                 event.loginuid
             );
             process_pam_event(event).await;
-        },
+        }
         Err(err) => {
             // 受信した本文そのものはログへ出さない。
             eprintln!(

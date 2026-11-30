@@ -1020,8 +1020,6 @@ pub fn generate_profile_json(
     let draft = RawPolicyV14 {
         version: "1.4".to_string(),
         system_type: SystemType::Server,
-        default_effect: Some(Effect::Allow),
-        default_reason: Some("No matching rule; default allow.".to_string()),
         ttl_minutes: 60,
         sweep_minutes: 5,
         pre_approval_defaults: RawPreApprovalDefaults {

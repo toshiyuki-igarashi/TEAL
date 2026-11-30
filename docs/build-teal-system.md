@@ -247,6 +247,10 @@ sudo install -o root -g root -m 0755 target/release/teal-bench /usr/local/bin/
 
 #### Initialize Configuration Directory & Skeleton Files
 
+**Policy v1.4 managed-scope behavior:** TEAL constructs the managed scope from the compiled policy rules. A request outside that scope returns `Pass` (NotManaged). Inside the scope, the first matching rule determines the effect; if no rule matches, the request returns `NoMatchManaged` (DENY decision). The obsolete top-level `default_effect` and `default_reason` fields are unsupported and rejected by strict validation. This policy decision is distinct from the kernel's AUDIT/ENFORCE handling.
+
+
+
 Before starting the daemon, the required configuration paths and fixed skeleton files must exist to prevent the core parser from failing on startup.
 
 > **NOTICE:** The following configuration files deploy a pragmatic reference scenario where the root user (`admin`) can control execution states, but engine termination (`stop`) mandates Multi-Party Authorization (MPA) from a Security Officer. **Please adjust these logic structure values according to your specific target deployment system environment and organizational controls.** All generated skeletons strictly conform to TEAL v1.0 and v1.4 strict validation schemas.
@@ -324,13 +328,11 @@ sudo tee /etc/teal.d/roles.json >/dev/null <<'EOF'
 }
 EOF
 
-# 4. Deploy Base Policy Rule Example (Conforms to policy_v1_3.schema.json)
+# 4. Deploy Base Policy Rule Example (Conforms to policy_v1_4.schema.json)
 sudo tee /etc/teal.d/policies/00-base.json >/dev/null <<'EOF'
 {
   "version": "1.4",
   "system_type": "workstation",
-  "default_effect": "allow",
-  "default_reason": "No matching rule; default allow.",
   "ttl_minutes": 10,
   "sweep_minutes": 5,
   "pre_approval_defaults": { 

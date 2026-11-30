@@ -272,7 +272,19 @@ impl EvidenceManager {
         pending: &PendingEntry,
     ) {
         // 1. Enrich: コンテキスト解決
-        let env_ctx = context::ContextResolver::resolve(pending.subject.pid);
+        let mut env_ctx = context::ContextResolver::resolve(pending.subject.pid);
+
+        env_ctx.audit_session_id = pending
+            .subject
+            .audit_session_id
+            .filter(|&v| v != u32::MAX);
+
+        env_ctx.loginuid = pending
+            .subject
+            .loginuid
+            .filter(|&v| v != u32::MAX);
+
+        env_ctx.pam_session_verified = pending.subject.pam_session_verified;
 
         // 2. Hash取得
         let hash = pending

@@ -245,9 +245,10 @@ async fn evaluate_audit_request(req: &mut Request) -> AuditEvalResult {
 
     let session_info = {
         let state = app_state().lock().await;
-
         state.check_registered_session(req.audit_session_id, req.loginuid)
     };
+
+    req.pam_session_verified = Some(session_info.is_some());
 
     let ctx = request_to_ctx(req, &compiled.roles, session_info);
 

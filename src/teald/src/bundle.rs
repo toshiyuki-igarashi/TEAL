@@ -25,7 +25,7 @@ use teal_policy_engine::util::ktime_prefix;
 // --- ディレクトリ・ファイルパス定数の共通定義 ---
 pub const DEFAULT_TEAL_DIR: &str = "/etc/teal.d";
 pub const STAGE_TEAL_DIR: &str = "/etc/teal.d/new";
-pub const STAGE_LOCK_PATH: &str = "/etc/teal.d/.stage.lock";
+pub const STAGE_LOCK_PATH: &str = "/var/lib/teal/stage.lock";
 const BUNDLE_SCHEMA_JSON: &str = include_str!("../../schema/bundle_v1_0.schema.json");
 
 static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -210,18 +210,23 @@ pub fn collect_policy_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> 
         return Ok(());
     }
 
+    let is_current_root = dir == Path::new(DEFAULT_TEAL_DIR);
+
     for entry in
         fs::read_dir(dir).with_context(|| format!("Failed to read dir: {}", dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
 
-        // 隠しファイル（.stage.lock 等）を除外
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'))
-        {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        // 隠しファイル・ディレクトリを除外
+        if name.starts_with('.') {
+            continue;
+        }
+
+        // 現行設定ディレクトリ直下のステージング領域を除外
+        if is_current_root && name == "new" && path.is_dir() {
             continue;
         }
 
@@ -233,5 +238,6 @@ pub fn collect_policy_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> 
             collect_policy_files(&path, files)?;
         }
     }
+
     Ok(())
 }

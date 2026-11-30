@@ -31,14 +31,13 @@ pub fn run(html: Option<PathBuf>) -> Result<()> {
         anyhow::bail!("Staging directory '{}' does not exist.", STAGE_TEAL_DIR);
     }
 
-    // ロックファイルを開いて共有ロックを取得（スコープを抜けると自動解放）
-    let lock_file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(STAGE_LOCK_PATH)
-        .context("Failed to open staging lock file")?;
+    // ステージング領域への参照専用アクセス。
+    // ロックファイルは stage-init または teald が作成済みであること。
+    let lock_file = File::open(STAGE_LOCK_PATH).context("Failed to open staging lock file")?;
+
+    lock_file
+        .lock_shared()
+        .context("Failed to acquire shared lock on staging area")?;
 
     #[cfg(unix)]
     lock_file

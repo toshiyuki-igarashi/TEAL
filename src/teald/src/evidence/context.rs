@@ -17,7 +17,10 @@ impl ContextResolver {
         super::schema::EnvironmentContext {
             tty,
             ssh_client,
-            login_method: "unknown".to_string(), // 今回は簡易実装
+            login_method: "unknown".to_string(),
+            audit_session_id: None,
+            loginuid: None,
+            pam_session_verified: None,
         }
     }
 

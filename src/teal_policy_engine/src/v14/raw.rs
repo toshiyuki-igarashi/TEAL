@@ -28,12 +28,6 @@ pub struct RawPolicyV14 {
     #[serde(default)]
     pub system_type: SystemType,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_effect: Option<Effect>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_reason: Option<String>,
-
     pub ttl_minutes: u64,
     pub sweep_minutes: u64,
     pub pre_approval_defaults: RawPreApprovalDefaults,
@@ -310,4 +304,45 @@ pub struct RawDefaults {
     pub roles_for_unknown_user: Vec<String>,
 
     pub deny_if_role_unknown: bool,
+}
+
+#[cfg(test)]
+mod policy_defaults_removal_tests {
+    use super::RawPolicyV14;
+    use serde_json::{json, Value};
+
+    fn minimal_policy() -> Value {
+        json!({
+            "version": "1.4",
+            "system_type": "server",
+            "ttl_minutes": 10,
+            "sweep_minutes": 5,
+            "pre_approval_defaults": { "ttl_sec_default": 600 },
+            "rules": []
+        })
+    }
+
+    #[test]
+    fn policy_without_removed_defaults_round_trips() {
+        let policy: RawPolicyV14 = serde_json::from_value(minimal_policy()).unwrap();
+        let output = serde_json::to_value(policy).unwrap();
+        assert!(output.get("default_effect").is_none());
+        assert!(output.get("default_reason").is_none());
+    }
+
+    #[test]
+    fn legacy_default_effect_is_rejected() {
+        let mut value = minimal_policy();
+        value["default_effect"] = json!("allow");
+        let err = serde_json::from_value::<RawPolicyV14>(value).unwrap_err();
+        assert!(err.to_string().contains("default_effect"), "{err}");
+    }
+
+    #[test]
+    fn legacy_default_reason_is_rejected() {
+        let mut value = minimal_policy();
+        value["default_reason"] = json!("No matching rule");
+        let err = serde_json::from_value::<RawPolicyV14>(value).unwrap_err();
+        assert!(err.to_string().contains("default_reason"), "{err}");
+    }
 }

@@ -30,13 +30,10 @@ pub fn run() -> Result<()> {
 
     // 2. ロック取得 (LOCK_SH: 共有ロック)
     // ハッシュ計算および検証中のファイル書き換えを抑止
-    let lock_file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(STAGE_LOCK_PATH)
-        .context("Failed to open staging lock file")?;
+    // The lock file is created and owned by teald (root).
+    // Linux flock(LOCK_SH) only requires a readable descriptor.
+    // Do not request write/create permissions for this read-only review operation.
+    let lock_file = File::open(STAGE_LOCK_PATH).context("Failed to open staging lock file")?;
 
     #[cfg(unix)]
     lock_file

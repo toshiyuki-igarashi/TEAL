@@ -185,7 +185,6 @@ TEAL uses a declarative JSON format inside `/etc/teal.d/policies/` to map out ru
 | --- | --- | --- | --- |
 | `version` | String | `"1.4"` (or compatible) | The policy format schema version. |
 | `system_type` | String | `"server"`, `"workstation"` | Classifies the environment to enforce context-aware login route boundaries. See details below. |
-| `default_effect` | String | `"allow"`, `"deny"`, `"need_approval"`, `"audit_only"` | Fallback enforcement action if no rule matches. |
 
 ### Key JSON Rule Attributes and Pragmatic Optimizations
 
@@ -195,6 +194,10 @@ TEAL uses a declarative JSON format inside `/etc/teal.d/policies/` to map out ru
 | `effect` | String | `"allow"`, `"deny"`, `"need_approval"`, `"audit_only"` | Action enforcement effect. |
 | `ticket_profile.inherit` | Boolean | `true`, `false` | When set to `true`, authorization context propagates to child processes. Crucial for heavy workflows (e.g., `make -j`). |
 | `ticket_profile.silent_io` | Boolean | `true`, `false` | When `true`, suppresses redundant I/O logging for temporary/nameless files to maximize performance. |
+
+**Default policy evaluation behavior**
+
+If a request is outside the managed scope, TEAL returns `Pass`. If a request is within the managed scope but matches no policy rule, TEAL returns `NoMatchManaged`, resulting in a DENY decision. Matching rules determine their own effect. No configurable fallback effect is supported.
 
 ---
 

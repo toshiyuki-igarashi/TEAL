@@ -63,6 +63,9 @@ enum Commands {
 
         /// Audit ID for management commands
         audit_id: Option<String>,
+
+        /// SHA-256 of reviewed staging policy (required only for POLICY_UPDATE)
+        staged_hash: Option<String>,
     },
     /// Reject request
     Deny {
@@ -115,6 +118,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Verify kernel Guard epoch and digest against the active policy
+    GuardVerify,
     /// Verify policy rules
     Verify {
         /// Policy JSON file path
@@ -232,8 +237,17 @@ fn main() -> Result<()> {
                 json,
             } => cmd::notify::resolve(notification_id, *yes, *json)?,
         },
-        Commands::Approve { id, audit_id } => {
-            run_signed_decision(DecisionKind::Approve, id, audit_id.as_deref())?;
+        Commands::Approve {
+            id,
+            audit_id,
+            staged_hash,
+        } => {
+            run_signed_decision_with_hash(
+                DecisionKind::Approve,
+                id,
+                audit_id.as_deref(),
+                staged_hash.as_deref(),
+            )?;
         }
 
         Commands::Deny { id, audit_id } => {
@@ -252,7 +266,7 @@ fn main() -> Result<()> {
             cmd::diff::run(html.clone())?;
         }
         Commands::StageInit { force } => {
-            cmd::stage_init::run(*force)?;
+            cmd::stage_init::run(*force, send_command)?;
         }
         Commands::PolicyUpdate => {
             cmd::update::run()?;
@@ -270,6 +284,9 @@ fn main() -> Result<()> {
         } => {
             cmd::status::run(*wait_settle, *timeout, *json)?;
         }
+        Commands::GuardVerify => {
+            run_guard_verify()?;
+        }
         Commands::Verify {
             policy_file,
             goal,
@@ -278,6 +295,30 @@ fn main() -> Result<()> {
         } => {
             run_verify(policy_file, goal.as_deref(), *visualize, *debug)?;
         }
+    }
+    Ok(())
+}
+
+/// Ask teald to compare its compiled Guard manifest with the kernel commitment.
+/// A transport success is not a verification success: fail closed on ERR,
+/// malformed JSON, or any response without an explicit verified=true.
+fn run_guard_verify() -> Result<()> {
+    let response = send_command("GUARD_VERIFY", false)?;
+    parse_guard_verify_response(&response)?;
+    print!("{response}");
+    Ok(())
+}
+
+fn parse_guard_verify_response(response: &str) -> Result<()> {
+    if response.trim_start().starts_with("ERR ") {
+        anyhow::bail!("teald GUARD_VERIFY rejected: {}", response.trim());
+    }
+    let result: serde_json::Value = serde_json::from_str(response)
+        .context("invalid GUARD_VERIFY response: expected JSON")?;
+    if result.get("status").and_then(|v| v.as_str()) != Some("ok")
+        || result.get("verified").and_then(|v| v.as_bool()) != Some(true)
+    {
+        anyhow::bail!("kernel Guard verification not confirmed: {}", response.trim());
     }
     Ok(())
 }
@@ -334,6 +375,19 @@ const TEAL_DST: &[u8] = b"TEAL_SYSTEM_V1_MPA_SIG";
 
 // 署名付きの決定コマンドを送る共通関数（user なし）
 fn run_signed_decision(kind: DecisionKind, id: &str, audit_id: Option<&str>) -> Result<()> {
+    run_signed_decision_with_hash(kind, id, audit_id, None)
+}
+
+fn validate_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn run_signed_decision_with_hash(
+    kind: DecisionKind,
+    id: &str,
+    audit_id: Option<&str>,
+    staged_hash: Option<&str>,
+) -> Result<()> {
     let key_path = cmd::keygen::teal_private_key_path()?;
 
     if !key_path.exists() {
@@ -349,6 +403,52 @@ fn run_signed_decision(kind: DecisionKind, id: &str, audit_id: Option<&str>) -> 
     let signing_key = SecretKey::from_bytes(&key_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid BLS private key format: {:?}", e))?;
 
+    let (message, command) = build_signed_decision_payload(kind, id, audit_id, staged_hash)?;
+
+    let signature = signing_key.sign(message.as_bytes(), TEAL_DST, &[]);
+    let sig_hex = hex::encode(signature.to_bytes());
+
+    let cmd = format!("{}{}", command, sig_hex);
+
+    let response = send_command(&cmd, true)?;
+    let status = response.split_whitespace().next().unwrap_or("");
+    let accepted = match &kind {
+        DecisionKind::Deny => matches!(status, "OK" | "DENIED"),
+        DecisionKind::Approve => matches!(status, "OK" | "PENDING"),
+        _ => matches!(status, "OK" | "PENDING"),
+    };
+    if !accepted {
+        anyhow::bail!(
+            "teald rejected {} request '{}': {}",
+            kind.as_str(),
+            id,
+            response.trim()
+        );
+    }
+
+    println!(
+        "Decision '{}' accepted for request '{}'.",
+        kind.as_str(),
+        id
+    );
+    Ok(())
+}
+
+/// Build the exact signed message and wire prefix without accessing a private key or socket.
+/// This pure helper is tested against the teald command parser and signature verifier.
+fn build_signed_decision_payload(
+    kind: DecisionKind,
+    id: &str,
+    audit_id: Option<&str>,
+    staged_hash: Option<&str>,
+) -> Result<(String, String)> {
+    // Preserve the documented lowercase CLI spelling while using the canonical
+    // protocol identifier for management command recognition and signatures.
+    let id = if id.eq_ignore_ascii_case("POLICY_UPDATE") {
+        "POLICY_UPDATE"
+    } else {
+        id
+    };
     let is_mgmt_decision =
         matches!(kind, DecisionKind::Approve | DecisionKind::Deny) && is_mgmt_id(id);
     if is_mgmt_decision && audit_id.is_none() {
@@ -362,8 +462,26 @@ fn run_signed_decision(kind: DecisionKind, id: &str, audit_id: Option<&str>) -> 
         Uuid::parse_str(value).context("Invalid audit_id UUID")?;
     }
 
+    let is_policy_approval =
+        matches!(kind, DecisionKind::Approve) && id.eq_ignore_ascii_case("POLICY_UPDATE");
+    if is_policy_approval {
+        let hash = staged_hash.context("staged_hash is required for POLICY_UPDATE approval")?;
+        if !validate_sha256_hex(hash) || hash != hash.to_ascii_lowercase() {
+            anyhow::bail!("staged_hash must be 64 lowercase hexadecimal characters");
+        }
+    } else if staged_hash.is_some() {
+        anyhow::bail!("staged_hash is only valid for POLICY_UPDATE approval");
+    }
+
     // 署名対象と送信コマンドを同じ条件で生成する
-    let (message, command) = if is_mgmt_decision {
+    let (message, command) = if is_policy_approval {
+        let audit_id = audit_id.context("audit_id is required for POLICY_UPDATE approval")?;
+        let hash = staged_hash.unwrap();
+        (
+            format!("{}:{}:{}:{}", kind.as_str(), id, audit_id, hash),
+            format!("{} {} {} {} ", kind.as_str(), id, audit_id, hash),
+        )
+    } else if is_mgmt_decision {
         let audit_id = audit_id.ok_or_else(|| {
             anyhow::anyhow!("audit_id is required for management approval/denial")
         })?;
@@ -379,15 +497,7 @@ fn run_signed_decision(kind: DecisionKind, id: &str, audit_id: Option<&str>) -> 
         )
     };
 
-    let signature = signing_key.sign(message.as_bytes(), TEAL_DST, &[]);
-    let sig_hex = hex::encode(signature.to_bytes());
-
-    let cmd = format!("{}{}", command, sig_hex);
-
-    send_command(&cmd, true)?;
-
-    println!("Decision '{}' sent for request '{}'.", kind.as_str(), id);
-    Ok(())
+    Ok((message, command))
 }
 
 /// teald の管理ソケットにコマンドを送信する共通関数
@@ -498,5 +608,193 @@ mod notify_cli_tests {
         assert!(Cli::try_parse_from(["teal-cli", "notify", "resolve"]).is_err());
         assert!(Cli::try_parse_from(["teal-cli", "notify", "show"]).is_err());
         assert!(Cli::try_parse_from(["teal-cli", "notify", "retry", "N-1", "extra"]).is_err());
+    }
+
+    const TEST_AUDIT: &str = "123e4567-e89b-12d3-a456-426614174000";
+    const TEST_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn policy_update_approval_parses_hash_and_canonicalizes_command() {
+        let cli = Cli::try_parse_from([
+            "teal-cli",
+            "approve",
+            "policy_update",
+            TEST_AUDIT,
+            TEST_HASH,
+        ])
+        .unwrap();
+        let Commands::Approve {
+            id,
+            audit_id,
+            staged_hash,
+        } = cli.command
+        else {
+            panic!("expected Approve command");
+        };
+        assert_eq!(id, "policy_update");
+        assert_eq!(audit_id.as_deref(), Some(TEST_AUDIT));
+        assert_eq!(staged_hash.as_deref(), Some(TEST_HASH));
+
+        let (message, wire) = build_signed_decision_payload(
+            DecisionKind::Approve,
+            &id,
+            audit_id.as_deref(),
+            staged_hash.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            message,
+            format!("APPROVE:POLICY_UPDATE:{TEST_AUDIT}:{TEST_HASH}")
+        );
+        assert_eq!(
+            wire,
+            format!("APPROVE POLICY_UPDATE {TEST_AUDIT} {TEST_HASH} ")
+        );
+    }
+
+    #[test]
+    fn policy_update_approval_rejects_missing_or_invalid_hash() {
+        // clap permits an optional third argument for other management approvals;
+        // the request-specific builder MUST fail closed before signing/sending.
+        for hash in [
+            None,
+            Some("abc"),
+            Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ] {
+            assert!(build_signed_decision_payload(
+                DecisionKind::Approve,
+                "POLICY_UPDATE",
+                Some(TEST_AUDIT),
+                hash,
+            )
+            .is_err());
+        }
+        assert!(build_signed_decision_payload(
+            DecisionKind::Approve,
+            "POLICY_UPDATE",
+            None,
+            Some(TEST_HASH)
+        )
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "teal-cli",
+            "approve",
+            "POLICY_UPDATE",
+            TEST_AUDIT,
+            TEST_HASH,
+            "extra"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn other_decisions_preserve_old_signed_messages() {
+        let (approve, wire) =
+            build_signed_decision_payload(DecisionKind::Approve, "START", Some(TEST_AUDIT), None)
+                .unwrap();
+        assert_eq!(approve, format!("APPROVE:START:{TEST_AUDIT}"));
+        assert_eq!(wire, format!("APPROVE START {TEST_AUDIT} "));
+        let (deny, _) = build_signed_decision_payload(
+            DecisionKind::Deny,
+            "POLICY_UPDATE",
+            Some(TEST_AUDIT),
+            None,
+        )
+        .unwrap();
+        assert_eq!(deny, format!("DENY:POLICY_UPDATE:{TEST_AUDIT}"));
+        let (ticket, _) =
+            build_signed_decision_payload(DecisionKind::Ticket, "teal-core", None, None).unwrap();
+        assert_eq!(ticket, "TICKET:teal-core");
+        assert!(build_signed_decision_payload(
+            DecisionKind::Approve,
+            "START",
+            Some(TEST_AUDIT),
+            Some(TEST_HASH),
+        )
+        .is_err());
+        assert!(build_signed_decision_payload(
+            DecisionKind::Deny,
+            "POLICY_UPDATE",
+            Some(TEST_AUDIT),
+            Some(TEST_HASH),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn signed_policy_update_hash_cannot_be_substituted() {
+        let (message, _) = build_signed_decision_payload(
+            DecisionKind::Approve,
+            "policy_update",
+            Some(TEST_AUDIT),
+            Some(TEST_HASH),
+        )
+        .unwrap();
+        let key = SecretKey::key_gen(&[21u8; 32], &[]).unwrap();
+        let pubkey = key.sk_to_pk();
+        let signed = key.sign(message.as_bytes(), TEAL_DST, &[]);
+        assert_eq!(
+            signed.verify(true, message.as_bytes(), TEAL_DST, &[], &pubkey, true),
+            blst::BLST_ERROR::BLST_SUCCESS
+        );
+        let other_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let (altered, _) = build_signed_decision_payload(
+            DecisionKind::Approve,
+            "POLICY_UPDATE",
+            Some(TEST_AUDIT),
+            Some(other_hash),
+        )
+        .unwrap();
+        assert_ne!(
+            signed.verify(true, altered.as_bytes(), TEAL_DST, &[], &pubkey, true),
+            blst::BLST_ERROR::BLST_SUCCESS
+        );
+        let (different_audit, _) = build_signed_decision_payload(
+            DecisionKind::Approve,
+            "POLICY_UPDATE",
+            Some("123e4567-e89b-12d3-a456-426614174001"),
+            Some(TEST_HASH),
+        )
+        .unwrap();
+        assert_ne!(
+            signed.verify(
+                true,
+                different_audit.as_bytes(),
+                TEAL_DST,
+                &[],
+                &pubkey,
+                true
+            ),
+            blst::BLST_ERROR::BLST_SUCCESS
+        );
+    }
+}
+
+#[cfg(test)]
+mod guard_verify_cli_tests {
+    use super::*;
+
+    #[test]
+    fn guard_verify_subcommand_is_parsed() {
+        let cli = Cli::try_parse_from(["teal-cli", "guard-verify"]).unwrap();
+        assert!(matches!(cli.command, Commands::GuardVerify));
+        assert!(Cli::try_parse_from(["teal-cli", "guard-verify", "extra"]).is_err());
+    }
+
+    #[test]
+    fn guard_verify_requires_explicit_success() {
+        assert!(parse_guard_verify_response(r#"{"status":"ok","verified":true,"policy_epoch":5}"#).is_ok());
+        for invalid in [
+            "ERR GUARD_VERIFY requires UID 0\n",
+            "ERR Guard mismatch\n",
+            r#"{"status":"ok","verified":false}"#,
+            r#"{"status":"error","verified":true}"#,
+            r#"{"status":"ok"}"#,
+            "garbage",
+            "",
+        ] {
+            assert!(parse_guard_verify_response(invalid).is_err(), "{invalid}");
+        }
     }
 }

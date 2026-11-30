@@ -124,6 +124,7 @@ pub struct Request {
 
     pub is_audit: bool,
     pub session_tty: String,
+    pub pam_session_verified: Option<bool>,
 }
 
 impl Request {
@@ -158,6 +159,7 @@ impl Request {
             flag: nl_req.flags,
             is_audit, // 指定したモードをセット
             session_tty: nl_req.session_tty,
+            pam_session_verified: None,
         }
     }
 
@@ -634,6 +636,7 @@ impl PendingEntry {
                 client_ip: None,
                 auth_method: None,
                 session_tty: req.session_tty.clone(),
+                pam_session_verified: req.pam_session_verified,
                 cmd_args: req.args_head.clone(),
             },
             object: ObjectContext {
@@ -849,6 +852,7 @@ pub struct SubjectContext {
 
     /// カーネルから取得したTTY情報
     pub session_tty: String,
+    pub pam_session_verified: Option<bool>,
 
     // Selective Arguments (Section 6.8)
     /// 重要コマンドのみ記録される引数 (Truncated)
@@ -1148,6 +1152,7 @@ pub struct SignedCmdArgs {
     pub account: String,
     pub sig_hex: String,
     pub audit_id: Option<String>,
+    pub staged_hash: Option<String>,
 }
 
 // --- ポリシー評価と型 ---

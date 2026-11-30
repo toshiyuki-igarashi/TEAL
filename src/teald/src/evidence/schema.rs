@@ -139,6 +139,15 @@ pub struct EnvironmentContext {
     pub tty: String,
     pub ssh_client: Option<String>,
     pub login_method: String, // "publickey", "unknown" etc.
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_session_id: Option<u32>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loginuid: Option<u32>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pam_session_verified: Option<bool>,
 }
 
 // Slow Path と Fast Path で分岐する部分

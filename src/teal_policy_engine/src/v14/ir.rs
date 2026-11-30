@@ -32,13 +32,6 @@ pub struct CompiledPolicy {
     /// Pre-Approval / JIT_ALLOW の既定値・上限（policy 最上位）
     pub pre_approval_defaults: CompiledPreApprovalDefaults,
 
-    // ---- 互換・既存 decide() API 用 ----
-    /// マッチしなかった場合のデフォルト effect
-    pub default_effect: Effect,
-
-    /// マッチしなかった場合の理由（ログ用）
-    pub default_reason: String,
-
     /// Mpa (複数人承認) チケットや全体の監査キャッシュの有効期限（分）で使われる設定値
     pub ttl_minutes: u64,
 
@@ -66,20 +59,7 @@ impl CompiledPolicy {
             ));
         }
 
-        // 2) defaults とグローバル設定は base を採用し、next が違うなら警告
-        if self.default_effect != next.default_effect {
-            warnings.warn(format!(
-                "default_effect differs across policy files: base='{:?}' next='{:?}' (keeping base)",
-                self.default_effect, next.default_effect
-            ));
-        }
-        if self.default_reason != next.default_reason {
-            warnings.warn(format!(
-                "default_reason differs across policy files: base='{}' next='{}' (keeping base)",
-                self.default_reason, next.default_reason
-            ));
-        }
-
+        // 2) グローバル設定は base を採用し、next が違うなら警告
         // ttl_minutes と sweep_minutes の差異チェック
         if self.ttl_minutes != next.ttl_minutes {
             warnings.warn(format!(
@@ -311,45 +291,6 @@ pub struct CompiledRule {
     pub audit_level: AuditLevel,
     pub out_reason: String,
     pub ticket_profile: TicketProfile,
-}
-
-impl CompiledRule {
-    pub fn default_with_reason(effect: Effect, reason: &str) -> Self {
-        Self {
-            id: "default_rule".to_string(),
-            source_file: None,
-            description: None,
-            rule_type: RuleType::Standard,
-            effect,
-            max_uses: 1,
-            subject: SubjectMatcher {
-                uid: None,
-                required_roles: HashSet::new(),
-                origin_program: None,
-                origin_script: None,
-                origin_applet: None,
-                login_context: None,
-            },
-            time_constraints: Vec::<TimeConstraintMatcher>::new(),
-            object: Some(ObjectMatcher {
-                path: Some(PathMatcher::Prefix(PathBuf::new())),
-                ..Default::default()
-            }),
-            action_match: ActionMatcher::Any,
-            mpa: None,
-            audit: AuditCfg {
-                tag: None,
-                log_level: None,
-            },
-            pre_approval: CompiledPreApproval {
-                enabled: false,
-                ttl_sec: 0,
-            },
-            audit_level: AuditLevel::Standard,
-            out_reason: reason.to_string(),
-            ticket_profile: TicketProfile { flags: 0 },
-        }
-    }
 }
 
 impl CompiledRule {
@@ -691,8 +632,6 @@ pub fn default_policy() -> CompiledPolicy {
         system_type: SystemType::Server,
         rules: vec![],
         scope: ManagedScopeIndex::default(),
-        default_effect: Effect::Deny,
-        default_reason: "Default policy (Fail-Safe)".to_string(),
         pre_approval_defaults: CompiledPreApprovalDefaults::default(),
 
         // 安全なデフォルト値
@@ -776,4 +715,35 @@ pub struct CompiledBundle {
     pub policy: CompiledPolicy,
     pub roles: CompiledRolesCore,
     pub warnings: CompileWarnings,
+}
+
+#[cfg(test)]
+mod removed_policy_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserves_global_ttl_and_unions_scopes() {
+        let mut base = default_policy();
+        base.scope
+            .exact_paths
+            .insert(PathBuf::from("/etc/teal.d/roles.json"));
+        let mut next = default_policy();
+        next.ttl_minutes = 20;
+        next.scope
+            .exact_paths
+            .insert(PathBuf::from("/etc/teal.d/bundle.json"));
+
+        let mut warnings = CompileWarnings::default();
+        base.merge(next, &mut warnings).unwrap();
+
+        assert_eq!(base.ttl_minutes, 10);
+        assert!(base
+            .scope
+            .exact_paths
+            .contains(&PathBuf::from("/etc/teal.d/roles.json")));
+        assert!(base
+            .scope
+            .exact_paths
+            .contains(&PathBuf::from("/etc/teal.d/bundle.json")));
+    }
 }

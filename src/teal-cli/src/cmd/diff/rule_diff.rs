@@ -69,34 +69,7 @@ pub fn compare_global_configs(
         });
     }
 
-    // 2. default_effect (マッチしなかった場合のフォールバック)
-    if current.default_effect != stage.default_effect {
-        let impact = match (current.default_effect, stage.default_effect) {
-            (Effect::Deny, Effect::Allow)
-            | (Effect::Deny, Effect::AuditOnly)
-            | (Effect::NeedApproval, Effect::Allow) => {
-                SecurityImpact::Relaxed // 全体拒否から全体許可への重大な緩和
-            }
-            (Effect::Allow, Effect::Deny)
-            | (Effect::AuditOnly, Effect::Deny)
-            | (Effect::Allow, Effect::NeedApproval) => {
-                SecurityImpact::Hardened // 全体許可から全体遮断への強化
-            }
-            _ => SecurityImpact::Neutral,
-        };
-        diffs.push(GlobalDiffItem {
-            key: "default_effect".to_string(),
-            old_value: format!("{:?}", current.default_effect),
-            new_value: format!("{:?}", stage.default_effect),
-            impact,
-            description: format!(
-                "Fallback effect changed from {:?} to {:?}",
-                current.default_effect, stage.default_effect
-            ),
-        });
-    }
-
-    // 3. pre_approval_defaults (ttl_sec_default, ttl_sec_max)
+    // 2. pre_approval_defaults (ttl_sec_default, ttl_sec_max)
     let curr_pad = &current.pre_approval_defaults;
     let stage_pad = &stage.pre_approval_defaults;
     if curr_pad.ttl_sec_default != stage_pad.ttl_sec_default {
@@ -566,4 +539,28 @@ fn is_time_constraints_equal(
             && ta.start_minutes_from_midnight == tb.start_minutes_from_midnight
             && ta.end_minutes_from_midnight == tb.end_minutes_from_midnight
     })
+}
+
+#[cfg(test)]
+mod policy_defaults_removal_tests {
+    use super::*;
+    use teal_policy_engine::ir::default_policy;
+
+    #[test]
+    fn identical_policies_have_no_global_diff() {
+        let current = default_policy();
+        let stage = default_policy();
+        assert!(compare_global_configs(&current, &stage).is_empty());
+    }
+
+    #[test]
+    fn global_diff_still_reports_ttl_changes() {
+        let current = default_policy();
+        let mut stage = default_policy();
+        stage.ttl_minutes += 1;
+        let diffs = compare_global_configs(&current, &stage);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].key, "ttl_minutes");
+        assert!(matches!(diffs[0].impact, SecurityImpact::Relaxed));
+    }
 }

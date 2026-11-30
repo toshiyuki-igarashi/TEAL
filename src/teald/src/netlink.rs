@@ -115,7 +115,10 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
     for attr in msg.get_attr_handle().iter() {
         if attr.nla_type.nla_type == TealAttr::ReadyVersion {
             let version = u16::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
-            anyhow::ensure!(version == 1, "unsupported kernel READY handshake version={version}");
+            anyhow::ensure!(
+                version == 1,
+                "unsupported kernel READY handshake version={version}"
+            );
             return Ok(version);
         }
     }
@@ -133,7 +136,10 @@ fn ensure_ready_supported() -> Result<()> {
 fn parse_register_runtime_mode(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u32> {
     for attr in msg.get_attr_handle().iter() {
         if attr.nla_type.nla_type == TealAttr::RuntimeMode {
-            let bytes: [u8; 4] = attr.nla_payload.as_ref().try_into()
+            let bytes: [u8; 4] = attr
+                .nla_payload
+                .as_ref()
+                .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid REGISTER runtime mode length"))?;
             let mode = u32::from_ne_bytes(bytes);
             anyhow::ensure!(mode <= 1, "invalid kernel runtime mode: {mode}");
@@ -302,7 +308,7 @@ pub struct GuardStatus {
     pub current_epoch: u32,
     pub last_epoch: u32,
     pub guard_epoch: u32,
-    pub guard_state: u8, // 0=UNINITIALIZED, 1=READY, 2=INVALID
+    pub guard_state: u8,    // 0=UNINITIALIZED, 1=READY, 2=INVALID
     pub daemon_ready: bool, // kernel RECOVERING=0, READY=1
     pub active_sha256: Option<[u8; 32]>,
     pub staged: bool,
@@ -756,14 +762,12 @@ fn configure_tx_receive_buffer(sock: &NlSocketHandle) -> Result<i32> {
     let fd = sock.as_raw_fd();
     let optlen = std::mem::size_of::<i32>() as libc::socklen_t;
     let arg = (&TX_RCVBUF_BYTES as *const i32).cast::<libc::c_void>();
-    let forced = unsafe {
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, arg, optlen)
-    };
+    let forced =
+        unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, arg, optlen) };
     if forced != 0 {
         // CAP_NET_ADMIN may be absent: try an ordinary SO_RCVBUF instead.
-        let ordinary = unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, arg, optlen)
-        };
+        let ordinary =
+            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, arg, optlen) };
         anyhow::ensure!(
             ordinary == 0,
             "TX socket receive-buffer setup failed: {}",
@@ -1688,11 +1692,7 @@ fn build_guard_reuse_packet(family_id: u16, epoch: u32, sha256: &[u8; 32]) -> Re
     Ok(guard_packet!(family_id, TealCmd::PolicyUpdate, attrs, true))
 }
 
-fn build_daemon_ready_packet(
-    family_id: u16,
-    epoch: u32,
-    sha256: &[u8; 32],
-) -> Result<GuardPacket> {
+fn build_daemon_ready_packet(family_id: u16, epoch: u32, sha256: &[u8; 32]) -> Result<GuardPacket> {
     anyhow::ensure!(epoch != 0, "invalid DAEMON_READY Epoch=0");
     let mut attrs = GenlBuffer::new();
     guard_attr_bytes!(attrs, TealAttr::Epoch, epoch.to_ne_bytes().as_ref());
@@ -2191,14 +2191,22 @@ mod ticket_issue_flags_tests {
         fn reply(mode: Option<&[u8]>) -> Genlmsghdr<TealCmd, TealAttr> {
             let mut attrs = GenlBuffer::new();
             if let Some(bytes) = mode {
-                attrs.push(Nlattr::new(false, false, TealAttr::RuntimeMode, bytes)
-                    .expect("build runtime mode attr"));
+                attrs.push(
+                    Nlattr::new(false, false, TealAttr::RuntimeMode, bytes)
+                        .expect("build runtime mode attr"),
+                );
             }
             Genlmsghdr::new(TealCmd::Register, 1, attrs)
         }
         assert!(parse_register_runtime_mode(&reply(None)).is_err());
-        assert_eq!(parse_register_runtime_mode(&reply(Some(&0u32.to_ne_bytes()))).unwrap(), 0);
-        assert_eq!(parse_register_runtime_mode(&reply(Some(&1u32.to_ne_bytes()))).unwrap(), 1);
+        assert_eq!(
+            parse_register_runtime_mode(&reply(Some(&0u32.to_ne_bytes()))).unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_register_runtime_mode(&reply(Some(&1u32.to_ne_bytes()))).unwrap(),
+            1
+        );
         assert!(parse_register_runtime_mode(&reply(Some(&2u32.to_ne_bytes()))).is_err());
         assert!(parse_register_runtime_mode(&reply(Some(&[1u8]))).is_err());
     }
@@ -2240,7 +2248,10 @@ mod guard_staging_wire_tests {
             Genlmsghdr::new(TealCmd::Register, 1, attrs)
         }
         assert!(parse_register_ready_version(&reply(None)).is_err());
-        assert_eq!(parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).unwrap(), 1);
+        assert_eq!(
+            parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).unwrap(),
+            1
+        );
         assert!(parse_register_ready_version(&reply(Some(&2u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&[1u8]))).is_err());
     }
@@ -2347,8 +2358,12 @@ mod guard_staging_wire_tests {
             .position(|w| w == [5, 0, 58, 0])
             .expect("RECOVERY_STATE TLV");
         ready_packet[ready_offset + 4] = 1;
-        assert!(parse_guard_status_response(&ready_packet, 32, 700)
-            .unwrap().unwrap().daemon_ready);
+        assert!(
+            parse_guard_status_response(&ready_packet, 32, 700)
+                .unwrap()
+                .unwrap()
+                .daemon_ready
+        );
         assert!(parse_guard_status_response(&pkt, 32, 701)
             .unwrap()
             .is_none());
@@ -2367,11 +2382,13 @@ mod guard_staging_wire_tests {
             NlPayload::Payload(genl) => {
                 assert_eq!(genl.cmd, TealCmd::DaemonReady);
                 let attrs = genl.get_attr_handle();
-                assert!(attrs.iter().any(|attr|
-                    attr.nla_type.nla_type == TealAttr::Epoch
+                assert!(attrs
+                    .iter()
+                    .any(|attr| attr.nla_type.nla_type == TealAttr::Epoch
                         && attr.nla_payload.as_ref() == 9u32.to_ne_bytes()));
-                assert!(attrs.iter().any(|attr|
-                    attr.nla_type.nla_type == TealAttr::GuardSha256
+                assert!(attrs
+                    .iter()
+                    .any(|attr| attr.nla_type.nla_type == TealAttr::GuardSha256
                         && attr.nla_payload.as_ref() == digest));
             }
             _ => panic!("expected DAEMON_READY packet"),

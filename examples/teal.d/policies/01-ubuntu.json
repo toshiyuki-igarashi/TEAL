@@ -1,8 +1,6 @@
 {
   "version": "1.4",
   "system_type": "workstation",
-  "default_effect": "allow",
-  "default_reason": "No matching rule; default allow.",
   "ttl_minutes": 60,
   "sweep_minutes": 5,
   "pre_approval_defaults": {

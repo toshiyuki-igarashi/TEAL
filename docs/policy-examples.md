@@ -344,31 +344,27 @@ In general, `stop` should require at least as much scrutiny as `start`, because 
 
 ## Regular policy files
 
-Regular policy files use schema version `1.3`.
+Regular policy files use schema version `1.4`.
 
 A minimal policy file has:
 
 ```json
 {
-  "version": "1.3",
+  "version": "1.4",
+  "system_type": "server",
   "ttl_minutes": 60,
   "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
   "rules": []
 }
 ```
 
-Optional top-level fields include:
+The `pre_approval_defaults` object is required by the current policy parser. `ttl_sec_max` is optional within it.
 
-```json
-{
-  "default_effect": "allow",
-  "default_reason": "No matching rule.",
-  "pre_approval_defaults": {
-    "ttl_sec_default": 600,
-    "ttl_sec_max": 900
-  }
-}
-```
+**Policy v1.4 managed-scope behavior:** TEAL constructs the managed scope from the compiled policy rules. A request outside that scope returns `Pass` (NotManaged). Inside the scope, the first matching rule determines the effect; if no rule matches, the request returns `NoMatchManaged` (DENY decision). The obsolete top-level `default_effect` and `default_reason` fields are unsupported and rejected by strict validation. This policy decision is distinct from the kernel's AUDIT/ENFORCE handling.
 
 ### Rule basics
 
@@ -390,11 +386,13 @@ Example:
     "path": "/etc/shadow"
   },
   "action": {
-    "ops": ["read"]
+    "ops": ["READ"]
   },
   "effect": "need_approval",
-  "required_roles": ["security_officer"],
-  "threshold": 1,
+  "mpa": {
+    "threshold": 1,
+    "approver_roles": ["security_officer"]
+  },
   "reason": "Reading /etc/shadow requires explicit approval."
 }
 ```
@@ -412,8 +410,10 @@ When `effect` is `need_approval`, the rule must also define:
 
 ```json
 {
-  "required_roles": ["security_officer"],
-  "threshold": 1
+  "mpa": {
+    "threshold": 1,
+    "approver_roles": ["security_officer"]
+  }
 }
 ```
 
@@ -508,11 +508,14 @@ Example:
     "origin_program": "/usr/bin/make"
   },
   "action": {
-    "ops": ["read", "write"]
+    "ops": ["READ", "WRITE"]
   },
   "effect": "allow",
   "audit_level": "silent",
-  "ttl_sec": 3600,
+  "pre_approval": {
+    "enabled": true,
+    "ttl_sec": 3600
+  },
   "ticket_profile": {
     "silent_io": true,
     "inherit": true
@@ -534,7 +537,10 @@ Important fields include:
 ```json
 {
   "audit_level": "standard",
-  "ttl_sec": 600,
+  "pre_approval": {
+    "enabled": true,
+    "ttl_sec": 600
+  },
   "max_uses": 1
 }
 ```
@@ -543,8 +549,8 @@ General guidance:
 
 | Field                   | Meaning                                               |
 | ----------------------- | ----------------------------------------------------- |
-| `ttl_sec: 0`            | Do not cache; evaluate through Slow Path              |
-| `ttl_sec > 0`           | Allow Fast Path caching for the specified duration    |
+| `pre_approval.enabled`  | Whether this rule supports pre-approval               |
+| `pre_approval.ttl_sec`  | Time-to-live in seconds for pre-approval              |
 | `max_uses`              | Maximum number of times the ticket can be used        |
 | `audit_level: standard` | Normal audit behavior                                 |
 | `audit_level: silent`   | Reduce log volume for high-frequency trusted behavior |
@@ -566,7 +572,7 @@ A rule may support pre-approval:
 
 Pre-approval is intended for cases where an operation should be approved before execution and then consumed later through a Fast Path ticket.
 
-When pre-approval is enabled, the rule must use `effect: need_approval`.
+When pre-approval is enabled, the rule must use `effect: allow` or `effect: need_approval` (as required by the current compiler).
 
 The subject should also be specific enough to avoid ambiguous tickets. In practice, include at least a UID, user, or role, together with `origin_program`.
 
@@ -583,11 +589,13 @@ Example:
     "path": "/var/lib/example/maintenance.dat"
   },
   "action": {
-    "ops": ["read"]
+    "ops": ["READ"]
   },
   "effect": "need_approval",
-  "required_roles": ["security_officer"],
-  "threshold": 1,
+  "mpa": {
+    "threshold": 1,
+    "approver_roles": ["security_officer"]
+  },
   "pre_approval": {
     "enabled": true
   },

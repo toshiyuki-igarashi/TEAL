@@ -662,12 +662,6 @@ pub fn compile_policy_v14(
         scope,
         pre_approval_defaults,
 
-        // default_effect は Effect Enum のまま unwrap (文字列変換不要)
-        default_effect: raw.default_effect.unwrap_or(Effect::Deny),
-        default_reason: raw
-            .default_reason
-            .unwrap_or_else(|| "no matching rule".to_string()),
-
         // TTLとSweepの設定をコピー
         ttl_minutes: raw.ttl_minutes,
         sweep_minutes: raw.sweep_minutes,

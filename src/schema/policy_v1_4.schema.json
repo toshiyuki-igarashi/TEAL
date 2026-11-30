@@ -16,11 +16,6 @@
       "enum": ["workstation", "server"],
       "description": "Defines the operating context for policy optimization and baseline enforcement."
     },
-    "default_effect": {
-      "type": "string",
-      "enum": ["allow", "deny", "need_approval", "audit_only"]
-    },
-    "default_reason": { "type": "string" },
     "ttl_minutes": { "type": "integer", "minimum": 1 },
     "sweep_minutes": { "type": "integer", "minimum": 1 },
     "pre_approval_defaults": {

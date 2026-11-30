@@ -5,13 +5,14 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::signal;
 use tokio::sync::{mpsc, oneshot};
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
 
@@ -34,6 +35,67 @@ use teal_policy_engine::util::ktime_prefix;
 
 /// 1) state の初期化
 use teald::state::init_state;
+
+/// Initialize the stable flock inode before accepting any management command.
+/// Never unlink or replace an existing lock: open file descriptors might still lock it.
+fn init_stage_lock() -> Result<()> {
+    use teald::bundle::STAGE_LOCK_PATH;
+
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "stage lock initialization requires root"
+    );
+    let path = Path::new(STAGE_LOCK_PATH);
+    let parent = path
+        .parent()
+        .context("stage lock has no parent directory")?;
+    fs::create_dir_all(parent).context("create stage lock directory")?;
+    let dir_meta = fs::symlink_metadata(parent).context("stat stage lock directory")?;
+    anyhow::ensure!(
+        dir_meta.file_type().is_dir() && dir_meta.uid() == 0 && (dir_meta.mode() & 0o022) == 0,
+        "unsafe stage lock directory: must be root-owned and not group/other writable"
+    );
+
+    // O_EXCL prevents replacing another process's inode, O_NOFOLLOW rejects symlinks.
+    let created = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+        Err(e) => return Err(e).context("create stage lock"),
+    };
+    if let Some(file) = created.as_ref() {
+        // umask may have removed read bits; set mode only for a newly created file.
+        file.set_permissions(fs::Permissions::from_mode(0o644))
+            .context("chmod new stage lock")?;
+    }
+
+    let file: File = match created {
+        Some(file) => file,
+        None => OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .context("open existing stage lock")?,
+    };
+    let fd_meta = file.metadata().context("fstat stage lock")?;
+    let path_meta = fs::symlink_metadata(path).context("lstat stage lock")?;
+    anyhow::ensure!(
+        fd_meta.file_type().is_file()
+            && fd_meta.uid() == 0
+            && (fd_meta.mode() & 0o7777) == 0o644
+            && fd_meta.nlink() == 1
+            && fd_meta.dev() == path_meta.dev()
+            && fd_meta.ino() == path_meta.ino(),
+        "unsafe stage lock: expected root-owned 0644 regular file with one link"
+    );
+    Ok(())
+}
 
 /// 2) admin unix socket を初期化して listener を返す
 async fn init_admin_socket(socket_path: &str) -> Result<UnixListener> {
@@ -126,8 +188,13 @@ pub async fn run_workers(
     }
     eprintln!(
         "{}[INFO] DAEMON_READY confirmed: epoch={}, kernel_mode={}",
-        ktime_prefix(), snapshot.epoch,
-        if inherited_kernel_mode == 1 { "ENFORCE" } else { "AUDIT" }
+        ktime_prefix(),
+        snapshot.epoch,
+        if inherited_kernel_mode == 1 {
+            "ENFORCE"
+        } else {
+            "AUDIT"
+        }
     );
     // Management commands and startup preloading are released only after ACK.
     let _ = admin_release_tx.send(());
@@ -136,7 +203,10 @@ pub async fn run_workers(
         let nl_tx_preload = nl_tx.clone();
         tokio::spawn(async move {
             if let Err(e) = preload_silent_directory_tickets(&nl_tx_preload).await {
-                eprintln!("{}[WARN] ENFORCE recovery ticket preload failed: {e}", ktime_prefix());
+                eprintln!(
+                    "{}[WARN] ENFORCE recovery ticket preload failed: {e}",
+                    ktime_prefix()
+                );
             }
         });
     }
@@ -179,6 +249,8 @@ async fn main() -> Result<()> {
     // Kernel ENFORCE, if previously set, remains active throughout.
     set_daemon_mode(DaemonMode::Drain);
 
+    init_stage_lock().context("initialize persistent staging lock")?;
+
     // まずポリシーを検証・コンパイルするが、Epochはまだ確定しない。
     // REGISTERの返答でカーネルが指示するEpochを受け取ってから公開する。
     let compiled =
@@ -209,7 +281,9 @@ async fn main() -> Result<()> {
     // with a different manifest as an implicit side effect of startup.
     // A different Guard must be handled by an explicitly authorized update.
     if inherited_kernel_mode == 1 {
-        let before = nl_tx.guard_status().await
+        let before = nl_tx
+            .guard_status()
+            .await
             .context("GUARD_STATUS before ENFORCE recovery")?;
         let manifest = compile_guard_manifest(&policy_snapshot().bundle)
             .context("compile policy Guard for ENFORCE recovery")?;
@@ -221,11 +295,16 @@ async fn main() -> Result<()> {
                 && before.active_sha256 == Some(manifest.sha256),
             "ENFORCE recovery blocked: committed Guard and policy manifest differ \
              (kernel last={}, guard={}, new epoch={}, staged={}); refusing implicit policy change",
-            before.last_epoch, before.guard_epoch, next_epoch, before.staged
+            before.last_epoch,
+            before.guard_epoch,
+            next_epoch,
+            before.staged
         );
         eprintln!(
             "{}[INFO] ENFORCE recovery: old Guard verified, last_epoch={}, next_epoch={}",
-            ktime_prefix(), before.last_epoch, next_epoch
+            ktime_prefix(),
+            before.last_epoch,
+            next_epoch
         );
     }
 
@@ -339,7 +418,8 @@ async fn main() -> Result<()> {
     if inherited_kernel_mode == 1 {
         eprintln!(
             "{}[INFO] ENFORCE recovery: waiting for worker startup and DAEMON_READY, epoch={}",
-            ktime_prefix(), next_epoch
+            ktime_prefix(),
+            next_epoch
         );
     } else {
         let nl_tx_monitor = nl_tx.clone();
@@ -409,9 +489,14 @@ async fn main() -> Result<()> {
 
     // メインワーカー起動へ
     let worker_result = run_workers(
-        nl_tx, rx_decision, rx_audit, listener,
-        inherited_kernel_mode, startup_ready_tx,
-    ).await;
+        nl_tx,
+        rx_decision,
+        rx_audit,
+        listener,
+        inherited_kernel_mode,
+        startup_ready_tx,
+    )
+    .await;
 
     // 通知システムの終了処理
     if let Some(runtime) = notification_runtime {

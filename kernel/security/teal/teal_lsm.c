@@ -39,6 +39,7 @@
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <linux/inet.h>
+#include <linux/un.h>
 #include <linux/workqueue.h>
 #include <linux/kdev_t.h> // MAJOR(), MINOR() マクロ用
 #include <linux/rhashtable.h>
@@ -3967,14 +3968,43 @@ static int teal_sockaddr_to_string(const struct sockaddr *sa, int addrlen,
 
     strscpy(out, "-", out_len);
 
-    if (!sa || addrlen < sizeof(struct sockaddr))
+    /* AF_UNIX may be shorter than struct sockaddr (e.g. short paths). */
+    if (!sa || addrlen < sizeof(sa->sa_family))
         return -EINVAL;
 
     switch (sa->sa_family) {
+    case AF_UNIX: {
+        const struct sockaddr_un *sun = (const struct sockaddr_un *)sa;
+        const size_t path_offset = offsetof(struct sockaddr_un, sun_path);
+        size_t path_len, len;
+
+        if ((size_t)addrlen <= path_offset ||
+            (size_t)addrlen > sizeof(struct sockaddr_un))
+            return -EINVAL;
+
+        path_len = (size_t)addrlen - path_offset;
+
+        /* Only filesystem pathname sockets; abstract/unnamed are excluded. */
+        if (sun->sun_path[0] == '\0')
+            return -EOPNOTSUPP;
+
+        /* addrlen is authoritative; sun_path need not be NUL-terminated. */
+        len = strnlen(sun->sun_path, path_len);
+        if (!len)
+            return -EINVAL;
+        if (len >= out_len)
+            return -ENAMETOOLONG;
+
+        memcpy(out, sun->sun_path, len);
+        out[len] = '\0';
+        return 0;
+    }
     case AF_INET: {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
         char ip[INET_ADDRSTRLEN];
 
+        if (addrlen < (int)sizeof(*sin))
+            return -EINVAL;
         snprintf(ip, sizeof(ip), "%pI4", &sin->sin_addr);
         snprintf(out, out_len, "%s:%u", ip, ntohs(sin->sin_port));
         return 0;
@@ -3983,6 +4013,8 @@ static int teal_sockaddr_to_string(const struct sockaddr *sa, int addrlen,
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
         char ip[INET6_ADDRSTRLEN];
 
+        if (addrlen < (int)sizeof(*sin6))
+            return -EINVAL;
         snprintf(ip, sizeof(ip), "%pI6c", &sin6->sin6_addr);
         snprintf(out, out_len, "[%s]:%u", ip, ntohs(sin6->sin6_port));
         return 0;
@@ -4105,6 +4137,39 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
     return match;
 }
 
+/*
+ * TEAL management AF_UNIX pathname sockets must always reach the policy
+ * decision maker, independent of self-baked IPC flags or CONNECT tickets.
+ * Match the bounded sockaddr bytes, not a truncated/placeholder string.
+ * The daemon's existing self-bypass remains in effect.
+ */
+static bool teal_is_management_unix_connect(const struct sockaddr *address,
+                                            int addrlen)
+{
+    const struct sockaddr_un *sun;
+    const size_t offset = offsetof(struct sockaddr_un, sun_path);
+    size_t len;
+
+    if (!address || addrlen <= (int)offset ||
+        addrlen > (int)sizeof(struct sockaddr_un) ||
+        address->sa_family != AF_UNIX)
+        return false;
+
+    sun = (const struct sockaddr_un *)address;
+    len = (size_t)addrlen - offset;
+    if (!len || sun->sun_path[0] != '/')
+        return false;
+
+    /* A pathname may be NUL-terminated or occupy the full sockaddr. */
+    len = strnlen(sun->sun_path, len);
+    return (len == sizeof("/run/teal/teald.sock") - 1 &&
+            !memcmp(sun->sun_path, "/run/teal/teald.sock", len)) ||
+           (len == sizeof("/run/teal/teal_pam.sock") - 1 &&
+            !memcmp(sun->sun_path, "/run/teal/teal_pam.sock", len)) ||
+           (len == sizeof("/run/teal/teal-notify.sock") - 1 &&
+            !memcmp(sun->sun_path, "/run/teal/teal-notify.sock", len));
+}
+
 static int teal_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)
 {
     int rc = 0;
@@ -4114,6 +4179,7 @@ static int teal_socket_connect(struct socket *sock, struct sockaddr *address, in
     const char *script_path = "-";
     const char *args = "-";
     char target[128];
+    bool management_socket;
 
     // ==========================================================
     // 0. 最優先: TEAL全体がバイパスモードなら一切の処理をスキップ
@@ -4121,13 +4187,19 @@ static int teal_socket_connect(struct socket *sock, struct sockaddr *address, in
     if (teal_should_bypass_all())
         return 0;
 
+    /* Keep these three management endpoints on the Slow Path even when
+     * a process has a baked NAMELESS_IPC/SILENT_IO privilege.
+     */
+    management_socket = teal_is_management_unix_connect(address, addrlen);
+
     // ==========================================================
     // 【Tier 2】NAMELESS_IPC / SILENT_IO 特権プロセス専用バイパス
     // ==========================================================
     u32 flags = teal_get_active_ticket_flags();
 
-    if (flags & (TEAL_TICKET_FLG_NAMELESS_IPC |
-                 TEAL_TICKET_FLG_SILENT_IO)) {
+    if (!management_socket &&
+        (flags & (TEAL_TICKET_FLG_NAMELESS_IPC |
+                  TEAL_TICKET_FLG_SILENT_IO))) {
         // AF_UNIX (ローカルIPC) であれば即座にバイパス
         if (sock && sock->sk && sock->sk->sk_family == AF_UNIX) {
             return 0; 
@@ -4139,7 +4211,9 @@ static int teal_socket_connect(struct socket *sock, struct sockaddr *address, in
     // ==========================================================
     // teald から発行された「dev=0, ino=0 (SubjectOnly)」のチケットが
     // キャッシュに存在するかどうかを確認します。
-    if (teal_check_socket_ticket_match(sock, address, addrlen, TEAL_EVENT_CONNECT)) {
+    if (!management_socket &&
+        teal_check_socket_ticket_match(sock, address, addrlen,
+                                       TEAL_EVENT_CONNECT)) {
         return 0;
     }
 
