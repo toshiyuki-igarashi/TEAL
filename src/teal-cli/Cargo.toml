@@ -36,5 +36,4 @@ teal_common = { path = "../teal_common" }
 
 # その他
 colored = "3.1.1"
-fs2 = "0.4.3"
 chrono = "0.4.45"

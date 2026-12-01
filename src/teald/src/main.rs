@@ -26,7 +26,7 @@ use teald::netlink::{
     compile_guard_manifest, get_netlink_socket_metrics, init_socket, kernel_next_epoch,
     kernel_runtime_mode, NlWriter, TealNetlinkMessage,
 };
-use teald::pam_server::start_pam_listener;
+use teald::pam_server::{init_pam_socket, run_pam_listener};
 use teald::ticket::preload_silent_directory_tickets;
 use teald::types::{set_daemon_mode, DaemonMode, InternalEvent};
 
@@ -130,7 +130,8 @@ pub async fn run_workers(
     nl_tx: NlWriter,                                 // ★ 送信用ハンドル
     rx_decision: mpsc::Receiver<TealNetlinkMessage>, // ★ Decision用受信
     rx_audit: mpsc::Receiver<TealNetlinkMessage>,    // ★ Audit用受信
-    listener: UnixListener,
+    admin_listener: UnixListener,
+    pam_listener: UnixListener,
     inherited_kernel_mode: u32,
     startup_ready_tx: oneshot::Sender<()>,
 ) -> Result<()> {
@@ -143,6 +144,8 @@ pub async fn run_workers(
     let (decision_started_tx, decision_started_rx) = oneshot::channel();
     let (admin_started_tx, admin_started_rx) = oneshot::channel();
     let (admin_release_tx, admin_release_rx) = oneshot::channel();
+    let (pam_started_tx, pam_started_rx) = oneshot::channel();
+    let (pam_release_tx, pam_release_rx) = oneshot::channel();
 
     // ① Audit Worker
     let nl_tx_audit = nl_tx.clone();
@@ -165,12 +168,26 @@ pub async fn run_workers(
         let _ = admin_started_tx.send(());
         // Do not accept management commands while the kernel is RECOVERING.
         if admin_release_rx.await.is_ok() {
-            teald::worker::admin::admin_socket_loop(listener, admin_tx, nl_tx_admin).await;
+            teald::worker::admin::admin_socket_loop(admin_listener, admin_tx, nl_tx_admin).await;
         }
     });
 
-    tokio::try_join!(audit_started_rx, decision_started_rx, admin_started_rx)
-        .context("Worker startup failed before DAEMON_READY")?;
+    // ④ PAM Socket Worker
+    let pam_handle = tokio::spawn(async move {
+        let _ = pam_started_tx.send(());
+        // Do not process PAM notifications before the kernel is READY.
+        if pam_release_rx.await.is_ok() {
+            run_pam_listener(pam_listener).await;
+        }
+    });
+
+    tokio::try_join!(
+        audit_started_rx,
+        decision_started_rx,
+        admin_started_rx,
+        pam_started_rx
+    )
+    .context("Worker startup failed before DAEMON_READY")?;
 
     let snapshot = policy_snapshot();
     let guard = compile_guard_manifest(&snapshot.bundle)
@@ -198,6 +215,7 @@ pub async fn run_workers(
     );
     // Management commands and startup preloading are released only after ACK.
     let _ = admin_release_tx.send(());
+    let _ = pam_release_tx.send(());
     let _ = startup_ready_tx.send(());
     if inherited_kernel_mode == 1 {
         let nl_tx_preload = nl_tx.clone();
@@ -215,7 +233,7 @@ pub async fn run_workers(
     tokio::select! {
         _ = signal::ctrl_c() => {},
         _ = terminate.recv() => {},
-        res = async { tokio::try_join!(audit_handle, decision_handle, admin_handle) } => {
+        res = async { tokio::try_join!(audit_handle, decision_handle, admin_handle, pam_handle) } => {
             if let Err(e) = res {
                 eprintln!("{}[ERROR] A worker panicked: {}", ktime_prefix(), e);
             }
@@ -406,12 +424,9 @@ async fn main() -> Result<()> {
         let _ = std::fs::set_permissions(TEAL_SOCKET_ROOT, std::fs::Permissions::from_mode(0o755));
     }
 
-    let listener = init_admin_socket(TEALD_ADMIN_SOCKET_PATH).await?;
-
-    // PAMリスナーをバックグラウンドタスクとして起動
-    tokio::spawn(async {
-        start_pam_listener().await;
-    });
+    // Initialize both teald-owned management sockets before DAEMON_READY.
+    let admin_listener = init_admin_socket(TEALD_ADMIN_SOCKET_PATH).await?;
+    let pam_listener = init_pam_socket().context("Failed to initialize PAM socket")?;
 
     // The startup monitor/preloader is dormant until the kernel confirms READY.
     let (startup_ready_tx, startup_ready_rx) = oneshot::channel::<()>();
@@ -492,7 +507,8 @@ async fn main() -> Result<()> {
         nl_tx,
         rx_decision,
         rx_audit,
-        listener,
+        admin_listener,
+        pam_listener,
         inherited_kernel_mode,
         startup_ready_tx,
     )

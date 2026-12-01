@@ -148,58 +148,43 @@ fn verify_pam_event_peer(
     Ok(())
 }
 
-/// PAM イベントの受信を開始する。失敗した場合は受信を開始しない。
-/// 既存の呼び出し側との互換性のため、戻り値は () のままとする。
-pub async fn start_pam_listener() {
+/// PAM ソケットを初期化する。Tokio ランタイム内で呼び出す。
+/// 初期化失敗は呼び出し側に返し、受信処理は開始しない。
+pub fn init_pam_socket() -> io::Result<UnixListener> {
     let socket_path = PAM_SOCKET_PATH;
 
-    if let Err(err) = verify_socket_directory() {
-        eprintln!("[ERROR] teald-PAM: socket directory verification failed: {err}");
-        return;
-    }
+    verify_socket_directory()?;
+    remove_stale_pam_socket(socket_path)?;
+    let listener = UnixListener::bind(socket_path)?;
 
-    if let Err(err) = remove_stale_pam_socket(socket_path) {
-        eprintln!("[ERROR] teald-PAM: cannot prepare socket: {err}");
-        return;
-    }
-
-    let listener = match UnixListener::bind(socket_path) {
-        Ok(listener) => listener,
-        Err(err) => {
-            eprintln!("[ERROR] teald-PAM: socket bind failed: {err}");
-            return;
+    // 受信前に root 専用権限へ変更し、所有者・種別・権限を検証する。
+    let result = (|| -> io::Result<()> {
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+        let meta = fs::symlink_metadata(socket_path)?;
+        if meta.uid() != 0 || !meta.file_type().is_socket() || (meta.mode() & 0o777) != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "unsafe PAM socket ownership/mode: uid={} mode={:o}",
+                    meta.uid(),
+                    meta.mode() & 0o777
+                ),
+            ));
         }
-    };
+        Ok(())
+    })();
 
-    // 受信前に root 専用権限へ変更する。権限設定失敗時には受信しない。
-    if let Err(err) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
-        eprintln!("[ERROR] teald-PAM: cannot secure socket permissions: {err}");
+    if let Err(err) = result {
         drop(listener);
         let _ = fs::remove_file(socket_path);
-        return;
+        return Err(err);
     }
 
-    let meta = match fs::symlink_metadata(socket_path) {
-        Ok(meta) => meta,
-        Err(err) => {
-            eprintln!("[ERROR] teald-PAM: cannot inspect socket: {err}");
-            drop(listener);
-            let _ = fs::remove_file(socket_path);
-            return;
-        }
-    };
+    Ok(listener)
+}
 
-    if meta.uid() != 0 || !meta.file_type().is_socket() || (meta.mode() & 0o777) != 0o600 {
-        eprintln!(
-            "[ERROR] teald-PAM: unsafe socket ownership/mode: uid={} mode={:o}",
-            meta.uid(),
-            meta.mode() & 0o777
-        );
-        drop(listener);
-        let _ = fs::remove_file(socket_path);
-        return;
-    }
-
+/// 初期化済み PAM ソケットでイベントを受信する。
+pub async fn run_pam_listener(listener: UnixListener) {
     let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PAM_CONNECTIONS));
 
     loop {
