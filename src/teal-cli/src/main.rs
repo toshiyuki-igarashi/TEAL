@@ -313,12 +313,15 @@ fn parse_guard_verify_response(response: &str) -> Result<()> {
     if response.trim_start().starts_with("ERR ") {
         anyhow::bail!("teald GUARD_VERIFY rejected: {}", response.trim());
     }
-    let result: serde_json::Value = serde_json::from_str(response)
-        .context("invalid GUARD_VERIFY response: expected JSON")?;
+    let result: serde_json::Value =
+        serde_json::from_str(response).context("invalid GUARD_VERIFY response: expected JSON")?;
     if result.get("status").and_then(|v| v.as_str()) != Some("ok")
         || result.get("verified").and_then(|v| v.as_bool()) != Some(true)
     {
-        anyhow::bail!("kernel Guard verification not confirmed: {}", response.trim());
+        anyhow::bail!(
+            "kernel Guard verification not confirmed: {}",
+            response.trim()
+        );
     }
     Ok(())
 }
@@ -784,7 +787,10 @@ mod guard_verify_cli_tests {
 
     #[test]
     fn guard_verify_requires_explicit_success() {
-        assert!(parse_guard_verify_response(r#"{"status":"ok","verified":true,"policy_epoch":5}"#).is_ok());
+        assert!(
+            parse_guard_verify_response(r#"{"status":"ok","verified":true,"policy_epoch":5}"#)
+                .is_ok()
+        );
         for invalid in [
             "ERR GUARD_VERIFY requires UID 0\n",
             "ERR Guard mismatch\n",

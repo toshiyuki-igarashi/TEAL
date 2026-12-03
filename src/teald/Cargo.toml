@@ -14,7 +14,6 @@ serde = { version = "1.0", features = ["derive"] }      # JSONのシリアライ
 serde_json = "1.0"
 hex = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
-rand_core = "0.6"
 blst = { version = "0.3", features = ["portable"] }     # blst: 高速かつ安全なBLS12-381実装
 tokio = { version = "1.48.0", features = ["full"] }
 libc = "0.2"

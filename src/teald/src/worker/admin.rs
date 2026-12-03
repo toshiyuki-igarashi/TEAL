@@ -366,26 +366,56 @@ fn configure_editable_stage(dir: &Path, editor_uid: u32) -> Result<(), String> {
 /// After rename, /etc/teal.d must NEVER remain owned by the editor.
 /// Preserve read-only access for the reviewer group and policy_update initiators.
 fn secure_active_tree(dir: &Path, editor_uid: u32, active_gid: u32) -> Result<(), String> {
+    let mailer_config = dir.join("mailer.json");
+
+    // Resolve the service account only when its configuration exists.
+    let has_mailer_config = match fs::symlink_metadata(&mailer_config) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => {
+            return Err("unsafe mailer.json entry".into());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!("stat {}: {e}", mailer_config.display()));
+        }
+    };
+
     walk_regular_tree(dir, &mut |path, is_dir| {
         set_owner(path, 0, active_gid)?;
+
         fs::set_permissions(
             path,
             fs::Permissions::from_mode(if is_dir { 0o750 } else { 0o640 }),
         )
         .map_err(|e| format!("chmod {}: {e}", path.display()))?;
 
-        // Explicit access/default masks and a complete replacement prevent
-        // stale inherited ACL entries from granting write/execute access.
-        let acl = if is_dir {
+        // Replace inherited ACLs with the canonical active ACL.
+        let mut acl = if is_dir {
             format!(
-                "u::rwx,u:{editor_uid}:r-x,g::r-x,g:{STAGE_REVIEW_GROUP}:r-x,m::r-x,o::---,\
+                "u::rwx,u:{editor_uid}:r-x,g::r-x,\
+                 g:{STAGE_REVIEW_GROUP}:r-x,m::r-x,o::---,\
                  d:u::rwx,d:u:{editor_uid}:r-x,d:g::r-x,\
                  d:g:{STAGE_REVIEW_GROUP}:r-x,d:m::r-x,d:o::---"
             )
         } else {
-            format!("u::rw-,u:{editor_uid}:r--,g::r--,g:{STAGE_REVIEW_GROUP}:r--,m::r--,o::---")
+            format!(
+                "u::rw-,u:{editor_uid}:r--,g::r--,\
+                 g:{STAGE_REVIEW_GROUP}:r--,m::r--,o::---"
+            )
         };
+
+        // Grant the mailer only the access required to read
+        // its own configuration in the active policy tree.
+        if has_mailer_config {
+            if is_dir && path == dir {
+                acl.push_str(",u:teal-mailer:--x");
+            } else if !is_dir && path == mailer_config.as_path() {
+                acl.push_str(",u:teal-mailer:r--");
+            }
+        }
+
         set_acl(path, &["--set".into(), acl])?;
+
         Ok(())
     })
 }
