@@ -28,12 +28,18 @@ pub const TEAL_NOTIFY_SOCKET_PATH: &str = concatcp!(TEAL_SOCKET_ROOT, "/teal-not
 // PAMセッション通知プロトコル
 // =========================================================================
 
+/// Supported login entry points only; this is classification, not authentication.
+pub fn is_supported_login_service(service: &str) -> bool {
+    matches!(service, "sshd" | "login" | "lightdm")
+}
+
 /// pam_teal から teald へ送信されるログイン/ログアウトイベント通知
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PamLoginNotification {
     pub action: String,
     pub uid: u32,
     pub session_tty: String,
+    pub pam_service: String,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_session_id: Option<u32>,

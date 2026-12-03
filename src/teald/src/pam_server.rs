@@ -8,8 +8,10 @@
 
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +20,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 
-use teal_common::{PamLoginNotification, PAM_SOCKET_PATH, TEAL_SOCKET_ROOT};
+use teal_common::{
+    is_supported_login_service, PamLoginNotification, PAM_SOCKET_PATH, TEAL_SOCKET_ROOT,
+};
 use teal_policy_engine::ir::RegisteredSession;
 
 use crate::netlink::pam_netlink_writer;
@@ -146,6 +150,65 @@ fn verify_pam_event_peer(
         ));
     }
     Ok(())
+}
+
+// The executable check is defense in depth, not a root-resistant trust anchor.
+// Exact paths for the currently supported deployment; other paths fail closed.
+fn expected_pam_executable(service: &str) -> Option<&'static str> {
+    match service {
+        "sshd" => Some("/usr/sbin/sshd"),
+        "login" => Some("/usr/bin/login"),
+        "lightdm" => Some("/usr/sbin/lightdm"),
+        _ => None,
+    }
+}
+
+fn verify_pam_service(event: &PamLoginNotification, exe: &Path) -> io::Result<()> {
+    if !is_supported_login_service(&event.pam_service) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsupported PAM service",
+        ));
+    }
+    let expected = expected_pam_executable(&event.pam_service)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown PAM executable"))?;
+    // canonicalize the configured system path (e.g. merged /usr).
+    // Do not canonicalize the peer's readlink result: deleted executables fail.
+    if exe != fs::canonicalize(expected)?.as_path() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PAM service/executable mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn login_session(event: &PamLoginNotification) -> io::Result<RegisteredSession> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid PAM login source");
+    let source_ip = match (event.pam_service.as_str(), event.source_ip.as_deref()) {
+        ("sshd", Some(ip)) => Some(ip.parse::<IpAddr>().map_err(|_| invalid())?.to_string()),
+        ("login" | "lightdm", None) => None,
+        _ => return Err(invalid()),
+    };
+    Ok(RegisteredSession {
+        uid: event.uid,
+        source_ip,
+        auth_method: event.auth_method.clone(),
+        pam_service: event.pam_service.clone(),
+        session_tty: event.session_tty.clone(),
+    })
+}
+
+fn same_login(a: &RegisteredSession, b: &RegisteredSession) -> bool {
+    a.uid == b.uid
+        && a.pam_service == b.pam_service
+        && a.session_tty == b.session_tty
+        && a.source_ip == b.source_ip
+        && a.auth_method == b.auth_method
+}
+
+fn owns_logout(session: &RegisteredSession, event: &PamLoginNotification) -> bool {
+    session.uid == event.uid && session.pam_service == event.pam_service
 }
 
 /// PAM ソケットを初期化する。Tokio ランタイム内で呼び出す。
@@ -284,6 +347,14 @@ async fn handle_pam_connection(stream: UnixStream) {
         }
     };
 
+    let exe = match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("[SECURITY] teald-PAM: cannot establish peer executable pid={pid}: {err}");
+            return;
+        }
+    };
+
     let bytes = match read_pam_payload(stream).await {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -298,12 +369,17 @@ async fn handle_pam_connection(stream: UnixStream) {
                 eprintln!("[SECURITY] teald-PAM: rejecting forged notification: {err}");
                 return;
             }
+            if let Err(err) = verify_pam_service(&event, &exe) {
+                eprintln!("[SECURITY] teald-PAM: rejecting login source pid={pid}: {err}");
+                return;
+            }
             eprintln!(
-                "[TEAL-AUDIT] PAM_PEER action={} peer_pid={} sid={:?} loginuid={:?}",
+                "[TEAL-AUDIT] PAM_PEER action={} peer_pid={} sid={:?} loginuid={:?} service={:?}",
                 event.action,
                 cred.pid().unwrap_or(0),
                 event.audit_session_id,
-                event.loginuid
+                event.loginuid,
+                event.pam_service
             );
             process_pam_event(event).await;
         }
@@ -317,8 +393,8 @@ async fn handle_pam_connection(stream: UnixStream) {
     }
 }
 
-/// Synchronize the kernel's PAM session table BEFORE publishing to teald's
-/// policy state. SESSION_LOGOUT removes the *session*, not any issued tickets.
+/// Publish LOGIN after kernel ACK; revoke local LOGOUT before kernel DEL.
+/// SESSION_LOGOUT removes the session, not any issued tickets.
 async fn process_pam_event(event: PamLoginNotification) {
     let _guard = PAM_EVENT_LOCK.lock().await;
 
@@ -346,14 +422,54 @@ async fn process_pam_event(event: PamLoginNotification) {
         }
     };
 
+    if !is_supported_login_service(&event.pam_service) {
+        return;
+    }
+
+    let candidate = if add {
+        match login_session(&event) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                eprintln!("[SECURITY] teald-PAM: rejecting login sid={sid}: {err}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    // PAM_EVENT_LOCK serializes this check, kernel update and publication.
+    // Never replace an existing login's attributes. Exact duplicates are no-ops.
+    // Revoke local authentication before waiting for the kernel on logout.
+    {
+        let mut state = app_state().lock().await;
+        let sessions = &mut state.slow.active_login_sessions;
+        match (sessions.get(&sid), candidate.as_ref()) {
+            (Some(existing), Some(next)) => {
+                if !same_login(existing, next) {
+                    eprintln!("[SECURITY] teald-PAM: conflicting login sid={sid}");
+                }
+                return;
+            }
+            (Some(existing), None) if !owns_logout(existing, &event) => {
+                eprintln!("[SECURITY] teald-PAM: conflicting logout sid={sid}");
+                return;
+            }
+            (Some(_), None) => {
+                sessions.remove(&sid);
+            }
+            // An earlier ADD may have reached the kernel despite a lost ACK.
+            // A trusted logout must still attempt an idempotent DEL.
+            (None, None) => {}
+            (None, Some(_)) => {}
+        }
+    }
+
     let Some(writer) = pam_netlink_writer() else {
-        eprintln!(
-            "[ERROR] teald-PAM: Netlink TX writer is not initialized; refusing to publish session"
-        );
+        eprintln!("[ERROR] teald-PAM: Netlink TX writer is not initialized; sid={sid}");
         return;
     };
-    // Logout must not leave a stale authenticated SID in the kernel. Retry
-    // an uncertain Netlink ACK up to three times. The kernel DEL is idempotent.
+    // Kernel DEL is idempotent. Never restore local authentication on failure.
     let mut last_error = None;
     for _ in 0..(if add { 1 } else { 3 }) {
         match writer.send_pam_session_update(sid, loginuid, add).await {
@@ -369,82 +485,32 @@ async fn process_pam_event(event: PamLoginNotification) {
             "[CRITICAL] teald-PAM: kernel PAM session {} failed: sid={} loginuid={} error={}. Kernel and user login state may differ; inspect kernel logs.",
             if add { "registration" } else { "unregistration" }, sid, loginuid, err,
         );
-        // Never claim the local PAM session is authenticated when kernel ACK
-        // has not confirmed a successful update. Keep existing tickets intact.
-        // On logout failure, also drop local policy authentication.
-        if !add {
-            let mut state = app_state().lock().await;
-            if state
-                .slow
-                .active_login_sessions
-                .get(&sid)
-                .is_some_and(|session| session.uid == loginuid)
-            {
-                state.slow.active_login_sessions.remove(&sid);
-            }
-        }
         return;
     }
 
-    apply_pam_event_local(event).await;
-}
-
-/// Local policy state only; call after the kernel has accepted PAM update.
-async fn apply_pam_event_local(event: PamLoginNotification) {
-    let Some(sid) = event.audit_session_id.filter(|&v| v != u32::MAX) else {
-        return;
-    };
-    let Some(loginuid) = event.loginuid.filter(|&v| v != u32::MAX) else {
-        return;
-    };
-    if event.uid != loginuid {
-        return;
-    }
-    match event.action.as_str() {
-        "login" => {
-            let session = RegisteredSession {
-                uid: loginuid,
-                source_ip: event.source_ip,
-                auth_method: event.auth_method,
-            };
-            let audit_entry =
-                format!(
-                "[TEAL-AUDIT] SESSION_LOGIN sid={} uid={} tty={:?} source_ip={:?} auth_method={:?}",
-                sid, loginuid, event.session_tty,
-                session.source_ip.as_deref(), session.auth_method.as_deref(),
-            );
-            let mut state = app_state().lock().await;
-            state.slow.active_login_sessions.insert(sid, session);
-            eprintln!("{audit_entry}");
-        }
-        "logout" => {
-            let mut state = app_state().lock().await;
-            if state
-                .slow
-                .active_login_sessions
-                .get(&sid)
-                .is_some_and(|session| session.uid == loginuid)
-            {
-                state.slow.active_login_sessions.remove(&sid);
-                eprintln!(
-                    "[TEAL-AUDIT] SESSION_LOGOUT sid={} uid={} tty={:?}",
-                    sid, loginuid, event.session_tty
-                );
-            } else {
-                eprintln!(
-                    "[WARN] teald-PAM: local logout sid={} loginuid={} not registered",
-                    sid, loginuid
-                );
-            }
-        }
-        _ => {}
+    if let Some(session) = candidate {
+        let audit_entry = format!(
+            "[TEAL-AUDIT] SESSION_LOGIN sid={} uid={} tty={:?} source_ip={:?} auth_method={:?} service={:?}",
+            sid, loginuid, session.session_tty, session.source_ip, session.auth_method, session.pam_service,
+        );
+        app_state()
+            .lock()
+            .await
+            .slow
+            .active_login_sessions
+            .insert(sid, session);
+        eprintln!("{audit_entry}");
+    } else {
+        eprintln!(
+            "[TEAL-AUDIT] SESSION_LOGOUT sid={} uid={} tty={:?} service={:?}",
+            sid, loginuid, event.session_tty, event.pam_service
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{init_state, APP_STATE};
     use tokio::io::AsyncWriteExt;
 
     #[test]
@@ -458,6 +524,7 @@ mod tests {
             action: "login".into(),
             uid: 1000,
             session_tty: "ssh".into(),
+            pam_service: "sshd".into(),
             audit_session_id: Some(42),
             loginuid: Some(1000),
             source_ip: None,
@@ -507,42 +574,68 @@ mod tests {
         writer.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn process_pam_login_logout() {
-        if APP_STATE.get().is_none() {
-            init_state().await;
-        }
-
-        let login = PamLoginNotification {
+    fn event(service: &str, ip: Option<&str>) -> PamLoginNotification {
+        PamLoginNotification {
             action: "login".into(),
             uid: 1000,
-            session_tty: "ssh".into(),
-            audit_session_id: Some(451239),
+            session_tty: ":0".into(),
+            pam_service: service.into(),
+            audit_session_id: Some(42),
             loginuid: Some(1000),
-            source_ip: Some("192.0.2.10".into()),
-            auth_method: Some("publickey".into()),
-        };
-        apply_pam_event_local(login).await;
-
-        {
-            let state = app_state().lock().await;
-            let session = state.slow.active_login_sessions.get(&451239).unwrap();
-            assert_eq!(session.uid, 1000);
-            assert_eq!(session.source_ip.as_deref(), Some("192.0.2.10"));
+            source_ip: ip.map(str::to_owned),
+            auth_method: Some("password".into()),
         }
+    }
 
-        let logout = PamLoginNotification {
-            action: "logout".into(),
-            uid: 1000,
-            session_tty: "ssh".into(),
-            audit_session_id: Some(451239),
-            loginuid: Some(1000),
-            source_ip: None,
-            auth_method: None,
-        };
-        apply_pam_event_local(logout).await;
+    #[test]
+    fn only_login_entry_points_are_supported() {
+        for service in ["sshd", "login", "lightdm"] {
+            assert!(is_supported_login_service(service));
+            assert!(expected_pam_executable(service).is_some());
+        }
+        for service in [
+            "sudo",
+            "sudo-i",
+            "su",
+            "su-l",
+            "cron",
+            "systemd-user",
+            "lightdm-greeter",
+            "lightdm-autologin",
+            "gdm-password",
+            "sddm",
+            "",
+        ] {
+            assert!(!is_supported_login_service(service));
+            assert!(expected_pam_executable(service).is_none());
+            assert!(
+                verify_pam_service(&event(service, None), Path::new("/usr/sbin/lightdm")).is_err()
+            );
+        }
+    }
 
-        let state = app_state().lock().await;
-        assert!(!state.slow.active_login_sessions.contains_key(&451239));
+    #[test]
+    fn login_source_must_be_valid() {
+        assert!(login_session(&event("sshd", None)).is_err());
+        assert!(login_session(&event("sshd", Some("invalid"))).is_err());
+        assert!(login_session(&event("sshd", Some("192.0.2.10"))).is_ok());
+        assert!(login_session(&event("lightdm", None)).is_ok());
+        assert!(login_session(&event("login", Some("192.0.2.10"))).is_err());
+    }
+
+    #[test]
+    fn duplicate_login_and_logout_ownership() {
+        let original = event("lightdm", None);
+        let session = login_session(&original).unwrap();
+        assert!(same_login(&session, &login_session(&original).unwrap()));
+        let mut changed = original.clone();
+        changed.auth_method = None;
+        assert!(!same_login(&session, &login_session(&changed).unwrap()));
+        assert!(!owns_logout(&session, &event("sudo-i", None)));
+        assert!(!owns_logout(&session, &event("login", None)));
+        changed = original.clone();
+        changed.uid = 1001;
+        assert!(!owns_logout(&session, &changed));
+        assert!(owns_logout(&session, &original));
     }
 }

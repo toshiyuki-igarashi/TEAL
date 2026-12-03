@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 use pam_sys::raw::{pam_get_data, pam_get_item, pam_get_user, pam_set_data};
 use pam_sys::types::{PamHandle, PamItemType, PamReturnCode};
 
-use teal_common::{PamLoginNotification, PAM_SOCKET_PATH};
+use teal_common::{is_supported_login_service, PamLoginNotification, PAM_SOCKET_PATH};
 
 // TEAL内部で認証状態を引き回すための一意のメモリキー名
 const TEAL_AUTH_METHOD_KEY: &[u8] = b"teal_auth_method\0";
@@ -62,6 +62,7 @@ fn notify_teald(
     action: &str,
     identity: SessionIdentity,
     tty: &str,
+    service: &str,
     source_ip: Option<String>,
     auth_method: Option<String>,
 ) {
@@ -69,6 +70,7 @@ fn notify_teald(
         action: action.to_string(),
         uid: identity.uid,
         session_tty: tty.to_string(),
+        pam_service: service.to_string(),
         audit_session_id: identity.audit_session_id,
         loginuid: identity.loginuid,
         source_ip,
@@ -93,6 +95,21 @@ fn notify_teald(
     } else {
         eprintln!("[TEAL PAM] Failed to connect to teald PAM socket");
     }
+}
+
+/// PAM service is selected by the login application, not by the user shell.
+unsafe fn get_pam_service(pamh: *mut PamHandle) -> Option<String> {
+    let mut ptr: *const c_void = std::ptr::null();
+    // PAM_SERVICE = 1 (Linux-PAM ABI); use the same pam_get_item API as TTY.
+    if pam_get_item(pamh, 1, &mut ptr) != PamReturnCode::SUCCESS as c_int || ptr.is_null() {
+        return None;
+    }
+    Some(
+        CStr::from_ptr(ptr as *const c_char)
+            .to_str()
+            .ok()?
+            .to_owned(),
+    )
 }
 
 /// PamHandle からTTYを安全に一括取得する
@@ -152,12 +169,10 @@ unsafe fn get_session_info(pamh: *mut PamHandle) -> (Option<u32>, String, String
         None
     };
 
-    let source_ip = source_ip.and_then(|s| match s.parse::<IpAddr>() {
-        Ok(ip) => Some(ip.to_string()),
-        Err(_) => {
-            eprintln!("[TEAL PAM] Invalid source IP from PAM_RHOST: '{}'", s);
-            None
-        }
+    // Preserve nonempty unparseable RHOST: it must never become a local login.
+    let source_ip = source_ip.map(|s| match s.parse::<IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => s,
     });
 
     (uid, user, tty, source_ip)
@@ -216,6 +231,9 @@ pub unsafe extern "C" fn pam_sm_open_session(
     _argc: c_int,
     _argv: *const *const c_char,
 ) -> c_int {
+    let Some(service) = get_pam_service(pamh).filter(|s| is_supported_login_service(s)) else {
+        return PamReturnCode::IGNORE as c_int;
+    };
     // ユーザー名、TTY、接続元IPを取得
     let (uid_opt, user, tty, source_ip) = get_session_info(pamh);
 
@@ -232,6 +250,11 @@ pub unsafe extern "C" fn pam_sm_open_session(
         audit_session_id: read_audit_id("/proc/self/sessionid"),
         loginuid: read_audit_id("/proc/self/loginuid"),
     };
+
+    if identity.audit_session_id.map_or(true, |v| v == u32::MAX) || identity.loginuid != Some(uid) {
+        eprintln!("[TEAL PAM] Invalid audit identity for login service");
+        return PamReturnCode::SESSION_ERR as c_int;
+    }
 
     let identity_ptr = Box::into_raw(Box::new(identity));
 
@@ -273,7 +296,7 @@ pub unsafe extern "C" fn pam_sm_open_session(
         user, uid, tty, log_ip, log_auth
     );
 
-    notify_teald("login", identity, &tty, source_ip, auth_method);
+    notify_teald("login", identity, &tty, &service, source_ip, auth_method);
 
     PamReturnCode::SUCCESS as c_int
 }
@@ -292,6 +315,9 @@ pub unsafe extern "C" fn pam_sm_close_session(
     _argc: c_int,
     _argv: *const *const c_char,
 ) -> c_int {
+    let Some(service) = get_pam_service(pamh).filter(|s| is_supported_login_service(s)) else {
+        return PamReturnCode::IGNORE as c_int;
+    };
     let tty = get_session_tty(pamh);
 
     let mut data_ptr: *const c_void = std::ptr::null();
@@ -310,7 +336,7 @@ pub unsafe extern "C" fn pam_sm_close_session(
     };
 
     // ログイン時に保存した識別情報でログアウトを通知
-    notify_teald("logout", identity, &tty, None, None);
+    notify_teald("logout", identity, &tty, &service, None, None);
 
     PamReturnCode::SUCCESS as c_int
 }

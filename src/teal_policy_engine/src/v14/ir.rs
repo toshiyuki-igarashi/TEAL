@@ -615,6 +615,8 @@ pub struct RegisteredSession {
     pub uid: u32,
     pub source_ip: Option<String>,
     pub auth_method: Option<String>,
+    pub pam_service: String,
+    pub session_tty: String,
     // 将来的に login_time: chrono::DateTime<Utc> などを生やす拡張も容易です
 }
 
