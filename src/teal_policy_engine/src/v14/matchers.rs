@@ -11,8 +11,8 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use crate::ir::{
-    AccessContext, ActionMatcher, CompiledRule, LoginContextMatcher, ObjectKind, ObjectMatcher,
-    PathMatcher, RegisteredSession, SubjectMatcher, TimeConstraintMatcher,
+    AccessContext, ActionMatcher, CompiledRule, LoginContextMatcher, LoginSessionKind, ObjectKind,
+    ObjectMatcher, PathMatcher, RegisteredSession, SubjectMatcher, TimeConstraintMatcher,
 };
 use crate::types::{Action, SystemType};
 
@@ -149,7 +149,13 @@ fn match_subject(
 
     // 6) ログインコンテキストのチェック (別関数に委譲)
     if let Some(login_ctx) = &m.login_context {
-        if !match_login_context(login_ctx, allowed_ssh_networks, ctx, system_type) {
+        if !match_login_context(
+            login_ctx,
+            allowed_ssh_networks,
+            &ctx.session_tty,
+            ctx.registered_session.as_ref(),
+            system_type,
+        ) {
             return false;
         }
     }
@@ -157,109 +163,101 @@ fn match_subject(
     true
 }
 
-/// セッションの接続元IPが roles.json の許可範囲内かを検証するヘルパー
-// session.source_ip の有無だけでリモートかローカルかを判別
+/// カーネル由来の実行時TTY。短い名前と /dev/ 付きの表記を許容する。
+/// PAM_TTY や環境変数からの DISPLAY を実行時TTYの代用にしない。
+fn is_cui_terminal(tty: &str) -> bool {
+    let tty = tty.strip_prefix("/dev/").unwrap_or(tty);
+
+    let number = tty
+        .strip_prefix("pts/")
+        .or_else(|| tty.strip_prefix("pts"))
+        .or_else(|| tty.strip_prefix("tty"));
+
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 登録時のサービスと接続元の整合性を確認し、roles.json のUID別CIDRを評価する。
 fn is_ssh_source_allowed(
     allowed_ssh_networks: &HashMap<u32, Vec<IpNetwork>>,
     session: &RegisteredSession,
 ) -> bool {
-    let Some(allowed_nets) = allowed_ssh_networks.get(&session.uid) else {
-        return true; // 制限未設定のUIDは無条件パス
-    };
-
-    match session.source_ip.as_deref() {
-        // リモート接続（SSHなど）: 厳格にCIDR判定
-        Some(ip_str) => {
-            if let Ok(ip_addr) = ip_str.parse::<IpAddr>() {
-                allowed_nets.iter().any(|net| net.contains(ip_addr))
-            } else {
-                false // パース不能な不正IPは拒否
+    match (
+        session.pam_service.as_str(),
+        session.session_kind,
+        session.source_ip.as_deref(),
+    ) {
+        ("sshd", LoginSessionKind::Terminal, Some(ip)) => {
+            let Ok(addr) = ip.parse::<IpAddr>() else {
+                return false;
+            };
+            match allowed_ssh_networks.get(&session.uid) {
+                Some(nets) => nets.iter().any(|net| net.contains(addr)),
+                None => true, // 制限未設定のUIDは有効なIPなら許容
             }
         }
-        // ローカル接続（物理コンソール、ローカルGUI）: IPチェックを免除して許可
-        None => true,
+        ("login", LoginSessionKind::Terminal, None) | ("lightdm", LoginSessionKind::Gui, None) => {
+            true
+        }
+        _ => false,
     }
 }
 
-/// PAMセッションと実行時TTYに基づく高度な環境コンテキスト評価を行う
-fn match_login_context(
+/// 通常ルールと将来のManagement操作で共有するログインコンテキスト評価。
+/// registered_session は Audit SID / Login UID を照合済みのファクトに限る。
+/// GUI所属は人間による操作そのものの証明ではない。
+pub fn match_login_context(
     login_ctx: &LoginContextMatcher,
     allowed_ssh_networks: &HashMap<u32, Vec<IpNetwork>>,
-    ctx: &AccessContext,
+    session_tty: &str,
+    registered_session: Option<&RegisteredSession>,
     system_type: SystemType,
 ) -> bool {
-    // --- 1. 対話型TTY要求の評価 ---
-    if login_ctx.require_interactive_tty {
-        let is_cui_terminal =
-            ctx.session_tty.starts_with("pts") || ctx.session_tty.starts_with("tty");
+    let cui = is_cui_terminal(session_tty);
+    let gui = matches!(system_type, SystemType::Workstation)
+        && registered_session.is_some_and(|s| s.session_kind == LoginSessionKind::Gui);
 
-        let is_allowed_terminal = match system_type {
-            SystemType::Server => is_cui_terminal,
-            SystemType::Workstation => is_cui_terminal || ctx.session_tty.starts_with(':'),
-        };
+    if login_ctx.require_interactive_tty && !cui && !gui {
+        return false;
+    }
 
-        if !is_allowed_terminal {
+    // 明示的なファクト要求、またはTTYの代わりにGUI所属を用いる場合は
+    // 必ず台帳に紐付ける。TTYだけのルールは従来の独立した条件として維持する。
+    let requires_session = login_ctx.bind_registered_session
+        || login_ctx.auth_method.is_some()
+        || login_ctx.source_ip_network.is_some()
+        || (login_ctx.require_interactive_tty && !cui);
+    if !requires_session {
+        return true;
+    }
+
+    // Server / Workstation とも未登録セッションの救済は行わない。
+    let Some(session) = registered_session else {
+        return false;
+    };
+
+    if !is_ssh_source_allowed(allowed_ssh_networks, session) {
+        return false;
+    }
+
+    if let Some(required_auth) = &login_ctx.auth_method {
+        if session.auth_method.as_ref() != Some(required_auth) {
             return false;
         }
     }
 
-    // --- 2. PAMセッション紐付け（ファクト検証）の評価 ---
-    if login_ctx.bind_registered_session {
-        match &ctx.registered_session {
-            // 【A】PAM台帳に完全一致するセッションが存在する場合
-            Some(session) => {
-                // a) 認証方式の厳格照合
-                if let Some(required_auth) = &login_ctx.auth_method {
-                    if session.auth_method.as_ref() != Some(required_auth) {
-                        return false;
-                    }
-                }
-
-                // b) 接続元IPのCIDR範囲チェック
-                if let Some(network) = &login_ctx.source_ip_network {
-                    let ip_str = match &session.source_ip {
-                        Some(ip) => ip,
-                        None => return false, // ポリシーはIP制限を求めているが、セッションがローカル(None)のため拒否
-                    };
-
-                    // IPパースとCIDR包含判定
-                    if let Ok(ip_addr) = ip_str.parse::<IpAddr>() {
-                        if !network.contains(ip_addr) {
-                            return false; // 範囲外
-                        }
-                    } else {
-                        return false; // IPパースエラー
-                    }
-                }
-
-                // c) uidに紐付けられた接続元IPのCIDR範囲チェック
-                if !is_ssh_source_allowed(allowed_ssh_networks, session) {
-                    return false;
-                }
-            }
-
-            // 【B】PAM台帳に直接の一致が見つからなかった場合
-            None => {
-                match system_type {
-                    SystemType::Server => {
-                        // サーバー環境では言い訳無用で即座に拒否 (Fail-Safe)
-                        return false;
-                    }
-                    SystemType::Workstation => {
-                        // ワークステーション環境におけるGUI由来プロセスの遅延救済
-                        // IPや認証方式のファクト要求がある場合は、データがないため安全側に倒して拒否する
-                        if login_ctx.auth_method.is_some() || login_ctx.source_ip_network.is_some()
-                        {
-                            return false;
-                        }
-                        // 要求が単なる bind_registered_session だけであれば、GUIセッションとして救済（trueを返す）
-                    }
-                }
-            }
+    if let Some(network) = &login_ctx.source_ip_network {
+        let Some(addr) = session
+            .source_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+        else {
+            return false;
+        };
+        if !network.contains(addr) {
+            return false;
         }
     }
 
-    // すべてのチェックを通過した
     true
 }
 
@@ -403,5 +401,288 @@ mod time_constraint_tests {
     fn invalid_interval_fails_closed() {
         let c = monday_morning(0);
         assert!(!match_time_constraints_at(&[c], at(2026, 11, 2, 9, 30)));
+    }
+}
+
+#[cfg(test)]
+mod login_context_tests {
+    use super::*;
+
+    fn session(service: &str, kind: LoginSessionKind, ip: Option<&str>) -> RegisteredSession {
+        RegisteredSession {
+            uid: 1000,
+            source_ip: ip.map(str::to_owned),
+            auth_method: Some("password".into()),
+            pam_service: service.into(),
+            session_kind: kind,
+            session_tty: if kind == LoginSessionKind::Gui {
+                ":0"
+            } else {
+                "ssh"
+            }
+            .into(),
+        }
+    }
+
+    fn strict() -> LoginContextMatcher {
+        LoginContextMatcher {
+            source_ip_network: None,
+            auth_method: None,
+            require_interactive_tty: true,
+            bind_registered_session: true,
+        }
+    }
+
+    #[test]
+    fn kernel_tty_names() {
+        for tty in [
+            "pts0",
+            "pts1",
+            "pts12",
+            "pts/0",
+            "pts/1",
+            "/dev/pts/0",
+            "/dev/pts/1",
+            "tty3",
+            "/dev/tty3",
+        ] {
+            assert!(is_cui_terminal(tty), "valid terminal rejected: {tty:?}");
+        }
+
+        for tty in [
+            "",
+            "none",
+            "/dev/null",
+            ":0",
+            "ssh",
+            "pts",
+            "pts/",
+            "ptsabc",
+            "pts/abc",
+            "pts1abc",
+            "tty",
+            "ttyfake",
+        ] {
+            assert!(!is_cui_terminal(tty), "invalid terminal accepted: {tty:?}");
+        }
+    }
+
+    #[test]
+    fn registered_gui_is_interactive_only_on_workstation_without_tty() {
+        let gui = session("lightdm", LoginSessionKind::Gui, None);
+        let nets = HashMap::new();
+        for tty in ["", "/dev/null", ":0"] {
+            assert!(match_login_context(
+                &strict(),
+                &nets,
+                tty,
+                Some(&gui),
+                SystemType::Workstation
+            ));
+            assert!(!match_login_context(
+                &strict(),
+                &nets,
+                tty,
+                Some(&gui),
+                SystemType::Server
+            ));
+        }
+        for ty in [SystemType::Server, SystemType::Workstation] {
+            assert!(match_login_context(
+                &strict(),
+                &nets,
+                "/dev/pts/0",
+                Some(&gui),
+                ty
+            ));
+        }
+    }
+
+    #[test]
+    fn terminal_requires_actual_tty_when_requested() {
+        let ssh = session("sshd", LoginSessionKind::Terminal, Some("192.0.2.10"));
+        let local = session("login", LoginSessionKind::Terminal, None);
+        for ty in [SystemType::Server, SystemType::Workstation] {
+            assert!(match_login_context(
+                &strict(),
+                &HashMap::new(),
+                "pts/1",
+                Some(&ssh),
+                ty
+            ));
+            assert!(match_login_context(
+                &strict(),
+                &HashMap::new(),
+                "/dev/tty3",
+                Some(&local),
+                ty
+            ));
+            assert!(!match_login_context(
+                &strict(),
+                &HashMap::new(),
+                "/dev/null",
+                Some(&ssh),
+                ty
+            ));
+        }
+    }
+
+    #[test]
+    fn binding_never_rescues_unregistered_sessions() {
+        let mut rule = strict();
+        for ty in [SystemType::Server, SystemType::Workstation] {
+            for tty in ["/dev/pts/0", ":0", "/dev/null", ""] {
+                assert!(!match_login_context(&rule, &HashMap::new(), tty, None, ty));
+            }
+        }
+        rule.require_interactive_tty = false;
+        assert!(!match_login_context(
+            &rule,
+            &HashMap::new(),
+            "",
+            None,
+            SystemType::Workstation
+        ));
+    }
+
+    #[test]
+    fn tty_only_and_binding_only_remain_distinct() {
+        let mut rule = strict();
+        rule.bind_registered_session = false;
+        let nets = HashMap::new();
+        assert!(match_login_context(
+            &rule,
+            &nets,
+            "pts/0",
+            None,
+            SystemType::Workstation
+        ));
+        assert!(!match_login_context(
+            &rule,
+            &nets,
+            ":0",
+            None,
+            SystemType::Workstation
+        ));
+        let gui = session("lightdm", LoginSessionKind::Gui, None);
+        assert!(match_login_context(
+            &rule,
+            &nets,
+            "",
+            Some(&gui),
+            SystemType::Workstation
+        ));
+        rule.bind_registered_session = true;
+        rule.require_interactive_tty = false;
+        let ssh = session("sshd", LoginSessionKind::Terminal, Some("192.0.2.10"));
+        assert!(match_login_context(
+            &rule,
+            &nets,
+            "",
+            Some(&ssh),
+            SystemType::Server
+        ));
+    }
+
+    #[test]
+    fn roles_and_rule_cidr_and_auth_are_conjunctive() {
+        let ssh = session("sshd", LoginSessionKind::Terminal, Some("192.0.2.10"));
+        let nets = HashMap::from([(1000, vec!["192.0.2.0/24".parse::<IpNetwork>().unwrap()])]);
+        let mut rule = strict();
+        rule.auth_method = Some("password".into());
+        rule.source_ip_network = Some("192.0.2.0/25".parse().unwrap());
+        assert!(match_login_context(
+            &rule,
+            &nets,
+            "pts/0",
+            Some(&ssh),
+            SystemType::Server
+        ));
+        let outside = session("sshd", LoginSessionKind::Terminal, Some("192.0.2.200"));
+        assert!(!match_login_context(
+            &rule,
+            &nets,
+            "pts/0",
+            Some(&outside),
+            SystemType::Server
+        ));
+        let outside = session("sshd", LoginSessionKind::Terminal, Some("198.51.100.10"));
+        assert!(!match_login_context(
+            &strict(),
+            &nets,
+            "pts/0",
+            Some(&outside),
+            SystemType::Server
+        ));
+        rule.auth_method = Some("publickey".into());
+        assert!(!match_login_context(
+            &rule,
+            &nets,
+            "pts/0",
+            Some(&ssh),
+            SystemType::Server
+        ));
+        let gui = session("lightdm", LoginSessionKind::Gui, None);
+        assert!(match_login_context(
+            &strict(),
+            &nets,
+            "",
+            Some(&gui),
+            SystemType::Workstation
+        ));
+        rule.auth_method = None;
+        assert!(!match_login_context(
+            &rule,
+            &nets,
+            "",
+            Some(&gui),
+            SystemType::Workstation
+        ));
+    }
+
+    #[test]
+    fn invalid_source_fails_even_without_uid_cidr() {
+        let nets = HashMap::new();
+        for ip in [None, Some("invalid")] {
+            let ssh = session("sshd", LoginSessionKind::Terminal, ip);
+            assert!(!match_login_context(
+                &strict(),
+                &nets,
+                "pts/0",
+                Some(&ssh),
+                SystemType::Server
+            ));
+        }
+        let invalid = session("systemd-user", LoginSessionKind::Gui, None);
+        assert!(!match_login_context(
+            &strict(),
+            &nets,
+            "",
+            Some(&invalid),
+            SystemType::Workstation
+        ));
+    }
+
+    #[test]
+    fn explicit_facts_cannot_be_silently_ignored_without_bind_flag() {
+        let mut rule = strict();
+        rule.bind_registered_session = false;
+        rule.auth_method = Some("password".into());
+        assert!(!match_login_context(
+            &rule,
+            &HashMap::new(),
+            "pts/0",
+            None,
+            SystemType::Server
+        ));
+        rule.auth_method = None;
+        rule.source_ip_network = Some("192.0.2.0/24".parse().unwrap());
+        assert!(!match_login_context(
+            &rule,
+            &HashMap::new(),
+            "pts/0",
+            None,
+            SystemType::Server
+        ));
     }
 }

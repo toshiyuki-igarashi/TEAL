@@ -609,6 +609,13 @@ pub struct AccessContext {
     pub registered_session: Option<RegisteredSession>,
 }
 
+/// 検証済みログイン入口の種別。実行時TTYとは独立した属性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginSessionKind {
+    Terminal,
+    Gui,
+}
+
 /// tealdのAppState内でユーザーセッションのファクト（事実）を保持する構造体
 #[derive(Debug, Clone)]
 pub struct RegisteredSession {
@@ -616,6 +623,7 @@ pub struct RegisteredSession {
     pub source_ip: Option<String>,
     pub auth_method: Option<String>,
     pub pam_service: String,
+    pub session_kind: LoginSessionKind,
     pub session_tty: String,
     // 将来的に login_time: chrono::DateTime<Utc> などを生やす拡張も容易です
 }

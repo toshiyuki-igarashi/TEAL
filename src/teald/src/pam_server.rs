@@ -23,7 +23,7 @@ use tokio::time::timeout;
 use teal_common::{
     is_supported_login_service, PamLoginNotification, PAM_SOCKET_PATH, TEAL_SOCKET_ROOT,
 };
-use teal_policy_engine::ir::RegisteredSession;
+use teal_policy_engine::ir::{LoginSessionKind, RegisteredSession};
 
 use crate::netlink::pam_netlink_writer;
 use crate::state::app_state;
@@ -185,9 +185,13 @@ fn verify_pam_service(event: &PamLoginNotification, exe: &Path) -> io::Result<()
 
 fn login_session(event: &PamLoginNotification) -> io::Result<RegisteredSession> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid PAM login source");
-    let source_ip = match (event.pam_service.as_str(), event.source_ip.as_deref()) {
-        ("sshd", Some(ip)) => Some(ip.parse::<IpAddr>().map_err(|_| invalid())?.to_string()),
-        ("login" | "lightdm", None) => None,
+    let (session_kind, source_ip) = match (event.pam_service.as_str(), event.source_ip.as_deref()) {
+        ("sshd", Some(ip)) => (
+            LoginSessionKind::Terminal,
+            Some(ip.parse::<IpAddr>().map_err(|_| invalid())?.to_string()),
+        ),
+        ("login", None) => (LoginSessionKind::Terminal, None),
+        ("lightdm", None) => (LoginSessionKind::Gui, None),
         _ => return Err(invalid()),
     };
     Ok(RegisteredSession {
@@ -195,6 +199,7 @@ fn login_session(event: &PamLoginNotification) -> io::Result<RegisteredSession> 
         source_ip,
         auth_method: event.auth_method.clone(),
         pam_service: event.pam_service.clone(),
+        session_kind,
         session_tty: event.session_tty.clone(),
     })
 }
@@ -202,6 +207,7 @@ fn login_session(event: &PamLoginNotification) -> io::Result<RegisteredSession> 
 fn same_login(a: &RegisteredSession, b: &RegisteredSession) -> bool {
     a.uid == b.uid
         && a.pam_service == b.pam_service
+        && a.session_kind == b.session_kind
         && a.session_tty == b.session_tty
         && a.source_ip == b.source_ip
         && a.auth_method == b.auth_method
@@ -621,6 +627,25 @@ mod tests {
         assert!(login_session(&event("sshd", Some("192.0.2.10"))).is_ok());
         assert!(login_session(&event("lightdm", None)).is_ok());
         assert!(login_session(&event("login", Some("192.0.2.10"))).is_err());
+    }
+
+    #[test]
+    fn session_kind_is_derived_from_verified_login_service() {
+        assert_eq!(
+            login_session(&event("sshd", Some("192.0.2.10")))
+                .unwrap()
+                .session_kind,
+            LoginSessionKind::Terminal
+        );
+        assert_eq!(
+            login_session(&event("login", None)).unwrap().session_kind,
+            LoginSessionKind::Terminal
+        );
+        assert_eq!(
+            login_session(&event("lightdm", None)).unwrap().session_kind,
+            LoginSessionKind::Gui
+        );
+        assert!(login_session(&event("systemd-user", None)).is_err());
     }
 
     #[test]

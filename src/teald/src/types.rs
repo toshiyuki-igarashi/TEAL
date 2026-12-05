@@ -183,7 +183,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 指定されたTTYとUIDが、PAMで認証済みの正規セッションか厳密に検証し、成功すればセッション情報を返す
+    /// Audit SID と Login UID を台帳に照合する。実行時TTYの評価はポリシー側で行う。
     pub fn check_registered_session(
         &self,
         audit_session_id: Option<u32>,

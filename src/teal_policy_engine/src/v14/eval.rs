@@ -29,8 +29,9 @@ mod managed_scope_decision_tests {
     use crate::ir::{
         ActionMatcher, AuditCfg, CompiledDefaults, CompiledPolicy, CompiledPreApproval,
         CompiledPreApprovalDefaults, CompiledRolesCore, CompiledRule, GroupRoleIndex,
-        ManagedScopeIndex, ObjectMatcher, PathMatcher, PolicyVersion, RoleCatalog, SubjectMatcher,
-        SubjectRoleIndex, TicketProfile,
+        LoginContextMatcher, LoginSessionKind, ManagedScopeIndex, ObjectMatcher, PathMatcher,
+        PolicyVersion, RegisteredSession, RoleCatalog, SubjectMatcher, SubjectRoleIndex,
+        TicketProfile,
     };
     use crate::types::{Action, AuditLevel, Effect, RuleType, SystemType};
     use std::collections::{HashMap, HashSet};
@@ -151,5 +152,38 @@ mod managed_scope_decision_tests {
             ),
             Decision::NoMatchManaged
         ));
+    }
+
+    #[test]
+    fn managed_login_rule_requires_registered_gui_on_workstation() {
+        let mut policy = bundle();
+        policy.policy.rules[0].effect = Effect::Allow;
+        policy.policy.rules[0].subject.login_context = Some(LoginContextMatcher {
+            source_ip_network: None,
+            auth_method: None,
+            require_interactive_tty: true,
+            bind_registered_session: true,
+        });
+        policy.policy.system_type = SystemType::Workstation;
+        let mut ctx = context(0, "/etc/teal.d/roles.json", Action::Write);
+        ctx.session_tty = "/dev/null".into();
+        assert!(matches!(evaluate(&policy, &ctx), Decision::NoMatchManaged));
+        ctx.registered_session = Some(RegisteredSession {
+            uid: 1000,
+            source_ip: None,
+            auth_method: Some("password".into()),
+            pam_service: "lightdm".into(),
+            session_kind: LoginSessionKind::Gui,
+            session_tty: ":0".into(),
+        });
+        assert!(
+            matches!(evaluate(&policy, &ctx), Decision::Matched(r) if r.effect == Effect::Allow)
+        );
+        policy.policy.system_type = SystemType::Server;
+        assert!(matches!(evaluate(&policy, &ctx), Decision::NoMatchManaged));
+        ctx.session_tty = "/dev/pts/0".into();
+        assert!(matches!(evaluate(&policy, &ctx), Decision::Matched(_)));
+        ctx.registered_session = None;
+        assert!(matches!(evaluate(&policy, &ctx), Decision::NoMatchManaged));
     }
 }
