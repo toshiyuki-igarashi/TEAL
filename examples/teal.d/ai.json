@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "enabled": true,
-  "provider": "groq",
+  "enabled": false,
+  "provider": "gemini",
   "ollama": {
     "endpoint": "http://127.0.0.1:11434",
     "model": "qwen3:1.7b",
@@ -12,7 +12,7 @@
     "timeout_seconds": 120
   },
   "gemini": {
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.8-flash",
     "timeout_seconds": 120
   },
   "collector": {

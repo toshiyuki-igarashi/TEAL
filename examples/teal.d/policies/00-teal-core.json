@@ -1,0 +1,282 @@
+{
+  "version": "1.4",
+  "system_type": "server",
+  "ttl_minutes": 10,
+  "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
+  "rules": [
+
+    {
+      "id": "allow-security-officer-read-staging",
+      "subject": {
+        "roles": ["admin", "security_officer"],
+        "origin_program": "/usr/bin/less",
+        "login_context": {
+          "bind_registered_session": true,
+          "require_interactive_tty": true
+        }
+      },
+      "object": {
+        "path": "prefix:/etc/teal.d/new/"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow security officers to inspect staged policy files before MPA approval"
+    },
+    {
+      "id": "allow-tealadmin-edit-staging",
+      "subject": {
+        "roles": ["admin"],
+        "origin_program": "/usr/bin/vim.basic",
+        "login_context": {
+          "bind_registered_session": true,
+          "require_interactive_tty": true
+        }
+      },
+      "object": {
+        "path": "prefix:/etc/teal.d/new/"
+      },
+      "action": {
+        "ops": [
+          "READ",
+          "WRITE",
+	  "FILE_DELETE",
+          "FILE_UNLINK",
+          "FILE_CHMOD",
+          "FILE_CHOWN"
+        ]
+      },
+      "effect": "allow",
+      "reason": "Allow authenticated TEAL administrator to edit staged policy files"
+    },
+    {
+      "id": "allow-tealadmin-rename-staging",
+      "subject": {
+        "roles": ["admin"],
+        "origin_program": "/usr/bin/vim.basic",
+        "login_context": {
+          "bind_registered_session": true,
+          "require_interactive_tty": true
+        }
+      },
+      "object": {
+        "path": "prefix:/etc/teal.d/new/",
+        "new_path": "prefix:/etc/teal.d/new/"
+      },
+      "action": {
+        "ops": ["FILE_RENAME"]
+      },
+      "effect": "allow",
+      "reason": "Allow Vim to rename temporary and backup files within staging"
+    },
+    {
+      "id": "allow-tealadmin-read-policy-bundle",
+      "subject": {
+        "roles": ["admin", "security_officer"],
+        "origin_program": "/usr/local/bin/teal-cli",
+        "login_context": {
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "prefix:/etc/teal.d/"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow authenticated TEAL administrator to inspect active policy bundle"
+    },
+    {
+      "id": "allow-tealadmin-cli-execution",
+      "rule_type": "standard",
+      "subject": {
+        "roles": ["admin"],
+        "origin_program": "/usr/bin/bash",
+        "origin_applet": "bash",
+        "login_context": {
+          "require_interactive_tty": true,
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/usr/local/bin/teal-cli"
+      },
+      "action": {
+        "ops": [
+          "READ",
+          "EXECUTE"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Allow interactive tealadmin session to execute TEAL CLI",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-security-officer-cli-execution",
+      "rule_type": "standard",
+      "subject": {
+        "roles": [
+          "security_officer"
+        ],
+        "origin_program": "/usr/bin/bash",
+        "origin_applet": "bash",
+        "login_context": {
+          "require_interactive_tty": true,
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/usr/local/bin/teal-cli"
+      },
+      "action": {
+        "ops": [
+          "READ",
+          "EXECUTE"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "reason": "Allow authenticated security officer to launch TEAL CLI; command authorization remains separate"
+    },
+    {
+      "id": "teal-core-daemon",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/usr/local/sbin/teald"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Require approval to alter authorization daemon executable"
+    },
+    {
+      "id": "teal-core-cli",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/usr/local/bin/teal-cli"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Require approval to alter management CLI executable"
+    },
+    {
+      "id": "teal-core-pam",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/lib/x86_64-linux-gnu/security/pam_teal.so"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Require approval to alter TEAL PAM module"
+    },
+    {
+      "id": "teal-core-service",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/systemd/system/teald.service"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Require approval to alter TEAL daemon service unit"
+    },
+    {
+      "id": "teal-core-service-overrides",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "prefix:/etc/systemd/system/teald.service.d/"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Require approval to alter service overrides"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+# TEAL server reference configuration (PoC)
+
+This is the unchanged nine-JSON configuration exported from the Ubuntu 24.04.5 QEMU guest running Linux 6.8.12-teal after Test 17. It contains six policy files and 53 rules. The recorded test policy hash is `6f2dc3f9b4765ca8d398717dcb42f56913cc4ad871d73a1444a970e64ad31393` (not independently recomputed here). Reference code: `81a1563`; test documentation: `70a2d17`.
+
+**AUDIT first. Not a production-ready universal policy.** Copy the configuration to a private working directory, adapt it, and install following `build-teal-system.md`. See `operational-guide-poc.md` for policy adaptation, MPA, validation and recovery. Never overwrite an active installation with these files; use the approved policy update workflow.
+
+| Setting | Reference value / adaptation |
+|---|---|
+| roles.json | root 0 = system_admin; 1000 = security_officer; 1001 = admin; 1002 = user; map actual accounts; sysadmin 1003 used sudo in the guest |
+| system_type | server in every policy file; workstation requires additional GUI service permissions and validation |
+| 00-teal-core.json | bash, less, vim.basic and installed TEAL executable paths |
+| 10-platform-trust.json | actual boot kernel/initrd paths, PAM, sudo, sshd and systemd executable paths |
+| 40-security-notification.json | mailer UID 999; adapt to actual UID if enabled |
+| management.json | START and NOTIFY without MPA; STOP, POLICY_UPDATE and FLUSH with one security_officer approval |
+
+The six files are loaded in bundle order. Keep the reference order and overlapping rules until their effects have been reviewed and retested. In particular, 31-enforce-prerequisites.json permits some sudo reads without registered login context. Do not claim mandatory login context for all management operations. Socket alias protection (RIM), full workstation ENFORCE, full unattended-upgrade regression, and approved WRITE regression remain outstanding. The optional mailer.json template is included separately from the unchanged nine JSON policy files; no notifications.json is needed in the tested configuration. SMTP credentials are not included. If notification delivery is not installed, remove 40-security-notification.json from the working bundle and omit that file when deploying; retain the socket-deny rule. This variant requires its own AUDIT verification. Never commit credentials or private BLS keys.
+
+## Optional email notifications
+
+Create the dedicated non-login `teal-mailer` account, adapt its UID in `40-security-notification.json`, and edit the example sender and recipient in `mailer.json`. Install the binary and the units in `examples/systemd/` using the Build Guide. Enable only `teal-mailer.socket`; configure the two encrypted systemd credentials on the target host. Grant traversal of `/etc/teal.d` and read permission on `mailer.json` only; do not add the mailer to TEAL administrative groups. The supplied `teald.service` is the basic non-AI unit from the guide. The mailer units match the tested guest. Test 17 confirmed DENY delivery; fresh installation using this package and AI delivery remain unverified.
+
+
+## Optional AI Interface
+
+`ai.json` reproduces the supplied AI configuration with `enabled: false`. It is a separate template, not a policy file or a bundle entry. Basic TEAL and DENY notifications do not require AI. To enable analysis, follow Build Guide Appendix D and Operational Guide Appendix A. The current loader path is `/etc/teal.d/ai.json`. Cloud adapters use `GEMINI_API_KEY` or `GROQ_API_KEY` and reject missing or empty keys. The cloud model names are examples, not verified current service availability. Do not commit keys. The base teald.service deliberately has no mandatory AI EnvironmentFile.

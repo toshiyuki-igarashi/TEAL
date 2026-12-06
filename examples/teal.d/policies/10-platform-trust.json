@@ -1,0 +1,499 @@
+{
+  "version": "1.4",
+  "system_type": "server",
+  "ttl_minutes": 10,
+  "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
+  "rules": [
+    {
+      "id": "allow-systemd-executor-read-pam-session",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/lib/systemd/systemd-executor"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow systemd executor to read PAM session configuration"
+    },
+    {
+      "id": "allow-cron-read-pam-common-auth",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/sbin/cron"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow cron to read PAM authentication configuration"
+    },
+    {
+      "id": "allow-cron-read-pam-common-session",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/sbin/cron"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow cron to read PAM session configuration"
+    },
+    {
+      "id": "allow-systemd-executor-read-pam-auth",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/lib/systemd/systemd-executor"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow systemd executor to load PAM authentication configuration"
+    },
+    {
+      "id": "allow-sudo-read-sudoers-with-context",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "login_context": {
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/etc/sudoers"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "reason": "Allow authenticated sudo invocation to read its required configuration; not a WRITE permission"
+    },
+    {
+      "id": "allow-sudo-read-sudoers-dir-with-context",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "login_context": {
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/etc/sudoers.d"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "reason": "Allow authenticated sudo invocation to read its required configuration; not a WRITE permission"
+    },
+    {
+      "id": "allow-sudo-read-sudoers-dropins",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "login_context": {
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "prefix:/etc/sudoers.d/"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "reason": "Allow authenticated sudo invocation to read its required configuration; not a WRITE permission"
+    },
+    {
+      "id": "allow-sshd-read-pam-sshd",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/sbin/sshd"
+      },
+      "object": {
+        "path": "/etc/pam.d/sshd"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow sshd to load PAM configuration before login session registration"
+    },
+    {
+      "id": "allow-sshd-read-pam-common-auth",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/sbin/sshd"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow sshd to load PAM configuration before login session registration"
+    },
+    {
+      "id": "allow-sshd-read-pam-common-session",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/sbin/sshd"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow sshd to load PAM configuration before login session registration"
+    },
+    {
+      "id": "allow-sudo-read-pam-auth",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "login_context": {
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "reason": "Allow authenticated sudo invocation to read its required configuration; not a WRITE permission"
+    },
+    {
+      "id": "allow-sudo-read-pam-session",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "login_context": {
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "reason": "Allow authenticated sudo invocation to read its required configuration; not a WRITE permission"
+    },
+    {
+      "id": "os-pam-sshd",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/pam.d/sshd"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect SSH authentication and TEAL session registration"
+    },
+    {
+      "id": "os-pam-common-session",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect system-wide PAM session configuration"
+    },
+    {
+      "id": "os-pam-common-auth",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect system-wide PAM authentication configuration"
+    },
+    {
+      "id": "allow-sshd-read-config",
+      "rule_type": "standard",
+      "subject": {
+          "uid": 0,
+          "origin_program": "/usr/sbin/sshd"
+      },
+      "object": {
+          "path": "/etc/ssh/sshd_config"
+      },
+      "action": {
+          "ops": ["READ"]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+          "enabled": false
+      },
+      "reason": "Allow SSH server to read its configuration",
+      "ticket_profile": {
+          "silent_io": false,
+          "inherit": false,
+          "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-sshd-generator-read-config",
+      "rule_type": "standard",
+      "subject": {
+          "uid": 0,
+          "origin_program": "/usr/lib/systemd/system-generators/sshd-socket-generator"
+      },
+      "object": {
+          "path": "/etc/ssh/sshd_config"
+      },
+      "action": {
+          "ops": ["READ"]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+          "enabled": false
+      },
+      "reason": "Allow systemd SSH socket generator to read SSH configuration",
+      "ticket_profile": {
+          "silent_io": false,
+          "inherit": false,
+          "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "os-sshd-config",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/ssh/sshd_config"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect remote access configuration"
+    },
+    {
+      "id": "os-sudoers",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/sudoers"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect sudo privilege configuration"
+    },
+    {
+      "id": "os-sudoers-d",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "prefix:/etc/sudoers.d/"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect sudo drop-in policies"
+    },
+    {
+      "id": "os-grub-config",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/etc/default/grub"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect kernel boot policy input"
+    },
+    {
+      "id": "os-boot-teal-kernel",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/boot/vmlinuz-6.8.12-teal"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect installed TEAL kernel image"
+    },
+    {
+      "id": "os-boot-teal-initrd",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "/boot/initrd.img-6.8.12-teal"
+      },
+      "action": {
+        "ops": [
+          "WRITE",
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect installed TEAL initramfs"
+    }
+  ]
+}

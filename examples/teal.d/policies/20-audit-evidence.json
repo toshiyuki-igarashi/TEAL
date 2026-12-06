@@ -1,0 +1,99 @@
+{
+  "version": "1.4",
+  "system_type": "server",
+  "ttl_minutes": 10,
+  "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
+  "rules": [
+    {
+      "id": "allow-teal-logview-read-audit",
+      "subject": {
+        "roles": [ "system_admin" ],
+        "origin_program": "/usr/local/bin/teal-logview"
+      },
+      "object": {
+        "path": "/var/log/teal/audit.jsonl"
+      },
+      "action": {
+        "ops": ["READ"]
+      },
+      "effect": "allow",
+      "reason": "Allow TEAL log viewer to read audit records"
+    },
+    {
+      "id": "audit-log-deletion",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "prefix:/var/log/teal/"
+      },
+      "action": {
+        "ops": [
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Prevent deletion or replacement of TEAL audit logs; normal appends are intentionally allowed"
+    },
+    {
+      "id": "audit-epoch-deletion",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "prefix:/var/lib/teal/epochs/"
+      },
+      "action": {
+        "ops": [
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect stored TEAL policy generations"
+    },
+    {
+      "id": "audit-notification-deletion",
+      "subject": {
+        "roles": [
+          "system_admin"
+        ]
+      },
+      "object": {
+        "path": "prefix:/var/lib/teal/notifications/"
+      },
+      "action": {
+        "ops": [
+          "FILE_UNLINK"
+        ]
+      },
+      "effect": "need_approval",
+      "mpa": {
+        "threshold": 1,
+        "approver_roles": [
+          "security_officer"
+        ]
+      },
+      "reason": "Protect queued TEAL security notifications"
+    }
+  ]
+}

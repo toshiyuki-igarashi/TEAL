@@ -245,191 +245,145 @@ sudo install -o root -g root -m 0755 target/release/teal-logview /usr/local/bin/
 sudo install -o root -g root -m 0755 target/release/teal-bench /usr/local/bin/
 ```
 
-#### Initialize Configuration Directory & Skeleton Files
+#### Prepare Accounts and Install the Reference Configuration
 
-**Policy v1.4 managed-scope behavior:** TEAL constructs the managed scope from the compiled policy rules. A request outside that scope returns `Pass` (NotManaged). Inside the scope, the first matching rule determines the effect; if no rule matches, the request returns `NoMatchManaged` (DENY decision). The obsolete top-level `default_effect` and `default_reason` fields are unsupported and rejected by strict validation. This policy decision is distinct from the kernel's AUDIT/ENFORCE handling.
+These instructions are for a **fresh, isolated Ubuntu 24.04 evaluation installation**, not an existing TEAL policy tree. Start in AUDIT. For policy semantics, target adaptation and production readiness, see [Operational Guide](./operational-guide-poc.md).
 
+##### 1. Prepare accounts and groups
 
-
-Before starting the daemon, the required configuration paths and fixed skeleton files must exist to prevent the core parser from failing on startup.
-
-> **NOTICE:** The following configuration files deploy a pragmatic reference scenario where the root user (`admin`) can control execution states, but engine termination (`stop`) mandates Multi-Party Authorization (MPA) from a Security Officer. **Please adjust these logic structure values according to your specific target deployment system environment and organizational controls.** All generated skeletons strictly conform to TEAL v1.0 and v1.4 strict validation schemas.
+Use separate human accounts for TEAL administration (`tealadmin`) and approval (`tealofficer` in this guide; the reference VM used `toshiyuki`). Use an existing trusted sudo-capable account for OS administration (the VM used `sysadmin`). Root is `system_admin`, not `admin`. Do not grant sudo merely to enable TEAL administration or approval.
 
 ```bash
-# Create the structural hierarchy
-sudo mkdir -p /etc/teal.d/policies
-sudo mkdir -p /var/log/teal
-sudo mkdir -p /var/lib/teal/epochs
-sudo mkdir -p /var/lib/teal/notifications
-
-# 1. Deploy Management Policy (Enforces teal-cli start/stop & MPA conditions)
-sudo tee /etc/teal.d/management.json >/dev/null <<'EOF'
-{
-  "controls": {
-    "start": {
-      "description": "Initiate TEAL core execution engine",
-      "initiator_roles": ["admin"],
-      "mpa": {
-        "enabled": false
-      }
-    },
-    "stop": {
-      "description": "Terminate TEAL core execution engine protection loop",
-      "initiator_roles": ["admin"],
-      "mpa": {
-        "enabled": true,
-        "threshold": 1,
-        "approver_roles": ["security_officer"],
-        "timeout_minutes": 30
-      }
-    }
-  }
-}
-EOF
-
-# 2. Deploy Bundle Entrypoint Loader (Conforms to bundle_v1_0.schema.json)
-sudo tee /etc/teal.d/bundle.json >/dev/null <<'EOF'
-{
-  "schema_version": "1.0",
-  "name": "PoC Baseline Bundle",
-  "policy_files": [
-    "00-base.json"
-  ]
-}
-EOF
-
-# 3. Initialize Roles Map Definition (Conforms to roles_v1_0.schema.json)
-sudo tee /etc/teal.d/roles.json >/dev/null <<'EOF'
-{
-  "schema_version": "1.0",
-  "roles": [
-    {
-      "name": "user",
-      "description": "Normal user."
-    },
-    {
-      "name": "admin",
-      "description": "Normal operator who can request privileged actions."
-    },
-    {
-      "name": "security_officer",
-      "description": "Can approve requests (general approver)."
-    }
-  ],
-  "assignments": [
-    { "uid":    0, "roles": [ "admin", "user" ] },
-    { "uid": 1000, "roles": [ "security_officer", "user" ] }
-  ],
-  "group_assignments": [],
-  "defaults": {
-    "roles_for_unknown_user": [ "user" ],
-    "deny_if_role_unknown": false
-  }
-}
-EOF
-
-# 4. Deploy Base Policy Rule Example (Conforms to policy_v1_4.schema.json)
-sudo tee /etc/teal.d/policies/00-base.json >/dev/null <<'EOF'
-{
-  "version": "1.4",
-  "system_type": "workstation",
-  "ttl_minutes": 10,
-  "sweep_minutes": 5,
-  "pre_approval_defaults": { 
-    "ttl_sec_default": 600, 
-    "ttl_sec_max": 900 
-  },
-  "rules": [
-    {
-      "id": "protect-etc-shadow",
-      "subject": {
-        "roles": ["admin"]
-      },
-      "object": {
-        "path": "/etc/shadow"
-      },
-      "action": {
-        "ops": ["READ"]
-      },
-      "effect": "need_approval",
-      "mpa": {
-        "threshold": 1,
-        "approver_roles": ["security_officer"]
-      },
-      "reason": "Reading /etc/shadow requires explicit approval."
-    }
-  ]
-}
-EOF
-
-# 5. Enable TEAL PAM Module for System-Wide Session Tracking
-# This hooks TEAL into sshd, login, and sudo
-# Ensure we don't append it multiple times
-
-# --- A. common-session (セッション管理) の設定 ---
-if ! grep -q "pam_teal.so" /etc/pam.d/common-session; then
-  echo "session optional pam_teal.so" | sudo tee -a /etc/pam.d/common-session >/dev/null
-  echo "TEAL PAM module enabled in /etc/pam.d/common-session"
-else
-  echo "TEAL PAM module already configured in /etc/pam.d/common-session"
-fi
-
-# --- B. common-auth (認証管理) の設定 ---
-# 独立した if 文に分けることで、common-session だけが設定済みの既存環境でも確実に追記されます
-if ! grep -q "pam_teal.so" /etc/pam.d/common-auth; then
-  echo "auth optional pam_teal.so" | sudo tee -a /etc/pam.d/common-auth >/dev/null
-  echo "TEAL PAM module enabled in /etc/pam.d/common-auth"
-else
-  echo "TEAL PAM module already configured in /etc/pam.d/common-auth"
-fi
+sudo apt install -y acl vim less openssh-server
+getent group teal >/dev/null || sudo groupadd --system teal
+getent group teal-review >/dev/null || sudo groupadd --system teal-review
+id tealadmin >/dev/null 2>&1 || sudo adduser tealadmin
+id tealofficer >/dev/null 2>&1 || sudo adduser tealofficer
+sudo usermod -aG teal-review tealadmin
+sudo usermod -aG teal-review tealofficer
+id tealadmin; id tealofficer
 ```
 
-##### Configuration & Policy Directory Structure
+If using existing accounts, substitute their names throughout. Group membership takes effect on a new login. For optional mail delivery, create the dedicated account before adapting the mailer UID:
 
-TEAL processes rules using a structured, multi-layered directory design. Except for individual dynamic policy files inside the sub-directories, **all core file and directory names are strictly fixed**.
-
-```text
-/etc/teal.d/
-├── bundle.json          # FIXED: Top-level entrypoint mapping active policy targets [schema v1.0]
-├── management.json      # FIXED: Management Governance Policy (Governs teal-cli start/stop & MPA)
-├── policies/            # FIXED: Target storage directory for granular policy rules
-│   └── 00-base.json     # DYNAMIC: Arbitrary policy file specified inside bundle.json array [schema v1.4]
-└── roles.json           # FIXED: Standard role assignments registry file [schema v1.0]
+```bash
+getent group teal-mailer >/dev/null || sudo groupadd --system teal-mailer
+id teal-mailer >/dev/null 2>&1 || sudo useradd --system --gid teal-mailer --no-create-home --shell /usr/sbin/nologin teal-mailer
+id teal-mailer
 ```
 
-##### Configuration Component Definitions
+Run these commands only if enabling notifications. The mailer must not belong to teal or teal-review.
 
-* **`bundle.json` (Fixed Name):** The foundational configuration loader validation profile. It specifies the schema version tracking metadata along with an array list of target JSON files stored within the `policies/` directory that must be dynamically interpreted and locked into the engine state.
-* **`management.json` (Fixed Name):** **The Management Governance Policy.** This crucial file controls the execution authorization for administrative commands (`teal-cli start` and `teal-cli stop`). It explicitly defines which system UIDs map to administrative management roles, who can initiate state changes, and what Multi-Party Authorization (MPA) thresholds (e.g., specific approver roles and quorum size) are required to execute them.
-* **`policies/` Directory:** Holds your granular runtime interception domain logic. Files here use arbitrary string names matching the schema constraints (e.g., `00-base.json`), specified by their direct names within the `bundle.json` targets tracking array.
-* **`roles.json` (Fixed Path & Name):** Defines administrative Subject-to-Role mappings, system assignment constraints, default roles for unmapped system entities, and fallback enforcement modes.
+##### 2. Copy and adapt the reference files
+
+```bash
+cd ~/TEAL
+umask 077
+WORK=$(mktemp -d "$HOME/teal-config.XXXXXXXX")
+cp -r examples/teal.d/. "$WORK/"
+printf 'Working configuration: %s\n' "$WORK"
+id -u tealadmin; id -u tealofficer
+ls -l /boot/vmlinuz-* /boot/initrd.img-*
+readlink -f /usr/bin/bash /usr/bin/vi /usr/bin/less /usr/sbin/sshd
+```
+
+Edit the working copies using the actual account IDs and installed paths:
+
+| File | Minimum adaptation |
+| --- | --- |
+| roles.json | Map actual admin and security_officer UIDs, review other assignments and unknown-user handling. Keep root as system_admin. Avoid duplicate UID entries. |
+| management.json | Verify role separation, initiator roles, MPA threshold and availability of the approver. Retain STOP, POLICY_UPDATE and FLUSH protection. |
+| policies/*.json | Use a consistent system_type. This reference is server; workstation requires GUI policy adaptation before ENFORCE. Review all program paths, UID selectors and origin_applet constraints. |
+| 00-teal-core.json | Match actual shell, editor, pager and TEAL installation paths. |
+| 10-platform-trust.json | Match actual kernel/initrd, PAM, SSH, sudo and systemd paths. |
+| bundle.json | Keep the tested order; if mailer is not installed, remove 40-security-notification.json from the array. |
+| 40-security-notification.json | If mailer is installed, set its actual UID. Otherwise omit the file from installation. |
+| mailer.json | Optional: set actual SMTP host, port, sender and recipient; retain systemd credential references. |
+| ai.json | Optional: leave enabled=false for the basic installation. See Appendix D for AI setup; it is not a bundle policy file. |
+
+For example, edit `"$WORK/roles.json"` and `"$WORK/policies/10-platform-trust.json"` with your editor. See the Operational Guide for detailed decisions. Do not treat JSON syntax checks as a complete policy validation.
+
+##### 3. Install the reviewed configuration (fresh installation only)
+
+If `/etc/teal.d` already exists, stop here and use the Operational Guide's policy update procedure instead. Run the following in the same shell as the previous step, after reviewing the working copies. This installs only the policy files listed in the bundle, not README files or private credentials.
+
+```bash
+(
+    set -euo pipefail
+    test ! -e /etc/teal.d && test ! -L /etc/teal.d
+    for f in "$WORK"/*.json "$WORK"/policies/*.json; do jq -e . "$f" >/dev/null; done
+    sudo install -d -o root -g teal -m 0750 /etc/teal.d /etc/teal.d/policies
+    sudo install -o root -g teal -m 0640 "$WORK"/{bundle,roles,management}.json /etc/teal.d/
+    for n in $(jq -r '.policy_files[]' "$WORK/bundle.json"); do
+        [[ "$n" =~ ^[A-Za-z0-9_-]+\.json$ ]]
+        sudo install -o root -g teal -m 0640 "$WORK/policies/$n" /etc/teal.d/policies/
+    done
+    for d in /etc/teal.d /etc/teal.d/policies; do
+        sudo setfacl --set 'u::rwx,u:tealadmin:r-x,g::r-x,g:teal-review:r-x,m::r-x,o::---,d:u::rwx,d:u:tealadmin:r-x,d:g::r-x,d:g:teal-review:r-x,d:m::r-x,d:o::---' "$d"
+    done
+    for f in /etc/teal.d/{bundle,roles,management}.json /etc/teal.d/policies/*.json; do
+        sudo setfacl --set 'u::rw-,u:tealadmin:r--,g::r--,g:teal-review:r--,m::r--,o::---' "$f"
+    done
+    sudo install -d -o root -g root -m 0750 /var/log/teal /var/lib/teal/epochs /var/lib/teal/notifications
+)
+```
+
+If any command fails, resolve it before starting teald. Verify `getfacl /etc/teal.d /etc/teal.d/roles.json`. Optional mailer configuration is installed separately with its narrow ACL, not with a recursive permission change. `stage-init` creates the staging tree later; do not create it manually.
+
+##### 4. Configure PAM login-session tracking
+
+Keep a working console and recovery session. Back up the PAM files before editing. In `/etc/pam.d/sshd` and `/etc/pam.d/login`, verify that an active `session required pam_loginuid.so` precedes the common-session include; if missing, add it with `sudoedit`. For LightDM workstation evaluation, do the same in `/etc/pam.d/lightdm` before common-session. Do not enable autologin as a substitute for a verified session.
+
+```bash
+sudo cp -a /etc/pam.d /root/pam.d-before-teal-$(date +%Y%m%d-%H%M%S)
+sudo grep -nE 'pam_loginuid|common-session' /etc/pam.d/{sshd,login}
+sudoedit /etc/pam.d/sshd /etc/pam.d/login
+sudoedit /etc/pam.d/common-session /etc/pam.d/common-auth
+```
+
+Add exactly one active `session optional pam_teal.so` to common-session and one active `auth optional pam_teal.so` to common-auth (retain the distribution's existing PAM order and controls). The supported registration services are sshd, login and lightdm; sudo, su and systemd-user do not register or revoke login sessions. Verify the active entries before proceeding. New login sessions must be established after teald is READY.
 
 #### Create a systemd Service for `teald`
 
-Create a systemd unit file for the `teald` authorization daemon:
+Install the basic daemon unit from the repository (this unit does not configure optional AI credentials):
 
 ```bash
-sudo tee /etc/systemd/system/teald.service >/dev/null <<'EOF'
-[Unit]
-Description=TEAL authorization daemon
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/sbin/teald
-Restart=always
-Nice=-20
-RestartSec=2
-User=root
-Group=root
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
+cd ~/TEAL
+sudo install -o root -g root -m 0644 examples/systemd/teald.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now teald
+sudo systemctl enable teald.service
 ```
+
+#### Optional: Install Security Alert Notification Service
+
+For a fresh installation, complete these steps **before starting teald**. If notification delivery is not required, skip this section. The verified guest has no `notifications.json`; do not create one for this procedure. For an existing installation, use the approved configuration update procedure in the Operational Guide rather than directly replacing protected configuration files.
+
+1. Ensure the dedicated `teal-mailer` account exists and the working bundle contains `40-security-notification.json` with its actual UID. The account needs no administrative role or supplemental TEAL group.
+2. Edit the working `mailer.json` (the sender and recipient in the example are placeholders). Keep credentials outside JSON. Check the installed policy and config before enabling the socket.
+
+```bash
+cd ~/TEAL/src
+sudo install -o root -g root -m 0755 target/release/teal-mailer /usr/local/sbin/
+# WORK is the working directory created in step 2 above.
+jq -e . "$WORK/mailer.json" >/dev/null
+sudo install -o root -g teal -m 0640 "$WORK/mailer.json" /etc/teal.d/mailer.json
+sudo setfacl -m u:teal-mailer:--x /etc/teal.d
+sudo setfacl --set 'u::rw-,u:teal-mailer:r--,u:tealadmin:r--,g::r--,g:teal-review:r--,m::r--,o::---' /etc/teal.d/mailer.json
+sudo -u teal-mailer test -r /etc/teal.d/mailer.json
+sudo -u teal-mailer test ! -r /etc/teal.d/roles.json
+sudo getfacl /etc/teal.d /etc/teal.d/mailer.json
+```
+
+3. Create both encrypted SMTP credentials using Appendix E, steps 1–4. Install the provided socket and service units, which already include the credential directives.
+
+```bash
+cd ~/TEAL
+sudo install -o root -g root -m 0644 examples/systemd/teal-mailer.service examples/systemd/teal-mailer.socket /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable teal-mailer.socket
+```
+
+The socket is activated by systemd at boot. Do not enable the mailer service itself; the listening socket starts it on demand. After booting the TEAL kernel, check `sudo systemctl status teal-mailer.socket --no-pager` before testing notifications. For delivery verification and troubleshooting see Operational Guide section 11. SMTP errors must not change access-control decisions.
 
 #### Kernel Switch & Boot Preparation
 
@@ -439,7 +393,7 @@ Before starting the daemon, you must boot into the newly compiled TEAL kernel.
 If your system has UEFI Secure Boot enabled, you must either sign the newly compiled kernel and modules with your Machine Owner Key (MOK) or temporarily disable Secure Boot in the BIOS/UEFI settings for this PoC.
 
 **2. GRUB Configuration (`/etc/default/grub`)**
-To ensure TEAL operates without interference from other default LSMs (like AppArmor) and to ensure you can easily boot back into your original stock kernel if needed, update your GRUB configuration. *(An example configuration is provided at `examples/grub` in the repository).*
+For an isolated TEAL-only experiment and easy fallback to the stock kernel, update your GRUB configuration. Do not disable other LSMs on a production system merely to install TEAL; the QEMU reference was tested with multiple LSMs active. *(An example configuration is provided at `examples/grub` in the repository).*
 
 Modify `/etc/default/grub` to include:
 
@@ -470,6 +424,8 @@ sudo reboot
 
 ### 3 Starting the Daemon
 
+After booting the TEAL kernel, confirm `uname -r` and `cat /sys/kernel/security/lsm` (must include teal). Keep a recovery console. A fresh daemon starts in AUDIT; restarting an existing ENFORCE installation is not a way to disable protection.
+
 Launch `teald`, which serves as the core authorization engine:
 
 ```bash
@@ -491,8 +447,10 @@ journalctl -u teald -f
 Verify TEAL operation via logs:
 
 ```bash
-teal-logview tail
+sudo teal-logview tail
 ```
+
+Log in again as the TEAL administrator and security officer, run `teal-cli status` as the administrator, and confirm `status=ok`, `is_enforce=false` and a valid policy epoch. Check daemon/kernel READY and registration logs. Do not run START yet. Follow the [Operational Guide](./operational-guide-poc.md) for keys, policy adaptation, long-term AUDIT validation and ENFORCE readiness.
 
 #### Optional: Build Alloy-based Policy Verifier
 
@@ -605,7 +563,79 @@ Upon restarting the PC, before the OS (GRUB) boots, a blue screen titled **"Perf
    *(Note: As you type, the screen will remain completely blank without `*` characters, but your keystrokes are being registered).*
 5. Finally, select **`Reboot`**.
 
-#### D. Installing Ollama on Ubuntu Linux for TEAL
+#### D. Optional AI Interface and Ollama Setup
+
+##### D.1 Common AI configuration (all providers)
+
+AI analysis is optional and advisory. Complete the basic installation and verify AUDIT operation first. No AI provider or API key is needed for the basic deployment. The distributed `examples/teal.d/ai.json` is the supplied evaluation configuration, with `enabled: false`. Do not add it to `bundle.json`.
+
+The following settings are examples from the supplied configuration, not a guarantee that a cloud model is currently available:
+
+| Provider | Model in example | Timeout (seconds) |
+| --- | --- | --- |
+| ollama | qwen3:1.7b | 120 |
+| groq | openai/gpt-oss-20b | 120 |
+| gemini | gemini-3.8-flash | 120 |
+
+The example selects gemini but is disabled. For the local Ollama experiment below, select `ollama` and keep the loopback endpoint `http://127.0.0.1:11434` unless a reviewed deployment requires otherwise.
+
+Prepare a working copy of the AI configuration:
+
+```bash
+cd ~/TEAL
+umask 077
+AI_WORK=$(mktemp -d "$HOME/teal-ai.XXXXXXXX")
+cp examples/teal.d/ai.json "$AI_WORK/ai.json"
+```
+
+The current source defines `AI_CONFIG_PATH` as `/etc/teal.d/ai.json` in `src/teald/src/ai/mod.rs`. Edit the working copy (`nano "$AI_WORK/ai.json"`) to select the provider and model; keep `enabled: false` until provider setup is complete. The Groq and Gemini adapters require `GROQ_API_KEY` and `GEMINI_API_KEY`, respectively, and reject missing or empty values. Do not assume AI settings are included in the policy hash or MPA update.
+
+For cloud providers, obtain a key separately and verify the selected model and permitted data processing. The evaluation daemon unit used `/etc/teal/ai-secrets.env` as an EnvironmentFile. If using that method, create a root-only file and edit it without printing secrets:
+
+```bash
+sudo install -d -o root -g root -m 0700 /etc/teal
+sudo touch /etc/teal/ai-secrets.env
+sudo chown root:root /etc/teal/ai-secrets.env
+sudo chmod 0600 /etc/teal/ai-secrets.env
+sudoedit /etc/teal/ai-secrets.env
+sudo systemctl edit teald.service
+```
+
+In the environment file, set only the key for the selected provider (replace the placeholder with the actual key; never commit this file):
+
+```ini
+# Gemini example
+GEMINI_API_KEY=REPLACE_WITH_YOUR_KEY
+```
+
+For Groq, use `GROQ_API_KEY=REPLACE_WITH_YOUR_KEY` instead. In the systemd drop-in add:
+
+```ini
+[Service]
+EnvironmentFile=/etc/teal/ai-secrets.env
+```
+
+Do not add the drop-in for the basic or local-only installation. Never commit API keys or print them in logs. Environment variables are not a defense against root compromise. For local-only experiments no cloud API credential should be needed; confirm the adapter behavior.
+
+After configuring the selected provider, set `enabled` to true in the working copy and validate its JSON syntax:
+
+```bash
+jq -e . "$AI_WORK/ai.json" >/dev/null
+```
+
+For initial installation (or an authorized, isolated AUDIT maintenance window), install the reviewed file. Do not overwrite a live configuration outside the authorized change procedure; keep a protected backup of any existing AI configuration first.
+
+```bash
+sudo install -o root -g teal -m 0640 "$AI_WORK/ai.json" /etc/teal.d/ai.json
+sudo setfacl --set 'u::rw-,u:tealadmin:r--,g::r--,g:teal-review:r--,m::r--,o::---' /etc/teal.d/ai.json
+sudo systemctl daemon-reload
+sudo systemctl restart teald.service
+sudo systemctl status teald.service --no-pager
+```
+
+These commands assume the accounts, groups and systemd service from the basic installation. Verify READY and the expected AUDIT mode with `teal-cli status` from an authorized administrator session, re-establish trusted login sessions and register management keys as required. Do not assume a restart switches ENFORCE to AUDIT. AI initialization errors may prevent startup in the current implementation; test invalid configuration and recovery in isolation. See the Operational Guide AI appendix for queue settings, external-data considerations and fault tests.
+
+##### D.2 Local Ollama provider: installation and integration tests
 
 This guide describes how to install Ollama, download a local language model, and verify its operation for TEAL's AI-based anomaly detection experiments.
 
@@ -867,9 +897,9 @@ ollama --version
 
 #### E. Configuring SMTP Credentials for `teal-mailer`
 
-The optional **`teal-mailer`** service uses systemd Encrypted Credentials to obtain the SMTP login name (`smtp_user`) and password (`smtp_password`). Both credentials are stored separately from TEAL's JSON configuration. **Do not put SMTP credentials in `notifications.json` or `mailer.json`.**
+The optional **`teal-mailer`** service uses systemd Encrypted Credentials to obtain the SMTP login name (`smtp_user`) and password (`smtp_password`). Both credentials are stored separately from TEAL's JSON configuration. **Do not put SMTP credentials in `mailer.json` or any other JSON file.**
 
-These steps target Ubuntu 24.04 LTS with systemd 255. Run them on the host where `teal-mailer.service` will run. They prepare credentials for the proposed mailer service; the service and notification feature must be installed separately.
+These steps target Ubuntu 24.04 LTS with systemd 255. Run them on the host where `teal-mailer.service` will run. They prepare credentials for the optional mailer service supplied in `examples/systemd/`.
 
 **1. Create the encrypted credential directory**
 
@@ -929,21 +959,14 @@ sudo systemd-creds decrypt --name=smtp_password \
 
 **5. Make the credentials available to `teal-mailer.service`**
 
-Add the following directives to the **`[Service]` section of `teal-mailer.service`** (not `teald.service`):
+The supplied `examples/systemd/teal-mailer.service` already contains the following directives. Do not duplicate them in a drop-in:
 
 ```ini
-[Service]
 LoadCredentialEncrypted=smtp_user:/etc/credstore.encrypted/teal.smtp_user
 LoadCredentialEncrypted=smtp_password:/etc/credstore.encrypted/teal.smtp_password
 ```
 
-For example, after `teal-mailer.service` has been installed, use `sudo systemctl edit teal-mailer.service` to create a drop-in containing these directives. Then apply the unit change and restart **only the mailer**:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart teal-mailer.service
-sudo systemctl status teal-mailer.service --no-pager
-```
+For a fresh installation, return to the optional notification installation section. For credential rotation in an existing installation, restart only the mailer if it is running, using the authorized maintenance procedure; leave socket activation enabled. Check the mailer journal after the next notification. Do not restart teald simply to reload SMTP credentials.
 
 The mailer reads the decrypted credentials from:
 

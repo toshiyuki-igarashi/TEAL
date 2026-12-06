@@ -1,0 +1,244 @@
+{
+  "version": "1.4",
+  "system_type": "server",
+  "ttl_minutes": 10,
+  "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
+  "rules": [
+    {
+      "id": "allow-admin-security_officer-bash-teal-cli-read-exec",
+      "rule_type": "standard",
+      "subject": {
+        "roles": ["admin", "security_officer"],
+        "origin_program": "/usr/bin/bash",
+        "origin_applet": "bash",
+        "login_context": {
+          "require_interactive_tty": true,
+          "bind_registered_session": true
+        }
+      },
+      "object": {
+        "path": "/usr/local/bin/teal-cli"
+      },
+      "action": {
+        "ops": [
+          "READ",
+          "EXECUTE"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Allow PAM-registered interactive admin or security_officer bash to execute teal-cli",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-sudo-read-sudoers",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "origin_applet": "sudo"
+      },
+      "object": {
+        "path": "/etc/sudoers"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit sudo to read the specified authorization or PAM configuration during normal invocation",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-sudo-read-sudoers-dir",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "origin_applet": "sudo"
+      },
+      "object": {
+        "path": "/etc/sudoers.d"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit sudo to read the specified authorization or PAM configuration during normal invocation",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-sudo-read-sudoers-readme",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "origin_applet": "sudo"
+      },
+      "object": {
+        "path": "/etc/sudoers.d/README"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit sudo to read the specified authorization or PAM configuration during normal invocation",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-sudo-read-common-auth",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "origin_applet": "sudo"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit sudo to read the specified authorization or PAM configuration during normal invocation",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-sudo-read-common-session",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/sudo",
+        "origin_applet": "sudo"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit sudo to read the specified authorization or PAM configuration during normal invocation",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-login-read-common-auth",
+      "rule_type": "standard",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/bin/login",
+        "origin_applet": "login"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-auth"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit console login to read PAM configuration before session registration",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "allow-login-read-common-session",
+      "rule_type": "standard",
+      "subject": {
+        "uid": 0,
+        "origin_program": "/usr/bin/login",
+        "origin_applet": "login"
+      },
+      "object": {
+        "path": "/etc/pam.d/common-session"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit console login to read PAM configuration before session registration",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    }
+  ]
+}

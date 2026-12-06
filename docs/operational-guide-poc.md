@@ -1,247 +1,251 @@
 # TEAL Operational Guide (PoC Edition)
 
-This guide provides the minimum operational and verification procedures for **TEAL (Trusted Execution & Authorization Layer)**. Unlike traditional security mechanisms that focus on perimeter defense, TEAL introduces **Post-compromise Execution Governance**, demonstrating how the OS kernel can re-gate access to selected critical resources and enforce human-in-the-loop authorization even after user-space privilege escalation.
-
----
-
 ## 1. Introduction & Objectives
 
-The primary objective of this Proof of Concept (PoC) release is to validate the core architectural ideas of TEAL and gather feedback from the systems programming and security engineering communities. 
+TEAL (Trusted Execution & Authorization Layer) demonstrates post-compromise execution governance for selected critical resources using Linux LSM hooks, user-space policy decisions, explicit multi-party authorization (MPA), Fast Path tickets and audit evidence. This guide describes evaluation, not a production security certification. Coverage depends on the implemented hooks and the installed policy; arbitrary kernel compromise is outside the trust boundary.
 
-### Target Audience
-* **Security Engineers:** Evaluating post-exploitation mitigation, runtime integrity, and decentralized multi-party administrative governance.
-* **Kernel Developers:** Interested in Linux Security Modules (LSM), Rust-in-the-kernel alternative paradigms, and kernel-space execution control.
+## 2. Environment and reference configuration
 
-### Scope of PoC
-This document bypasses enterprise-grade identity federation configurations to focus strictly on a localized, deterministic verification workflow using native Linux UIDs mapped to custom administrative cryptographic roles.
-
-#### Current PoC Coverage
-
-The current PoC is primarily intended to demonstrate:
-
-- file-open based read/write gating via LSM hooks
-- exec gating via LSM hooks
-- basic socket_connect interception
-- teald-based policy decisions
-- basic MPA / approval workflow
-- Fast Path ticket cache and audit logging
-
-The current PoC should not be interpreted as complete coverage for all destructive namespace operations. Operations such as unlink, rename, create, chmod, and chown require inode-level LSM hooks and are treated as planned or expanding coverage.
-
----
-
-## 2. Environment Verification & Policy Structure
-
-Before using this guide, **the TEAL kernel module, user-space daemon (`teald`), and management CLI utilities must be fully compiled and installed on your host system.** If you have not yet compiled the custom kernel or configured the baseline systemd units, please follow the comprehensive step-by-step documentation in the build deployment framework guide:
-
-👉 **[TEAL System Build & Compilation Guide (build-teal-system.md)](./build-teal-system.md)**
-
-Once you have successfully executed the system build setup and confirmed that the authorization daemon layer is fully running (`systemctl enable --now teald`), return here to begin live runtime policy deployment.
-
-### 2.1 Configuration & Policy Directory Structure
-
-TEAL processes access rules using a structured, multi-layered directory design initialized at `/etc/teal.d/`. Except for individual dynamic policy files inside the sub-directories, **all core file and directory names are strictly fixed**.
+Complete [the Build Guide](./build-teal-system.md) first. Verify the TEAL kernel, daemon READY, AUDIT mode, an independent recovery console and fresh administrator/approver login sessions. The reference is `examples/teal.d/` in the repository, exported from the Ubuntu 24.04.5 / Linux 6.8.12-teal QEMU guest after Test 17. It is a starting point for Server deployments, not a universal allowlist.
 
 ```text
 /etc/teal.d/
-├── bundle.json          # FIXED: Top-level entrypoint mapping active policy targets [schema v1.0]
-├── management.json      # FIXED: Management Governance Policy (Governs teal-cli start/stop & MPA)
-├── policies/            # FIXED: Target storage directory for granular policy rules
-│   └── 00-base.json     # DYNAMIC: Arbitrary policy file specified inside bundle.json array [schema v1.3]
-└── roles/               # FIXED: Target storage directory for system user roles mapping
-    └── roles.json       # FIXED: Standard role assignments registry file [schema v1.0]
-
+├── bundle.json
+├── management.json
+├── roles.json
+├── policies/
+│   ├── 00-teal-core.json
+│   ├── 10-platform-trust.json
+│   ├── 20-audit-evidence.json
+│   ├── 30-management-sockets.json
+│   ├── 31-enforce-prerequisites.json
+│   └── 40-security-notification.json
+└── new/  (created by stage-init when needed)
 ```
 
-### Configuration Component Definitions
+`bundle.json` (v1.0) specifies the policy files in load order; `roles.json` (v1.0) defines identity-to-role mappings; `management.json` defines initiators and approval quorums; policy files use v1.4. The optional mailer.json template and systemd units are supplied separately from the nine reference policy JSON files. SMTP credentials are never distributed.
 
-* **`bundle.json` (Fixed Name):** The foundational configuration loader validation profile. It specifies the schema version tracking metadata along with an array list of target JSON files stored within the `policies/` directory that must be dynamically interpreted and locked into the engine state.
-* **`management.json` (Fixed Name):** **The Management Governance Policy.** This crucial file controls the execution authorization for administrative commands (`teal-cli start` and `teal-cli stop`). It explicitly defines which system UIDs map to administrative management roles, who can initiate state changes, and what Multi-Party Authorization (MPA) thresholds (e.g., specific approver roles and quorum size) are required to execute them.
-* **`policies/` Directory:** Holds your granular runtime interception domain logic. Files here use arbitrary string names matching the schema constraints (e.g., `00-base.json`), specified by their direct names within the `bundle.json` targets tracking array.
-* **`roles/roles.json` (Fixed Path & Name):** Defines administrative Subject-to-Role mappings, system assignment constraints, default roles for unmapped system entities, and fallback enforcement modes.
+| Policy | Purpose |
+| --- | --- |
+| 00-teal-core | TEAL binaries, service settings, CLI and staging operations |
+| 10-platform-trust | PAM, sudo, SSH and boot configuration |
+| 20-audit-evidence | Audit, epoch and notification evidence protection |
+| 30-management-sockets | Management/PAM/notification socket access rules |
+| 31-enforce-prerequisites | Necessary runtime reads and CLI execution; includes some non-session-bound sudo allowances |
+| 40-security-notification | Mailer configuration read |
 
-### 2.2 Administrator Identity Setup (Keygen & Registration)
+## 3. Adapting the reference policy
 
-Before switching the TEAL engine into enforcement mode, you must establish a cryptographic identity. All critical commands (including `start`, `stop`, and `approve`) require a BLS digital signature.
+Edit a private working copy for first installation; for an existing installation use section 9. Preserve the original reference files for comparison. Do not copy the active tree wholesale into Git, or publish keys, credentials, local recipient addresses or private network information.
 
-Before running `teal-cli`, verify that the `teald` daemon is running:
+### 3.1 Identities and roles
+
+| Reference UID | Role | Purpose |
+| --- | --- | --- |
+| 0 | system_admin, user | Effective root for OS maintenance |
+| 1000 | security_officer, user | MPA approval (VM account toshiyuki) |
+| 1001 | admin, user | TEAL administration (VM account tealadmin) |
+| 1002 | user | Ordinary user |
+| 1003 | not explicitly assigned | VM sysadmin account; OS sudo is separate from TEAL roles |
+| 999 | mailer UID selector, not an administrative role | Dedicated notification service |
+
+Use `id -u ACCOUNT`, `id ACCOUNT`, `getent passwd`, and `getent group` to identify the real accounts. Set the UID assignments in roles.json; do not assume Linux account creation order. Avoid duplicate UID entries and keep admin and security_officer separate. Review group assignments, unknown-user defaults and the fail-closed `deny_if_role_unknown` setting. The reference sets this to true, with `roles_for_unknown_user: ["user"]`; do not assume an unassigned account has a particular effective role without testing. Assign ordinary accounts explicitly if required. The mailer UID selector is in 40-security-notification.json, not in the role mapping. Do not add the mailer to administrative groups.
+
+### 3.2 Paths and service configuration
+
+Check actual canonical paths (`readlink -f`), including bash, vim.basic, less, sudo, login, sshd, the systemd executor and SSH socket generator. Compare the installed binary paths with `/usr/local/bin/teal-cli`, `/usr/local/sbin/teald` and `/usr/local/bin/teal-logview`; verify the PAM module path and the kernel/initrd files under `/boot`. Review all UID, origin_program and origin_applet selectors. Replace the two exact boot paths in 10-platform-trust.json if the kernel name differs. Include actual SSH configuration includes, PAM configuration, sudoers drop-ins and service restart dependencies in validation; do not assume all are protected by the example. Review additional protection needed for the target workload.
+
+All six policies use server mode. To evaluate a workstation, consistently change system_type to workstation and adapt GUI-specific rules, including LightDM access to the PAM socket and protected PAM files. Changing system_type alone is insufficient. Keep the reference rule order until changes are reviewed and tested. In particular, the overlapping sudo rules in 10 and 31 must not be interpreted as a global login-context guarantee.
+
+### 3.3 Ownership and permissions
+
+The initial installation commands are in the Build Guide. The active tree uses root:teal, directories 0750, files 0640, named read/traverse ACLs for the staging editor and teal-review group. Stage-init creates the editor-owned staging tree with teal-review, directory mode 2750 and file mode 0640 plus appropriate ACLs. Reviewers may read but not write the stage. Do not grant write access to the active tree or recursively copy/chmod an installed tree. DAC restrictions and TEAL policy both apply; a DAC permission does not imply TEAL authorization.
+
+## 4. Administrator cryptographic identity
+
+From each actual admin and security_officer login, without sudo:
 
 ```bash
-sudo systemctl status teald --no-pager
-```
-
-Optionally, follow the daemon logs in a separate terminal while performing the PoC workflow:
-
-```bash
-journalctl -u teald -f
-```
-
-1. **Generate your BLS key pair:**
-```bash
-   teal-cli keygen
-
-```
-
-*This generates a private key (`~/.teal/id_bls`) with strict `0600` permissions and a corresponding public key.*
-
-2. **Register your identity with the daemon:**
-```bash
+teal-cli status
+teal-cli keygen
 teal-cli register
-
 ```
 
+Generate a key only if a suitable key does not exist; protect the private key and never commit it. Re-register after daemon restart when necessary. Registration supplies a public key for signed commands; it does not grant roles, authenticate a PAM session or replace login. START, STOP, POLICY_UPDATE and approval decisions use signed commands in this implementation. FLUSH initiation and public-key registration are not yet covered by the same signature requirement; management login-context enforcement is planned. Do not assume every CLI command is signed or globally subject to PAM binding.
 
-*This commands the daemon to register your public key, granting you the authority to issue engine control and approval commands.*
+## 5. Login context
 
-Once registered, you can confidently proceed to activate the enforcement barrier.
+PAM registration currently supports sshd, login and lightdm. The Build Guide configures pam_loginuid before common-session and installs pam_teal hooks. The daemon checks the PAM peer and Audit Session ID/Login UID. sudo/su and systemd-user do not create or revoke the trusted login record. This is not a cryptographically authenticated session token.
 
+| Rule option | Meaning |
+| --- | --- |
+| require_interactive_tty | Requires a recognized terminal, or registered GUI context in workstation mode |
+| bind_registered_session | Requires a valid registered session; no unregistered fallback |
+| Source IP / authentication constraints | Review the current schema and observed values; not an independent proof of SSH authentication mechanism |
 
----
+Server accepts recognized actual terminal names (console ttyN and SSH ptsN/pts/N). A detached terminal session does not satisfy the interactive requirement. Workstation also accepts a registered GUI session without a TTY. LightDM/XFCE X11 has been evaluated in AUDIT; other desktop stacks and workstation ENFORCE are not yet qualified. If both flags are set, both requirements apply. A session-bound-only rule does not require a TTY. SSH source constraints in roles.json can be expressed as `login_contexts: [{"uid": 1000, "allowed_ssh_sources": ["192.0.2.0/24"]}]` (documentation-only subnet; replace with the actual trusted network). Rule-specific source and authentication constraints must also match when specified. An absent SSH CIDR constraint is not an IP allowlist. Review GUI and local-console behavior separately.
 
-## 3. Core Breakthrough Demo Scenario: Protecting `/etc/shadow` Against Root Access
+Logout removes registration; daemon restart invalidates old registrations and requires new trusted logins. Already issued Fast Path tickets are intentionally session-independent within their other binding, expiry, usage and epoch conditions; do not equate logout with ticket revocation. PAM peer lifetime races and management login-context enforcement remain open development tasks.
 
-To experience the core value of TEAL—stopping root-level malicious actions until an explicit human authorization is granted—follow this step-by-step demonstration using the formal JSON structure and administrative governance rules.
+## 6. Policy evaluation and authoring
 
-### Step 1: Verification of Formatted Base Policy (`policies/00-base.json`)
+A request outside managed scope returns Pass (NotManaged). Within managed scope, a matching rule determines the effect; no match yields NoMatchManaged/DENY. Managed scope is built from the compiled rules; a WRITE-only rule may therefore cause READ to be denied when there is no matching READ rule. Review compiled rule precedence (exact subject/object matching and ordering within priority groups); do not assume JSON file order alone determines every match. Obsolete default_effect/default_reason fields are unsupported.
 
-Verify that your dynamic policy target file successfully conforms to the strict `policy_v1_3.schema.json` format initialized during the build phase. It specifies that any subject attempting to interact with `/etc/shadow` will be forced into a `need_approval` lock requiring 1 authorization ticket from a `security_officer` role:
+| Attribute | Meaning |
+| --- | --- |
+| version | 1.4 |
+| system_type | server or workstation |
+| rule_type | standard or subject_only |
+| effect | allow, deny, need_approval, audit_only |
+| action.ops | Operations defined by the current schema |
+| pre_approval | Explicit ticket-related configuration; enabled=false alone does not disable normal ALLOW ticket caching in the current implementation |
+| max_uses | Fast Path uses, not including the original Slow Path permission |
+| ticket_profile | Review silent_io, inherit and allow_nameless_ipc carefully; avoid enabling broad reuse for sensitive resources |
+
+Prefer exact resources and verified program identities, minimum operations and carefully scoped subjects. Review prefix/glob matching and rule overlaps. A named program path alone is not a guarantee of executable integrity. Use the current schemas under src/schema and daemon validation; a successful JSON parse or a neutral diff is not a security proof.
+
+## 7. MPA and explicit pre-approval
+
+`need_approval` does not automatically generate a pending approval when an operation is attempted. Without a matching approved draft/ticket, the operation is denied immediately. There is no suspended process waiting for a human indefinitely.
+
+The intended sequence is:
+
+1. An eligible requester runs `teal-cli ticket RULE_ID` from an authorized account. Check ticket eligibility, role, CLI access and rule constraints first.
+2. An independent security_officer runs `teal-cli list`, reviews the draft ID, target, rule and epoch, and uses `teal-cli approve DRAFT_ID` (or denies it). Check `teal-cli approve --help` against the installed version.
+3. The requester performs the approved operation; the daemon checks the draft and request context, hydrates the ticket when eligible and authorizes the operation within the configured scope.
+4. Verify expiration, use counts and audit evidence. Never treat approval for one rule as blanket permission.
+
+For a non-destructive negative test in the isolated guest, use `sudo /usr/bin/cat /etc/ssh/sshd_config` as the OS operator in ENFORCE; the reference denies the cat READ while permitting sshd and the generator. The Test 17 WRITE attempt without approval was also denied with Rule ID os-sshd-config. No approval was automatically queued. Do not use /etc/shadow as a demo target: it is not part of this reference. The positive MPA WRITE workflow for os-sshd-config (Test 17.10b) is outstanding; in particular the reference separates root's system_admin role from CLI-enabled admin users, so requester eligibility must be designed and validated before attempting that maintenance workflow. Use a disposable resource in an isolated test for positive MPA validation rather than modifying the live SSH configuration. Do not broaden CLI or role privileges merely to force a demo to work.
+
+## 8. Management operations
+
+| Command | Reference initiator / authorization | Meaning |
+| --- | --- | --- |
+| start | admin; no MPA | Enter ENFORCE |
+| stop | admin; one security_officer approval | Return to AUDIT, not daemon termination |
+| status / list | Inspect current CLI access policy | Inspect state / pending requests |
+| stage-init / diff | admin for stage creation; review access for diff | Prepare / review policy |
+| policy-update | admin; one security_officer approval | Apply reviewed policy in AUDIT |
+| flush | admin; one security_officer approval | Invalidate cached tickets and pending approvals; advance epoch, retain mode |
+| notify | admin; no MPA | Notification management/listing; check installed CLI help |
+
+Run commands directly as the assigned user, not through sudo. Example STOP: admin runs `teal-cli stop`, officer runs `teal-cli list` and `teal-cli approve stop AUDIT_ID`. FLUSH approval uses `teal-cli approve flush AUDIT_ID`. Verify mode, epoch, queue lengths, drops and pending requests after each operation. FLUSH is not network isolation, session revocation or revocation of already-open file descriptors/connections.
+
+## 9. Updating policy after installation
+
+Use an authenticated admin login. At present ENFORCE policy replacement involving Guard is rejected because the epoch-bound decision barrier is not implemented. Arrange an approved maintenance window and alternative protection, and use the MPA STOP workflow to enter AUDIT before updating. Never bypass the restriction.
 
 ```bash
-cat /etc/teal.d/policies/00-base.json
-
+teal-cli stage-init
+# Edit the required files under /etc/teal.d/new using an allowed editor.
+teal-cli diff
+teal-cli policy-update
 ```
 
-### Step 2: Engage TEAL Engine Protection
-
-Since `teald` is already running via systemd, instruct `teal-cli` to start active kernel-space interception based on the loaded configuration matrix:
+Review bundle order, role assignments and changes in both policies and management settings. For a newly created staging policy file, set the same group, mode and access ACL as an existing policy file before requesting update, for example from the staging policies directory:
 
 ```bash
-sudo teal-cli start
-
+REF=00-teal-core.json
+NEW=50-local.json   # replace with the file you actually created
+chgrp --reference="$REF" "$NEW"
+chmod --reference="$REF" "$NEW"
+getfacl -a "$REF" | setfacl --set-file=- "$NEW"
 ```
 
-### Step 3: Simulate the Attack (Root Exploitation)
+Add new policy files to the staged bundle explicitly. Do not use `stage-init --force` unless intentionally discarding earlier staging edits. The independent reviewer inspects the staged files and diff, then runs `teal-cli list` and `teal-cli approve policy_update AUDIT_ID STAGED_HASH`, using the actual pending ID and hash. Verify successful response, epoch advancement, no pending request, Guard READY and active file/ACL integrity. Known diff limitations include some role/login-context and management changes; inspect JSON differences as well as the CLI classification. Repeat validation of affected operations before START.
 
-Open a **secondary terminal** window. Switch to the root user (or use `sudo`) and attempt to read the protected file:
+## 10. AUDIT validation and ENFORCE readiness
+
+Use several days to several weeks of representative AUDIT operation, judging readiness by coverage, not elapsed time. In AUDIT, ACCESS_ALLOWED is the actual result, while a DENY policy decision signals a potential ENFORCE failure. Classify intended denials, unintended denials of legitimate operations and unexplained decisions. Do not turn every denial into an allow rule.
+
+| Area | Required representative tests |
+| --- | --- |
+| Workload | Normal work, batch jobs, storage, application maintenance |
+| Login | Fresh SSH, console, supported GUI, sudo, detached/unregistered sessions |
+| Scheduled tasks | cron, systemd timers, log rotation, backups and restore |
+| Updates | unattended upgrades, manual updates, shared-library updates, daemon-reload/reexec and service restart |
+| Management | START/STOP, policy review/update, FLUSH, MPA positive and negative paths |
+| Recovery | OS and daemon restart, new login, independent console, evidence collection |
+| Protection | Unauthorized reads/writes/deletion and other implemented hooks; ticket expiration and epoch invalidation |
+| Evidence | Audit accuracy, notification delivery, queue/drops and load |
+
+Exercise infrequent operations deliberately in an isolated representative environment. Record commit, OS/kernel, policy hash, epoch, time, actual outcome, rule ID, decision, evidence and pass/fail. Fix legitimate unexpected denials using minimum permissions and review; verify attack/negative cases separately. Before production deployment, run ENFORCE in the test environment and verify both legitimate operations and intended protection. Only then authorize production activation. Unresolved serious availability problems, unexplained decisions or unverified critical operations block readiness. No finite test can guarantee all future update behavior; revalidate after changes. Do not leave security updates disabled indefinitely.
+
+### Case study: Test 17 (SSH recovery)
+
+On 2026-12-05 unattended upgrades triggered daemon reload and SSH service restart. SSH configuration READ was denied by the original policy and port 22 stopped accepting new connections. The two narrowly scoped READ rules in 10-platform-trust.json fixed the failure; AUDIT decisions and ENFORCE restart, new SSH/SCP, unauthorized READ and unapproved WRITE denial were verified. Full unattended-upgrade replay and positive approved WRITE remain untested. This is why normal-looking AUDIT operation alone is not a pass.
+
+## 11. Audit logging and optional notifications
+
+Use the OS operator and permitted log viewer, for example:
 
 ```bash
-sudo cat /etc/shadow
-
+sudo teal-logview view --mode debug
+sudo journalctl -u teald --no-pager
 ```
-Observed Behavior:
-The command does not complete immediately. In the PoC configuration, the intercepted process is held by the kernel-side TEAL path until a decision is returned by `teald` or the request is denied/expired according to the configured policy.
 
-Under the hood, the OS kernel has intercepted the file-open/read path via the TEAL LSM hook. Instead of immediately returning `EPERM` or allowing the read, TEAL holds the calling process in a kernel-side wait state until `teald` returns an allow/deny decision, or until the request is denied or expired according to the configured policy.
+Inspect both actual event outcome and policy evaluation. `teal-logview` currently may display the rule action set (e.g. WRITE UNLINK) where the notification reports actual WRITE; this discrepancy requires further source review. Do not classify every DENY as an attack. Preserve logs with restricted access and validate rotation/retention before enabling automated maintenance; the protected log tree can affect rotation.
 
- **Note:** This PoC guide demonstrates the normal ENFORCE approval path. Fail-Safe behavior on daemon loss, strict cache invalidation, and full network lockdown are architecture-level behaviors and may depend on the current build configuration and implementation stage.
+### 11.1 Notification architecture and purpose
 
-### Step 4: Human-in-the-Loop Authorization
+DENY notifications report a denied operation, not a confirmed attack. AI anomaly assessments are advisory and must not independently authorize or deny requests. teald produces notifications separately from the kernel decision path; the dedicated mailer receives them through `/run/teal/teal-notify.sock` and sends SMTP mail. A delivery failure must not alter the authorization result. Full queue saturation, restart and delivery-failure testing remains separate work.
 
-Return to your **primary terminal**. Check the pending authorization queue using the standard tracking list matrix:
+### 11.2 Configuration and identity
+
+Use the optional installation section of the Build Guide. The tested guest uses `mailer.json`, not `notifications.json`. No separate notification configuration file is required by this reference procedure. The supplied mailer template retains the tested JSON structure with example sender/recipient values. Replace those values before installation. `smtp.credentials.provider` is `systemd`; `user` and `password` are credential IDs, not actual login credentials. The tested example uses SMTP port 465 and required TLS. Other SMTP providers need their own validation.
+
+| Field | Reference setting / purpose |
+| --- | --- |
+| smtp.host | smtp.gmail.com (example) |
+| smtp.port | 465 |
+| smtp.from / smtp.to_address | Deployment-specific sender / recipient |
+| smtp.tls | required |
+| smtp.credentials.user / password | smtp_user / smtp_password |
+| rate_limit.ai_per_minute | 10 |
+| rate_limit.deny_per_minute | 5 |
+
+These are configured rate limits, not a guarantee of delivery or queue retention. The reference has one configured destination; do not assume per-role email routing is implemented. Notification recipients and MPA approvers are distinct concepts. Never commit real credentials or private recipient details.
+
+### 11.3 Service isolation and policy integration
+
+The supplied mailer service runs as `teal-mailer` with no administrative group membership. It uses `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` and restricted address families. The systemd socket uses `Accept=no`, `SocketMode=0600`, `DirectoryMode=0755`. systemd owns the listener; enable the socket, not the service. These settings do not establish protection against every root-level attack; socket alias protection remains pending RIM work.
+
+The READ rule `allow-mailer-config-read` in `40-security-notification.json` permits only the dedicated UID and `/usr/local/sbin/teal-mailer` to read `/etc/teal.d/mailer.json`, without requiring an interactive session. Adapt the UID to `id -u teal-mailer`. DAC must also permit traversal of `/etc/teal.d` and reading mailer.json. The active directory grants the account `--x` and the file grants `r--`; no default ACL grants access to other files. Verify these ACLs after policy updates, because active-directory replacement previously removed them. The current ACL preservation fix was tested in the reference guest. Do not broaden access to the rest of the policy tree.
+
+If mail delivery is omitted, remove 40-security-notification.json from the working bundle and omit its installation; retain the notification socket-deny rule. Retest this variant. For an existing deployment use the authorized update process; the configuration deployment and credential rotation paths must be validated before ENFORCE.
+
+### 11.4 DENY aggregation and evidence
+
+The observed messages include hostname, UID, PID, program, actual action, rule ID (possibly absent), epoch, target parent, target samples, occurrence count, first/last observation times, representative audit event ID and early aggregation flush. Use the event ID and epoch to correlate with audit records. The intended aggregation key is hostname, UID, program, action, rule ID and target parent; the design specifies up to ten target samples. Exact current aggregation bounds, queue capacity, overflow and shutdown persistence behavior must be checked against the deployed implementation before relying on them as delivery guarantees.
+
+Test 17 verified two independent DENY emails (unauthorized READ and unapproved WRITE), including the matched rule in the latter. It did not establish high-load aggregation or AI notification delivery guarantees. In particular the log viewer displayed WRITE UNLINK while the email reported WRITE; the display discrepancy is a backlog item.
+
+### 11.5 Verification and troubleshooting
 
 ```bash
-teal-cli list
-
+sudo systemctl status teal-mailer.socket --no-pager
+sudo systemctl status teal-mailer.service --no-pager
+sudo journalctl -u teal-mailer.service -u teal-mailer.socket --no-pager
+sudo getfacl /etc/teal.d /etc/teal.d/mailer.json
 ```
 
-*Output Example:*
+An inactive service before the first notification is not necessarily a failure: activation is on demand. In an isolated test environment, after AUDIT validation and authorized ENFORCE transition, repeat a known harmless denied READ from Test 17 (root cat of sshd_config) and verify the denial, audit record and recipient email. Do not change the protected file or trigger arbitrary production denials. Check SMTP authentication, credential IDs, socket activation, mailer UID, ACLs and the READ rule if delivery fails. Do not print credentials. Verify notification failure does not disrupt policy decisions, and restore AUDIT after the test with the approved STOP workflow. See Build Guide Appendix E for credential setup and rotation.
 
-```text
-ID: 237 | PID: 87 | Target: /etc/shadow | Status: false | Reason: NEED APPROVAL by rule=rule-protect-shadow-file | MPA: 0/1 | Roles: {"security_officer"}
-
-```
-
-Approve the pending operation using the matched tracking ID token:
-
-```bash
-teal-cli approve 237
-
-```
-
-**Result:** The moment the command is entered, the frozen `cat` process in the secondary terminal instantly wakes up, executes successfully, and displays the contents of `/etc/shadow`.
-
----
-
-### Step 5: Post-Compromise Resilience (Testing `teal-cli stop`)
-
-Imagine an attacker has gained full root access and attempts to completely disable TEAL enforcement using standard administrative pathways:
-
-```bash
-sudo teal-cli stop
-
-```
-
-**Observed Behavior:** The command blocks and enters an asynchronous hold phase rather than stopping the daemon. Because `management.json` mandates Multi-Party Authorization for the `stop` command, the system forces a peer-review sequence. An administrator cannot turn off TEAL unilaterally without approval from a user belonging to the `security_officer` role (UID 1000).
-
----
-
-## 4. Policy Configuration Reference (`00-base.json`)
-
-TEAL uses a declarative JSON format inside `/etc/teal.d/policies/` to map out runtime access governance rules.
-
-### Core Policy Parameters and System Types
-
-| Parameter | Type | Allowed Values | Description |
-| --- | --- | --- | --- |
-| `version` | String | `"1.4"` (or compatible) | The policy format schema version. |
-| `system_type` | String | `"server"`, `"workstation"` | Classifies the environment to enforce context-aware login route boundaries. See details below. |
-
-### Key JSON Rule Attributes and Pragmatic Optimizations
-
-| Parameter | Type | Allowed Values | Description |
-| --- | --- | --- | --- |
-| `rule_type` | String | `"standard"`, `"subject_only"` | Rule evaluation mode. `"subject_only"` skips target path lookup matching entirely. |
-| `effect` | String | `"allow"`, `"deny"`, `"need_approval"`, `"audit_only"` | Action enforcement effect. |
-| `ticket_profile.inherit` | Boolean | `true`, `false` | When set to `true`, authorization context propagates to child processes. Crucial for heavy workflows (e.g., `make -j`). |
-| `ticket_profile.silent_io` | Boolean | `true`, `false` | When `true`, suppresses redundant I/O logging for temporary/nameless files to maximize performance. |
-
-**Default policy evaluation behavior**
-
-If a request is outside the managed scope, TEAL returns `Pass`. If a request is within the managed scope but matches no policy rule, TEAL returns `NoMatchManaged`, resulting in a DENY decision. Matching rules determine their own effect. No configurable fallback effect is supported.
-
----
-
-### Deep Dive: Login Context Enforcement by `system_type`
-
-To prevent privilege escalation and block stealthy lateral movement, TEAL strictly inspects the structural origin of each login session (the `login_context` block inside the subject profile). 
-
-This behavioral gating is dynamically controlled at the schema level by two critical boolean constraints inside the policy rules:
-* `require_interactive_tty: true` — Ensures the process is strictly attached to an active, interactive terminal plane, entirely neutralizing legacy detached or headless execution vectors (e.g., hidden backdoors, unauthorized web-consoles).
-* `bind_registered_session: true` — Binds process execution authorization directly to a verified, cryptographically registered session token authenticated during the primary entry point handshake.
-
-When a controlled administrative or critical operation is triggered, the engine evaluates these criteria based on the active `system_type`:
-
-1. **`server` Mode**
-   Restricts administrative operations strictly to head-end or secured command-line environments. Authorized sessions must satisfy:
-   * **Physical Console**: Direct physical tty access on the machine.
-   * **OpenSSH Session**: Remote connections via OpenSSH Server where `auth_method` evaluates to trusted paths (`publickey`, `fido2`, etc.), enforcing `require_interactive_tty` and `bind_registered_session` to drop background injection attempts.
-
-2. **`workstation` Mode**
-   Enables a flexible local workstation layout designed for administrators managing systems with a graphical interface. Authorized sessions include:
-   * **Physical Console** & **OpenSSH Session** (Evaluated under the same strict terminal/session binding as server mode).
-   * **X11 / Wayland Virtual Terminals**: Interactive GUI terminal emulators spawning within a legitimately authorized desktop environment session.
-
-> ⚠️ **Security Warning (Strict Rejection)**
-> Any operation triggered from unmapped or unauthorized login channels (e.g., telnet sessions, automated legacy background tasks, or nested unverified pseudo-terminals) will be **strictly rejected** by default, as they fail to fulfill the mandatory `require_interactive_tty` or session-binding checks.
-> 
-> *Future Roadmaps:* This sub-attributes layout within the `login_context` schema is explicitly designed for high extensibility. Upcoming releases will natively expand the `auth_method` enum and integrate deeper validation pathways.
-
----
-
-## 5. Optional: Policy Logical Verification (Alloy-based)
+## 12. Optional: Policy Logical Verification (Alloy-based)
 
 TEAL supports formal logical verification of your JSON policies using the Alloy Analyzer to detect rule conflicts, dead rules, or missing constraints before deploying them into enforcement mode.
 
 ### Prerequisites & Toolchain Setup
 To use the verification command (`teal-cli verify`), you must have the Alloy toolchain component compiled and configured in your environment.
 
-Please refer to the detailed toolchain construction steps in [System Build Guide](./build-teal-system.md#alloy-toolchain-installation) to download Alloy v6.2.0, generate the required JAR files, and export the `TEAL_ALLOY_JAR` path.
+Please refer to the detailed toolchain construction steps in [System Build Guide](./build-teal-system.md#optional-build-alloy-based-policy-verifier) to download Alloy v6.2.0, generate the required JAR files, and export the `TEAL_ALLOY_JAR` path.
 
 ### Execution Example
 Once the toolchain setup is verified, you can run the logical verification against your sample policy:
 
 ```bash
-teal-cli verify examples/policies/00-base.json --goal examples/policies/goals.yaml
+teal-cli verify --help
+# Select an existing policy and matching goals file for the installed verifier.
 ```
 
 ### Technical Caveats on Alloy-Based Policy Verification
@@ -253,7 +257,7 @@ While `teal-cli verify` provides mathematically rigorous logical verification vi
    Consequently, the SAT solver can only discover logical flaws and counter-examples involving **known paths** specified inside the target policy or goals. It cannot dynamically synthesize or evaluate an infinite combinations of arbitrary wildcard string manipulations.
 
 2. **First-Match Ordering Semantics (Rule Shadowing):**
-   The TEAL runtime daemon enforces policies based on a sequential, top-down execution order where the first matching rule dictates the decision (`Allow` / `Deny` / `Need_Approval`). 
+   The TEAL runtime daemon enforces policies using compiled precedence and ordering, where the first matching rule in evaluation order dictates the decision (`Allow` / `Deny` / `Need_Approval`).
    In the current PoC translation layer, if policies are generated as a flat collection of logical relations rather than a strict ordered sequence (`util/ordering`), complex "shadowing rules" (e.g., a loose Allow rule placed below a strict Deny rule) might lead to semantic discrepancies between the mathematical proof and the actual kernel enforcement.
 
 **Recommendation for Architects:**
@@ -261,7 +265,7 @@ Formal verification via Alloy should be leveraged to detect **structural rule co
 
 ---
 
-## 6. Generating Policy Drafts from Audit Logs
+## 13. Generating Policy Drafts from Audit Logs
 
 TEAL can use audit logs to generate candidate policy rules. This is useful during PoC tuning because administrators can observe real system behavior first, then convert repeated or denied patterns into reviewable policy drafts.
 
@@ -290,35 +294,52 @@ For production use, generated rules should be treated as starting points for pol
 
 ---
 
-## 7. Appendix: Known Limitations (Alpha Version)
+## 14. Incident response and recovery
 
-In alignment with technical transparency expected in open-source security projects, we outline the strict boundary limits of the current Alpha prototype:
+Preserve existing trusted management sessions and an independent console. Capture service state, audit/journal evidence, policy hash and epoch before restarting components. If compromise is suspected, isolate through an external trusted network control, investigate and restore trusted binaries/configuration; do not simply switch off enforcement. Daemon loss does not imply AUDIT; ENFORCE recovery uses REGISTER/epoch synchronization and READY. Old PAM sessions are invalid after restart; establish fresh trusted logins. FLUSH is not network lockdown. Stock kernel fallback is a recovery option in a controlled maintenance environment, not equivalent protection.
 
-1. **Kernel-Space Exploits:** TEAL currently runs as a code logic layer inside the active kernel. If an attacker leverages an exploit that grants arbitrary kernel write execution (e.g., physical memory manipulation or neutralizing LSM hooks), they can bypass TEAL's user-space verification loop. TEAL protects against *Privilege Abuse* (root misbehavior), not structural kernel destruction.
-2. **Network Interception:** The network control plane (**TEAL-NET**) is planned for a future release; the current network system call interventions are not fully enforced in this PoC.
+For SSH startup failure, inspect `sudo ss -lntp 'sport = :22'`, `sudo systemctl status ssh.service ssh.socket --no-pager -l`, and `sudo journalctl -b -u ssh.service -u ssh.socket --no-pager`. Compare actual policy decisions. After authorized recovery in AUDIT and correction of the underlying problem, `sudo systemctl reset-failed ssh.service ssh.socket`, `sudo systemctl daemon-reload`, `sudo systemctl start ssh.socket` and `sudo systemctl start ssh.service` may restore the reference Ubuntu setup. Verify new SSH/SCP before closing existing sessions. Check generator errors even if daemon-reload exits zero. Do not use this procedure to override a deliberate security denial.
 
----
+## 15. Known limitations
 
-## 8. Troubleshooting Guide
+Kernel compromise is outside the present protection boundary. RIM/alias-resistant management socket identity, full management login-context enforcement, epoch-bound decision barrier, ticket-consumption evidence consistency, PAM peer lifetime race, audit shutdown order, and approved WRITE regression remain open. Network control is not comprehensive TEAL-NET enforcement. Hook coverage and resource identity must be assessed for the actual operation; the reference does not guarantee protection of every replacement, alias or namespace mutation. See development-backlog.md and the current specifications and test reports in the repository. Workstation ENFORCE and full unattended-upgrade regression remain unverified.
 
-If you encounter initialization barriers, use these diagnostic procedures to recover the environment:
+## 16. Troubleshooting
 
-### Issue 1: Kernel Compilation Version Mismatches
+For build/toolchain failures, use the pinned versions and `make rustavailable` in the Build Guide. For daemon startup, inspect `sudo systemctl status teald`, `sudo journalctl -u teald`, kernel logs, JSON validity, ownership/ACLs, and READY/epoch. For CLI failures, distinguish DAC, roles, key registration, PAM state and runtime policy. For an unexpected denial, inspect the full event and matched rule before editing policy. Do not weaken access control simply to silence diagnostics.
 
-* **Symptom:** `make rustavailable` states toolchain components are missing or wrong version.
-* **Solution:** Re-verify that your active pinned system configuration points exactly to Rust 1.74.1 and LLVM 17 compiler binaries. Do not attempt to upgrade or use different default Ubuntu packages.
 
-### Issue 2: Service Verification Logging Diagnostics
+## Appendix A. Optional AI Interface
 
-To track the background operation logs generated via the user-space interface engine, run the tracking utilities:
+AI analysis is an advisory consumer of audit events, not a policy decision authority. DENY notifications do not require AI. AI-generated assessments must not automatically authorize or deny operations, grant tickets or modify policy. The distribution includes `examples/teal.d/ai.json` separately from the nine reference policy files; keep `enabled: false` unless explicitly evaluating AI. See Build Guide Appendix D for installation.
 
-```bash
-# Check raw systemd operation logs
-sudo systemctl status teald --no-pager
-journalctl -u teald -f
+### A.1 Configuration reference
 
-# Read unified TEAL framework state transaction logs
-teal-logview tail
+The runtime configuration path is `/etc/teal.d/ai.json`, as defined by `AI_CONFIG_PATH` in `src/teald/src/ai/mod.rs`.
 
-```
+| Field | Supplied value | Operational meaning |
+| --- | --- | --- |
+| version | 1.0 | Configuration version |
+| enabled | false | Opt-in AI analysis |
+| provider | gemini | Selected adapter when enabled |
+| ollama.endpoint | http://127.0.0.1:11434 | Local inference endpoint |
+| ollama.model | qwen3:1.7b | Local model example |
+| groq.model | openai/gpt-oss-20b | Cloud model example |
+| gemini.model | gemini-3.8-flash | Cloud model example |
+| *.timeout_seconds | 120 | Provider timeout setting |
+| collector.window_seconds | 60 | Collection window setting (seconds) |
+| collector.max_events | 4096 | Collection event limit setting |
+| collector.event_queue_capacity | 8192 | Event queue capacity setting |
+| collector.analysis_queue_capacity | 2 | Analysis queue capacity setting |
 
+These values reproduce the supplied configuration. They are not recommended capacity guarantees; window semantics, overflow handling, timeout scope and validation limits must be checked against the current collector and adapters. The local Ollama integration tests in the Build Guide are the existing documented test path. Cloud model availability, API quotas, accepted model IDs must be verified before enabling a cloud provider.
+
+### A.2 Data boundary and credentials
+
+Prefer a local provider when audit records must stay on the host. A cloud provider can receive sensitive audit-derived information such as paths, process information or identifiers. Review the actual outbound payload, redaction, retention, access control, network policy and organizational authorization before enabling it. Treat audit content and model output as untrusted input; validate structured responses and corroborate findings with representative event IDs. Do not send credentials or private keys to a model. Store cloud API keys outside JSON and Git, using restricted service configuration. The Gemini adapter reads `GEMINI_API_KEY`; the Groq adapter reads `GROQ_API_KEY`. Each rejects missing or empty keys. See Build Guide Appendix D for the optional systemd EnvironmentFile setup. SMTP credentials remain separate.
+
+### A.3 Verification and recovery
+
+Enable AI first in an isolated AUDIT environment. Record provider, model, settings and TEAL commit. Check initialization, READY, actual mode, audit processing, analysis results, queue/backpressure indicators, resource use and notification delivery if configured. Test timeout, provider outage, invalid credentials/configuration, malformed responses and queue saturation separately; verify that authorization and evidence collection remain correct. Do not infer successful AI notification from a DENY email. The available daemon startup source propagates errors from `ai::init_ai()`; invalid AI initialization can therefore prevent daemon startup. Runtime isolation and failure behavior require explicit regression testing, not an unconditional availability guarantee.
+
+To disable AI, restore `enabled: false` through the authorized configuration procedure, remove unneeded cloud credentials/drop-ins and restart in a controlled maintenance window. Confirm READY, mode, audit flow and new trusted logins; daemon restart invalidates previous PAM registrations. Preserve evidence before recovery. Do not weaken policy to permit model connectivity. Cloud-provider tests, AI notification end-to-end tests for this release, and saturation/failure tests remain unverified.

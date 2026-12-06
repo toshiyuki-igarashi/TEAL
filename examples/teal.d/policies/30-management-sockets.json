@@ -1,0 +1,169 @@
+{
+  "version": "1.4",
+  "system_type": "server",
+  "ttl_minutes": 10,
+  "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
+  "rules": [
+    {
+      "id": "teal-admin-cli-allow",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/local/bin/teal-cli"
+      },
+      "object": {
+        "path": "/run/teal/teald.sock"
+      },
+      "action": {
+        "ops": [
+          "NET_CONNECT"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit the designated TEAL CLI to connect to the administration socket",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "teal-pam-sshd-allow",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/sbin/sshd"
+      },
+      "object": {
+        "path": "/run/teal/teal_pam.sock"
+      },
+      "action": {
+        "ops": [
+          "NET_CONNECT"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Permit sshd PAM session notification before registration",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "teal-pam-login-allow",
+      "rule_type": "standard",
+      "subject": {
+        "origin_program": "/usr/bin/login",
+        "uid": 0
+      },
+      "object": {
+        "path": "/run/teal/teal_pam.sock"
+      },
+      "action": {
+        "ops": [
+          "NET_CONNECT"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Allow console login PAM session notification before user session registration",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "teal-admin-socket-deny",
+      "rule_type": "standard",
+      "subject": {},
+      "object": {
+        "path": "/run/teal/teald.sock"
+      },
+      "action": {
+        "ops": [
+          "NET_CONNECT"
+        ]
+      },
+      "effect": "deny",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Reject other programs connecting to the administration socket",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "teal-pam-socket-deny",
+      "rule_type": "standard",
+      "subject": {},
+      "object": {
+        "path": "/run/teal/teal_pam.sock"
+      },
+      "action": {
+        "ops": [
+          "NET_CONNECT"
+        ]
+      },
+      "effect": "deny",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Reject other programs connecting to the PAM notification socket",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    },
+    {
+      "id": "teal-notify-socket-deny",
+      "rule_type": "standard",
+      "subject": {},
+      "object": {
+        "path": "/run/teal/teal-notify.sock"
+      },
+      "action": {
+        "ops": [
+          "NET_CONNECT"
+        ]
+      },
+      "effect": "deny",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Reject non-exempt processes connecting to the mailer notification socket",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    }
+  ]
+}

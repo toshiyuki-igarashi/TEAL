@@ -1,12 +1,12 @@
 {
   "schema_version": "1.0",
-  "name": "PoC Baseline Bundle",
+  "name": "TEAL QEMU UEFI TPM2 audit-first evaluation bundle",
   "policy_files": [
-    "00-base.json",
-    "01-ubuntu.json",
-    "02-anti-storm.json",
-    "02-ubuntu.json",
-    "03-toshiyuki.json"
+    "00-teal-core.json",
+    "10-platform-trust.json",
+    "20-audit-evidence.json",
+    "30-management-sockets.json",
+    "31-enforce-prerequisites.json",
+    "40-security-notification.json"
   ]
 }
-

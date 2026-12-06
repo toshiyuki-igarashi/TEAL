@@ -1,0 +1,40 @@
+{
+  "version": "1.4",
+  "system_type": "server",
+  "ttl_minutes": 10,
+  "sweep_minutes": 5,
+  "pre_approval_defaults": {
+    "ttl_sec_default": 600,
+    "ttl_sec_max": 900
+  },
+  "rules": [
+    {
+      "id": "allow-mailer-config-read",
+      "rule_type": "standard",
+      "subject": {
+        "uid": 999,
+        "origin_program": "/usr/local/sbin/teal-mailer"
+      },
+      "object": {
+        "path": "/etc/teal.d/mailer.json"
+      },
+      "action": {
+        "ops": [
+          "READ"
+        ]
+      },
+      "effect": "allow",
+      "audit_level": "standard",
+      "max_uses": 1,
+      "pre_approval": {
+        "enabled": false
+      },
+      "reason": "Allow the dedicated TEAL mailer service to read only its own configuration without an interactive PAM session",
+      "ticket_profile": {
+        "silent_io": false,
+        "inherit": false,
+        "allow_nameless_ipc": false
+      }
+    }
+  ]
+}

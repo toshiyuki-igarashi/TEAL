@@ -1,10 +1,10 @@
 {
   "version": "1.0",
   "smtp": {
-    "host": "smtp.example.com",
-    "port": 587,
-    "from": "teal@example.com",
-    "to_address": "security-team@example.com",
+    "host": "smtp.gmail.com",
+    "port": 465,
+    "from": "sender@example.com",
+    "to_address": "recipient@example.com",
     "tls": "required",
     "credentials": {
       "provider": "systemd",

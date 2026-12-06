@@ -6,6 +6,10 @@
       "description": "Normal user."
     },
     {
+      "name": "system_admin",
+      "description": "Normal operator who can request privileged actions."
+    },
+    {
       "name": "admin",
       "description": "Normal operator who can request privileged actions."
     },
@@ -15,12 +19,14 @@
     }
   ],
   "assignments": [
-    { "uid":    0, "roles": [ "admin", "user" ] },
-    { "uid": 1000, "roles": [ "security_officer", "user" ] }
+    { "uid":    0, "roles": [ "system_admin", "user" ] },
+    { "uid": 1000, "roles": [ "security_officer", "user" ] },
+    { "uid": 1001, "roles": [ "admin", "user" ] },
+    { "uid": 1002, "roles": [ "user" ] }
   ],
   "group_assignments": [],
   "defaults": {
     "roles_for_unknown_user": [ "user" ],
-    "deny_if_role_unknown": false
+    "deny_if_role_unknown": true
   }
 }

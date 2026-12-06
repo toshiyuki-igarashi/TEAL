@@ -1,16 +1,4 @@
 {
-  "roles": [
-    {
-      "name": "admin",
-      "uids": [0],
-      "description": "System Root Administrator"
-    },
-    {
-      "name": "security_officer",
-      "uids": [1000],
-      "description": "Designated Operational Security Approver"
-    }
-  ],
   "controls": {
     "start": {
       "description": "Initiate TEAL core execution engine",
@@ -31,6 +19,23 @@
     },
     "policy_update": {
       "description": "Update TEAL policy rules, control rules",
+      "initiator_roles": ["admin"],
+      "mpa": {
+        "enabled": true,
+        "threshold": 1,
+        "approver_roles": ["security_officer"],
+        "timeout_minutes": 30
+      }
+    },
+    "notify": {
+      "description": "list up TEAL notification",
+      "initiator_roles": ["admin"],
+      "mpa": {
+        "enabled": false
+      }
+    },
+    "flush": {
+      "description": "Invalidate cached tickets and pending approvals",
       "initiator_roles": ["admin"],
       "mpa": {
         "enabled": true,
