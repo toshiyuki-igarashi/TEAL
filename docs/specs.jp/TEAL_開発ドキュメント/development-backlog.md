@@ -1,4 +1,4 @@
-# TEAL 開発バックログ — 2026-12-05
+# TEAL 開発バックログ — 2026-12-06
 
 優先度は提案。観測された現象、原因仮説、将来の実装方針を区別する。
 
@@ -17,6 +17,10 @@
 | B11 | リリース前 | Workstation ENFORCE総合試験 | LightDM GUI/TTYなし、SSH、console、systemd-user、PAM保護ポリシーと通常運用の実測 |
 | B12 | 延期 | TEAL組込みホストカーネルでVM動作不可 | 実際のエラー採取、稼働カーネルconfig・KVM/TUN/VHOST/bridge・モジュール比較、原因を特定 |
 | B13 | 中 | 標準仕様・導入マニュアル同期 | PAM設定順、ユーザー/ACL設定、FLUSH管理定義、復旧手順、旧記述の改訂 |
+| B14 | 高 | 長期AUDIT・運用網羅性検証 | 数日～数週間の代表運用、定期処理・更新・復旧の検証とENFORCE移行判定を記録 |
+| B15 | 高 | 自動アップデート全体のENFORCE試験 | 隔離検証環境で実際の更新とサービス再起動を実施、正常操作の意図しない拒否なし |
+| B16 | 高 | MPA事前承認後のWRITE回帰試験 | Test 17.10b、明示的ticket要求・承認・JIT Hydration・許可範囲・失効を確認 |
+| B17 | 中 | `fix/audit-action-display` | 実要求ActionとルールAction集合、Rule Effectと最終Decisionを区別し、DENY理由も確認可能にする |
 
 ## 観測根拠と注意
 
@@ -28,6 +32,10 @@
 - B08: コンパイラはenabled=falseのTTLを無視すると警告するがCompiledRuleにTTLを保持し、通常ALLOWの発行条件はTTL>0。実装確認済み。pre_approvalの意味を一律に「チケット無効」と解釈しない。
 - B09/B10: roles CIDR変更時ハッシュは変化するがルールdiffはUNCHANGED。FLUSH未定義からMPA付き許可への変更がSTRICTER表示された。
 - B12: カーネルコンフィグ差が第一の調査候補だが原因未確認。ユーザー方針により当面延期。ホスト再起動やVM停止は現段階では不要。
+
+- B14/B15: 2026-12-05の自動更新でSSHサービスが停止。限定READルール2件の追加後、Test 17でAUDIT/ENFORCE再起動・新規SSH/SCPを確認。自動更新全体の再実行は未実施。詳細は [試験報告](sshd-service-regression-test.md) と [導入検証ガイドライン](teal-deployment-validation.md)。
+- B16: 事前承認なしWRITEは設計どおり拒否され、承認要求は自動生成されない。承認後の許可は未試験。
+- B17: 通知のActionはWRITEだがteal-logview debugはWRITE UNLINKと表示。表示元の実装未確認。原因は仮説に留める。
 
 ## 次の工程
 

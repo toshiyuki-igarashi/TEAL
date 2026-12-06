@@ -84,3 +84,7 @@ FLUSHはネットワーク遮断、PAMセッション失効、既存FD/接続の
 - `teal_policy_engine/src/v14/{ir,matchers,eval}.rs`、`teald/src/{pam_server,types}.rs`
 - `admin.rs` / `netlink.rs` / `teal_lsm.c` のFLUSH・Epoch既存実装を検証し標準採用を決定。今回のLogin Context変更にカーネル本体改変は不要。
 - 旧仕様書2.2 §10の記述とは差があるため本補足を現行実装の記録とする。時間制約・猶予期間の既存仕様全体を本書で保証するものではない。
+
+## 追記（2026-12-06）：need_approvalと事前承認
+
+現行の `process_need_approval()` は承認済みdraftがなければ `NeedApproval` を返し、`reply_to_kernel()` が拒否する。アクセスを契機に承認待ちを自動生成しない。管理者が明示的に `teal-cli ticket` で要求し、MPA承認後に対象操作を行う。Test 17.10aで事前承認なしのWRITE拒否を確認した。承認後の許可（17.10b）は未試験であり、次期回帰試験へ持ち越す。詳細は [SSHサービス回帰試験報告](sshd-service-regression-test.md)。
