@@ -43,6 +43,7 @@ pub enum DecisionKind {
     Start,
     Stop,
     PolicyUpdate,
+    Flush,
 }
 
 impl DecisionKind {
@@ -54,6 +55,7 @@ impl DecisionKind {
             DecisionKind::Start => "START",
             DecisionKind::Stop => "STOP",
             DecisionKind::PolicyUpdate => "POLICY_UPDATE",
+            DecisionKind::Flush => "FLUSH",
         }
     }
 }

@@ -217,7 +217,7 @@ pub struct FastState {
 }
 
 impl FastState {
-    pub fn has_draft_for_rule(&self, rule_id: &String) -> bool {
+    pub fn has_draft_for_rule(&self, rule_id: &str) -> bool {
         // draftsの値（PreApprovalDraft）を走査し、
         // memberのrule_id が rule_id と一致するものが1つでもあれば true を返す
         self.drafts.values().any(|draft| &draft.rule_id == rule_id)

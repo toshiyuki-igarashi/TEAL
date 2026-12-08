@@ -24,10 +24,12 @@ use crate::bundle::{advance_epoch, load_bundle_from_dir, policy_snapshot, update
 use crate::bundle::{compute_directory_hash, DEFAULT_TEAL_DIR, STAGE_TEAL_DIR};
 use crate::common::{find_rule, is_mgmt_id, DecisionKind, NetlinkStatus, QueueStatus, TealStatus};
 use crate::management::{commit_management, management, prepare_management};
+use crate::management_login_context::ManagementAuthorization;
 use crate::netlink::get_netlink_socket_metrics;
 use crate::netlink::{
     compile_guard_manifest, GuardManifest, GuardMatchType, GuardObjectType, GuardStatus, NlWriter,
 };
+use crate::peer_identity::PeerProcess;
 use crate::state::app_state;
 use crate::ticket::{draft_from_rule, is_ticketable, preload_silent_directory_tickets};
 use crate::types::{is_enforce, set_daemon_mode, DaemonMode, ACTIVE_TICKETS};
@@ -37,9 +39,9 @@ use crate::types::{
 
 use teal_policy_engine::ir::CompiledBundle;
 use teal_policy_engine::ir::CompiledRule;
-use teal_policy_engine::management::{
-    CompiledManagement, CompiledMgmtControl, CompiledMgmtMpa, CompiledMgmtMpaEnabled,
-};
+#[cfg(test)]
+use teal_policy_engine::management::CompiledMgmtMpaEnabled;
+use teal_policy_engine::management::{CompiledManagement, CompiledMgmtControl, CompiledMgmtMpa};
 use teal_policy_engine::util::{ktime_prefix, uid_to_name};
 
 // --- ループとルーティング ---
@@ -69,6 +71,13 @@ pub async fn admin_socket_loop(
     }
 }
 
+/// Only explicitly designated monitoring and
+/// diagnostic commands are exempt from management
+/// login-context authorization.
+fn requires_management_login(cmd_name: &str) -> bool {
+    !matches!(cmd_name, "STATUS" | "NETLINK_STATUS" | "GUARD_VERIFY")
+}
+
 async fn handle_admin_connection(
     mut stream: tokio::net::UnixStream,
     nl_tx: &NlWriter,
@@ -93,10 +102,54 @@ async fn handle_admin_connection(
     }
 
     let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+
     let cmd_name = cmd.split_whitespace().next().unwrap_or("");
 
-    // 管理設定(CompiledManagement)の参照を取得
-    let mgmt = management();
+    let management_peer = if requires_management_login(cmd_name) {
+        match PeerProcess::from_socket(&stream) {
+            Ok(peer) => Some(peer),
+            Err(_) => {
+                let _ = stream
+                    .write_all(b"ERR management peer identity unavailable\n")
+                    .await;
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    let management_auth = if let Some(peer) = management_peer {
+        match ManagementAuthorization::new(peer).await {
+            Ok(auth) if auth.uid() == uid => Some(auth),
+            Ok(_) => {
+                let _ = stream
+                    .write_all(b"ERR management peer UID mismatch\n")
+                    .await;
+                return None;
+            }
+            Err(err) => {
+                let response = format!("ERR management login context rejected: {:?}\n", err);
+
+                let _ = stream.write_all(response.as_bytes()).await;
+
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Reject a policy change during initial authorization.
+    if let Some(auth) = &management_auth {
+        if policy_snapshot().epoch != auth.epoch() {
+            let _ = stream
+                .write_all(b"ERR management authorization epoch changed\n")
+                .await;
+
+            return None;
+        }
+    }
 
     // Netlinkの送信が必要なコマンドには nl_tx を渡す
     let (response, event) = match cmd_name {
@@ -105,36 +158,58 @@ async fn handle_admin_connection(
         // VM diagnostic: verify the compiled Guard against the kernel's
         // committed digest without exposing a new kernel command.
         "GUARD_VERIFY" => handle_guard_verify(&cmd, uid, nl_tx).await,
-        "LIST" => handle_list(&cmd, uid).await,
-        "STAGE_INIT" => handle_stage_init(&cmd, uid).await,
-        "REGISTER" => handle_register(&cmd, uid).await,
-        "TICKET" => handle_ticket(&cmd, uid, nl_tx).await,
-        "APPROVE" => handle_approve(&cmd, uid, nl_tx).await,
-        "DENY" => handle_deny(&cmd, uid, nl_tx).await,
-
-        // 【署名が必要なライフサイクル操作】
-        "START" => handle_mgmt(&cmd, MgmtCtlKind::Start, DecisionKind::Start, uid, nl_tx).await,
-        "STOP" => handle_mgmt(&cmd, MgmtCtlKind::Stop, DecisionKind::Stop, uid, nl_tx).await,
-
-        // 【署名なしの管理・特権操作（直接チェック＆実行へ流す）】
-        "POLICY_UPDATE" => {
-            handle_mgmt(
-                &cmd,
-                MgmtCtlKind::PolicyUpdate,
-                DecisionKind::PolicyUpdate,
-                uid,
-                nl_tx,
-            )
-            .await
+        "LIST" => match management_auth.as_ref() {
+            Some(auth) => handle_list(auth).await,
+            None => ("ERR management authorization required\n".into(), None),
+        },
+        "STAGE_INIT" => match management_auth.as_ref() {
+            Some(auth) => handle_stage_init(&cmd, auth).await,
+            None => ("ERR management authorization required\n".into(), None),
+        },
+        "REGISTER" => match management_auth.as_ref() {
+            Some(auth) => handle_register(&cmd, auth).await,
+            None => ("ERR management authorization required\n".into(), None),
+        },
+        "TICKET" | "APPROVE" | "DENY" | "START" | "STOP" | "POLICY_UPDATE" | "FLUSH" => {
+            match management_auth.as_ref() {
+                Some(auth) => match cmd_name {
+                    "TICKET" => handle_ticket(&cmd, auth, nl_tx).await,
+                    "APPROVE" => handle_approve(&cmd, auth, nl_tx).await,
+                    "DENY" => handle_deny(&cmd, auth, nl_tx).await,
+                    "START" => {
+                        handle_mgmt(&cmd, MgmtCtlKind::Start, DecisionKind::Start, auth, nl_tx)
+                            .await
+                    }
+                    "STOP" => {
+                        handle_mgmt(&cmd, MgmtCtlKind::Stop, DecisionKind::Stop, auth, nl_tx).await
+                    }
+                    "POLICY_UPDATE" => {
+                        handle_mgmt(
+                            &cmd,
+                            MgmtCtlKind::PolicyUpdate,
+                            DecisionKind::PolicyUpdate,
+                            auth,
+                            nl_tx,
+                        )
+                        .await
+                    }
+                    "FLUSH" => {
+                        handle_mgmt(&cmd, MgmtCtlKind::Flush, DecisionKind::Flush, auth, nl_tx)
+                            .await
+                    }
+                    _ => ("ERR unknown signed cmd\n".into(), None),
+                },
+                None => ("ERR management authorization required\n".into(), None),
+            }
         }
-        "FLUSH" => check_initiator_and_handle(MgmtCtlKind::Flush, &mgmt, uid, "", nl_tx).await,
         // Read-only undelivered notification management. Mutating actions
         // (RETRY/RESOLVE) have a separate implementation/approval phase.
-        "NOTIFY" => match cmd.split_whitespace().nth(1) {
-            Some("RETRY" | "RESOLVE") => {
-                handle_notify_write(&cmd, uid, mgmt.controls.notify.as_ref()).await
-            }
-            _ => handle_notify_read(&cmd, uid, mgmt.controls.notify.as_ref()).await,
+        "NOTIFY" => match management_auth.as_ref() {
+            Some(auth) => match cmd.split_whitespace().nth(1) {
+                Some("RETRY" | "RESOLVE") => handle_notify_write(&cmd, auth).await,
+                _ => handle_notify_read(&cmd, auth).await,
+            },
+            None => ("ERR management authorization required\n".into(), None),
         },
 
         _ => ("ERR unknown cmd\n".to_string(), None),
@@ -169,7 +244,11 @@ fn authorize_stage_init(
     Ok(())
 }
 
-async fn handle_stage_init(cmd: &str, uid: u32) -> (String, Option<InternalEvent>) {
+async fn handle_stage_init(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+) -> (String, Option<InternalEvent>) {
+    let uid = auth.uid();
     let force = match parse_stage_init(cmd) {
         Ok(force) => force,
         Err(err) => return (format!("ERR {err}\n"), None),
@@ -184,9 +263,12 @@ async fn handle_stage_init(cmd: &str, uid: u32) -> (String, Option<InternalEvent
     if MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire) {
         return ("ERR management finalization in progress\n".into(), None);
     }
-    let epoch = policy_snapshot().epoch;
+    let epoch = auth.epoch();
     {
         let state = app_state().lock().await;
+        if let Err(err) = auth.revalidate_locked(&state) {
+            return (format!("ERR management authorization: {err:?}\n"), None);
+        }
         if state.slow.pending_ctl.is_some() {
             return (
                 "ERR management command pending; stage-init refused\n".into(),
@@ -194,7 +276,20 @@ async fn handle_stage_init(cmd: &str, uid: u32) -> (String, Option<InternalEvent
             );
         }
     }
-    let result = tokio::task::spawn_blocking(move || prepare_staging_directory(uid, force)).await;
+    // Acquire the potentially blocking flock before the final authorization.
+    let stage_lock = match tokio::task::spawn_blocking(staging_exclusive_lock).await {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(err)) => return (format!("ERR STAGE_INIT: {err}\n"), None),
+        Err(err) => return (format!("ERR STAGE_INIT lock worker: {err}\n"), None),
+    };
+    let result = match after_revalidation(auth.revalidate(), move || {
+        tokio::task::spawn_blocking(move || prepare_staging_directory(uid, force, stage_lock))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => return (format!("ERR management authorization: {err:?}\n"), None),
+    };
     let reply = match result {
         Ok(Ok(count)) if policy_snapshot().epoch == epoch => {
             eprintln!(
@@ -420,11 +515,10 @@ fn secure_active_tree(dir: &Path, editor_uid: u32, active_gid: u32) -> Result<()
     })
 }
 
-fn prepare_staging_directory(uid: u32, force: bool) -> Result<usize, String> {
+fn prepare_staging_directory(uid: u32, force: bool, _stage_lock: File) -> Result<usize, String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("teald must run as root".into());
     }
-    let _lock = staging_exclusive_lock()?;
     let base = Path::new(DEFAULT_TEAL_DIR);
     let stage = Path::new(STAGE_TEAL_DIR);
     let base_meta = fs::symlink_metadata(base).map_err(|e| e.to_string())?;
@@ -599,10 +693,12 @@ fn authorize_notify_read(
 
 async fn handle_notify_read(
     cmd: &str,
-    uid: u32,
-    control: Option<&CompiledMgmtControl>,
+    auth: &ManagementAuthorization,
 ) -> (String, Option<InternalEvent>) {
-    if let Err(reason) = authorize_notify_read(control, uid) {
+    let uid = auth.uid();
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+    let mgmt = management();
+    if let Err(reason) = authorize_notify_read(mgmt.controls.notify.as_ref(), uid) {
         eprintln!(
             "{}[AUDIT] NOTIFY denied uid={} reason={reason}",
             ktime_prefix(),
@@ -624,12 +720,19 @@ async fn handle_notify_read(
         NotifyReadCommand::List { .. } => "LIST",
         NotifyReadCommand::Show { .. } => "SHOW",
     };
+    if let Err(err) = auth.revalidate().await {
+        return (format!("ERR management authorization: {err:?}\n"), None);
+    }
     let response =
         match tokio::task::spawn_blocking(move || render_notify_read(&store, request)).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => format!("ERR notification storage: {error}\n"),
             Err(error) => format!("ERR notification read worker: {error}\n"),
         };
+    // Do not disclose the result if the session was revoked during the read.
+    if let Err(err) = auth.revalidate().await {
+        return (format!("ERR management authorization: {err:?}\n"), None);
+    }
     eprintln!(
         "{}[AUDIT] NOTIFY {} uid={} success={}",
         ktime_prefix(),
@@ -734,10 +837,12 @@ fn parse_notify_write(cmd: &str) -> Result<NotifyWriteCommand, &'static str> {
 
 async fn handle_notify_write(
     cmd: &str,
-    uid: u32,
-    control: Option<&CompiledMgmtControl>,
+    auth: &ManagementAuthorization,
 ) -> (String, Option<InternalEvent>) {
-    if let Err(reason) = authorize_notify_read(control, uid) {
+    let uid = auth.uid();
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+    let mgmt = management();
+    if let Err(reason) = authorize_notify_read(mgmt.controls.notify.as_ref(), uid) {
         eprintln!(
             "{}[AUDIT] NOTIFY mutation denied uid={uid} reason={reason}",
             ktime_prefix()
@@ -754,22 +859,18 @@ async fn handle_notify_write(
             None,
         );
     };
-    let request_epoch = policy_snapshot().epoch;
-    // Recheck against the latest published management policy before mutation.
-    let current_mgmt = management();
-    if policy_snapshot().epoch != request_epoch
-        || authorize_notify_read(current_mgmt.controls.notify.as_ref(), uid).is_err()
-    {
-        return (
-            "ERR NOTIFY management policy changed during authorization\n".into(),
-            None,
-        );
-    }
     let response = match operation {
         NotifyWriteCommand::Resolve(id) => {
             let id_to_commit = id.clone();
-            match tokio::task::spawn_blocking(move || store.mark_resolved(&id_to_commit, uid)).await
+            let result = match after_revalidation(auth.revalidate(), move || {
+                tokio::task::spawn_blocking(move || store.mark_resolved(&id_to_commit, uid))
+            })
+            .await
             {
+                Ok(result) => result,
+                Err(err) => return (format!("ERR management authorization: {err:?}\n"), None),
+            };
+            match result {
                 Ok(Ok(())) => {
                     eprintln!(
                         "{}[AUDIT] NOTIFY RESOLVE uid={} id={:?} success=true",
@@ -800,13 +901,15 @@ async fn handle_notify_write(
                     None,
                 );
             };
-            if policy_snapshot().epoch != request_epoch {
-                return (
-                    "ERR NOTIFY management policy changed before retry\n".into(),
-                    None,
-                );
-            }
-            match crate::notification::admin_mutation::retry(store, config, id.clone(), uid).await {
+            let result = match after_revalidation(auth.revalidate(), || {
+                crate::notification::admin_mutation::retry(store, config, id.clone(), uid)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(err) => return (format!("ERR management authorization: {err:?}\n"), None),
+            };
+            match result {
                 Ok(outcome) => {
                     eprintln!(
                         "{}[AUDIT] NOTIFY RETRY uid={} id={:?} accepted={} attempts={} uncertain={} reason={:?}",
@@ -1222,10 +1325,15 @@ fn handle_netlink_status() -> String {
     }
 }
 
-async fn handle_list(_cmd: &str, _uid: u32) -> (String, Option<InternalEvent>) {
+async fn handle_list(auth: &ManagementAuthorization) -> (String, Option<InternalEvent>) {
     // 1. ロックを取得し、必要なデータだけを「スナップショット」として手元にコピーする
     let (drafts, pending_ctl, pending_requests) = {
-        let lock = app_state().lock().await; // ロック取得
+        // Lock order: lifecycle, then AppState.
+        let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+        let lock = app_state().lock().await;
+        if let Err(err) = auth.revalidate_locked(&lock) {
+            return (format!("ERR management authorization: {err:?}\n"), None);
+        }
 
         // 空判定（早期リターン）
         if lock.fast.drafts.is_empty()
@@ -1296,7 +1404,11 @@ async fn handle_list(_cmd: &str, _uid: u32) -> (String, Option<InternalEvent>) {
     (s, None)
 }
 
-async fn handle_register(cmd: &str, uid: u32) -> (String, Option<InternalEvent>) {
+async fn handle_register(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+) -> (String, Option<InternalEvent>) {
+    let uid = auth.uid();
     let mut it = cmd.split_whitespace();
     let head = it.next().unwrap_or("");
     if head != "REGISTER" {
@@ -1315,8 +1427,15 @@ async fn handle_register(cmd: &str, uid: u32) -> (String, Option<InternalEvent>)
     }
 
     {
+        // Lock order: lifecycle, then AppState.
+        let _lifecycle = MGMT_EXEC_LOCK.lock().await;
         let mut lock = app_state().lock().await;
-        lock.slow.registered_keys.insert(uid, hex.clone());
+        if let Err(err) = register_key_locked(uid, hex.clone(), &mut lock, |state| {
+            auth.revalidate_locked(state)
+                .map_err(|err| format!("management authorization: {err:?}"))
+        }) {
+            return (format!("ERR {err}\n"), None);
+        }
     }
     eprintln!(
         "{}[INFO] Admin REGISTER uid={} pubkey={}",
@@ -1327,22 +1446,45 @@ async fn handle_register(cmd: &str, uid: u32) -> (String, Option<InternalEvent>)
     ("OK\n".to_string(), None)
 }
 
-async fn handle_ticket(cmd: &str, uid: u32, nl_tx: &NlWriter) -> (String, Option<InternalEvent>) {
+fn register_key_locked(
+    uid: u32,
+    key: String,
+    state: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<(), String> {
+    revalidate(state)?;
+    state.slow.registered_keys.insert(uid, key);
+    Ok(())
+}
+
+async fn handle_ticket(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+    nl_tx: &NlWriter,
+) -> (String, Option<InternalEvent>) {
     if nl_tx.ticket_transition_active() {
         return (
             "ERR policy epoch transition in progress\n".to_string(),
             None,
         );
     }
-    handle_signed_decision(cmd, DecisionKind::Ticket, uid, Some(nl_tx)).await
+    handle_signed_decision(cmd, DecisionKind::Ticket, auth, Some(nl_tx)).await
 }
 
-async fn handle_approve(cmd: &str, uid: u32, nl_tx: &NlWriter) -> (String, Option<InternalEvent>) {
-    handle_signed_decision(cmd, DecisionKind::Approve, uid, Some(nl_tx)).await
+async fn handle_approve(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+    nl_tx: &NlWriter,
+) -> (String, Option<InternalEvent>) {
+    handle_signed_decision(cmd, DecisionKind::Approve, auth, Some(nl_tx)).await
 }
 
-async fn handle_deny(cmd: &str, uid: u32, nl_tx: &NlWriter) -> (String, Option<InternalEvent>) {
-    handle_signed_decision(cmd, DecisionKind::Deny, uid, Some(nl_tx)).await
+async fn handle_deny(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+    nl_tx: &NlWriter,
+) -> (String, Option<InternalEvent>) {
+    handle_signed_decision(cmd, DecisionKind::Deny, auth, Some(nl_tx)).await
 }
 
 /// 管理操作コマンド（START/STOP等）の受付共通ハンドラ
@@ -1350,37 +1492,39 @@ async fn handle_mgmt(
     cmd: &str,
     ctl_kind: MgmtCtlKind,
     decision_kind: DecisionKind,
-    uid: u32,
+    auth: &ManagementAuthorization,
     nl_tx: &NlWriter,
 ) -> (String, Option<InternalEvent>) {
     eprintln!(
         "{}[INFO] {}: user={}",
         ktime_prefix(),
         ctl_kind.as_str(),
-        resolve_account(uid).await
+        resolve_account(auth.uid()).await
     );
-    handle_signed_decision(cmd, decision_kind, uid, Some(nl_tx)).await
+    handle_signed_decision(cmd, decision_kind, auth, Some(nl_tx)).await
 }
 
 // --- 署名検証とメイン制御 ---
 async fn handle_signed_decision(
     cmd: &str,
     kind: DecisionKind,
-    uid: u32,
+    auth: &ManagementAuthorization,
     nl_tx: Option<&NlWriter>,
 ) -> (String, Option<InternalEvent>) {
+    let uid = auth.uid();
     let mut args = match parse_args(cmd, kind, uid) {
         Ok(a) => a,
         Err(err_msg) => return (err_msg, None),
     };
 
-    if let Err(err_msg) = fetch_pubkey_and_verify(uid, kind, &args).await {
-        return (err_msg, None);
-    }
+    let verified_key = match fetch_pubkey_and_verify(uid, kind, &args).await {
+        Ok(key) => key,
+        Err(err_msg) => return (err_msg, None),
+    };
 
     args.account = resolve_account(uid).await;
 
-    apply_decision(kind, args, nl_tx).await
+    apply_decision(kind, args, auth, &verified_key, nl_tx).await
 }
 
 fn is_valid_sha256_hex(hash: &str) -> bool {
@@ -1539,10 +1683,10 @@ async fn fetch_pubkey_and_verify(
     uid: u32,
     kind: DecisionKind,
     args: &SignedCmdArgs,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let pubkey_hex = fetch_public_key(uid, kind).await?;
     verify_request(&pubkey_hex, kind, args)?;
-    Ok(())
+    Ok(pubkey_hex)
 }
 
 const TEAL_DST: &[u8] = b"TEAL_SYSTEM_V1_MPA_SIG";
@@ -1551,28 +1695,32 @@ const TEAL_DST: &[u8] = b"TEAL_SYSTEM_V1_MPA_SIG";
 async fn apply_decision(
     kind: DecisionKind,
     args: SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
     nl_tx: Option<&NlWriter>,
 ) -> (String, Option<InternalEvent>) {
     match kind {
-        DecisionKind::Approve => process_approval(args, nl_tx.unwrap()).await,
-        DecisionKind::Deny => process_deny(args, nl_tx.unwrap()).await,
-        DecisionKind::Ticket => process_ticket(&args.id, args.uid, nl_tx.unwrap()).await,
+        DecisionKind::Approve => process_approval(args, auth, verified_key, nl_tx.unwrap()).await,
+        DecisionKind::Deny => process_deny(args, auth, verified_key, nl_tx.unwrap()).await,
+        DecisionKind::Ticket => process_ticket(&args.id, auth, verified_key, nl_tx.unwrap()).await,
 
         DecisionKind::Start => {
-            let mgmt = management();
-            check_initiator_and_handle(MgmtCtlKind::Start, &mgmt, args.uid, "", nl_tx.unwrap())
+            check_initiator_and_handle(MgmtCtlKind::Start, auth, verified_key, "", nl_tx.unwrap())
                 .await
         }
         DecisionKind::Stop => {
-            let mgmt = management();
-            check_initiator_and_handle(MgmtCtlKind::Stop, &mgmt, args.uid, "", nl_tx.unwrap()).await
+            check_initiator_and_handle(MgmtCtlKind::Stop, auth, verified_key, "", nl_tx.unwrap())
+                .await
+        }
+        DecisionKind::Flush => {
+            check_initiator_and_handle(MgmtCtlKind::Flush, auth, verified_key, "", nl_tx.unwrap())
+                .await
         }
         DecisionKind::PolicyUpdate => {
-            let mgmt = management();
             check_initiator_and_handle(
                 MgmtCtlKind::PolicyUpdate,
-                &mgmt,
-                args.uid,
+                auth,
+                verified_key,
                 &args.id,
                 nl_tx.unwrap(),
             )
@@ -1591,6 +1739,32 @@ impl Drop for MgmtApprovalExecution {
     }
 }
 
+/// Caller holds MGMT_EXEC_LOCK and AppState, in that order.
+fn revalidate_signed_locked(
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+    state: &AppState,
+) -> Result<(), String> {
+    auth.revalidate_locked(state)
+        .map_err(|err| format!("management authorization: {err:?}"))?;
+
+    validate_registered_key(auth.uid(), verified_key, &state.slow.registered_keys)
+}
+
+/// Confirm that the registered key still matches
+/// the key used for signature verification.
+fn validate_registered_key(
+    uid: u32,
+    verified_key: &str,
+    registered_keys: &HashMap<u32, String>,
+) -> Result<(), String> {
+    if registered_keys.get(&uid).map(String::as_str) != Some(verified_key) {
+        return Err("registered public key changed during authorization".into());
+    }
+
+    Ok(())
+}
+
 enum ApprovalResult {
     Pending,
     CtlReady(Box<MgmtPendingCtl>),
@@ -1600,9 +1774,12 @@ enum ApprovalResult {
 
 async fn process_approval(
     args: SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
     nl_tx: &NlWriter,
 ) -> (String, Option<InternalEvent>) {
-    let result = match record_approval(&args).await {
+    let lifecycle = MGMT_EXEC_LOCK.lock().await;
+    let result = match record_approval(&args, auth, verified_key).await {
         Ok(result) => result,
         Err(e) => return (format!("ERR {}\n", e), None),
     };
@@ -1614,7 +1791,10 @@ async fn process_approval(
 
         ApprovalResult::CtlReady(pending_ctl) => {
             let _execution = MgmtApprovalExecution;
-            let result = finalize_ctl_approval(*pending_ctl.clone(), nl_tx).await;
+            // The lifecycle executor acquires this lock itself.
+            drop(lifecycle);
+            let authorization = LifecycleAuthorization { auth, verified_key };
+            let result = finalize_ctl_approval(*pending_ctl.clone(), &authorization, nl_tx).await;
             if let Err(ref error) = result {
                 eprintln!(
                     "{}[AUDIT] management finalization FAILED kind={} audit_id={} target_hash={} error={}",
@@ -1622,28 +1802,43 @@ async fn process_approval(
                     pending_ctl.target_hash, error,
                 );
             }
-            result.map(Some)
+            result
         }
 
-        ApprovalResult::DraftReady => Ok(finalize_draft_approval(&args.id).await),
+        ApprovalResult::DraftReady => finalize_draft_approval(&args.id, auth, verified_key).await,
 
-        ApprovalResult::EntryReady => Ok(finalize_entry_approval(&args, nl_tx).await),
+        ApprovalResult::EntryReady => {
+            finalize_entry_approval(&args, auth, verified_key, nl_tx).await
+        }
     };
 
     match event {
-        Ok(Some(event)) => ("OK\n".to_string(), Some(event)),
-        Ok(None) => ("ERR approval finalization failed\n".to_string(), None),
+        Ok(event) => ("OK\n".to_string(), Some(event)),
         Err(e) => (format!("ERR {}\n", e), None),
     }
 }
 
-async fn process_approve_entry(args: &SignedCmdArgs) -> Result<bool, String> {
+async fn process_approve_entry(
+    args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> Result<bool, String> {
+    let mut st = app_state().lock().await;
+    approve_entry_locked(args, &mut st, |state| {
+        revalidate_signed_locked(auth, verified_key, state)
+    })
+}
+
+fn approve_entry_locked(
+    args: &SignedCmdArgs,
+    st: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<bool, String> {
     let id_num = args
         .id
         .parse::<u64>()
         .map_err(|_| "ERR invalid pending id".to_string())?;
-
-    let mut st = app_state().lock().await;
+    revalidate(st)?;
 
     let pending = st
         .slow
@@ -1654,8 +1849,23 @@ async fn process_approve_entry(args: &SignedCmdArgs) -> Result<bool, String> {
     check_fully_approved(args, &mut pending.mpa_state, pending.policy_epoch)
 }
 
-async fn process_approve_draft(args: &SignedCmdArgs) -> Result<bool, String> {
+async fn process_approve_draft(
+    args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> Result<bool, String> {
     let mut st = app_state().lock().await;
+    approve_draft_locked(args, &mut st, |state| {
+        revalidate_signed_locked(auth, verified_key, state)
+    })
+}
+
+fn approve_draft_locked(
+    args: &SignedCmdArgs,
+    st: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<bool, String> {
+    revalidate(st)?;
 
     let pending = st
         .fast
@@ -1686,8 +1896,23 @@ fn validate_management_approval_hash(
     Ok(())
 }
 
-async fn process_approve_ctl(args: &SignedCmdArgs) -> Result<Option<MgmtPendingCtl>, String> {
+async fn process_approve_ctl(
+    args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> Result<Option<MgmtPendingCtl>, String> {
     let mut st = app_state().lock().await;
+    approve_ctl_locked(args, &mut st, |state| {
+        revalidate_signed_locked(auth, verified_key, state)
+    })
+}
+
+fn approve_ctl_locked(
+    args: &SignedCmdArgs,
+    st: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<Option<MgmtPendingCtl>, String> {
+    revalidate(st)?;
 
     let pending = st
         .slow
@@ -1706,6 +1931,9 @@ async fn process_approve_ctl(args: &SignedCmdArgs) -> Result<Option<MgmtPendingC
     // Reject mismatched hashes before recording an approval signature.
     validate_management_approval_hash(pending, args)?;
 
+    if MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire) {
+        return Err("management approval finalization already in progress".into());
+    }
     let fulfilled = check_fully_approved(args, &mut pending.mpa_state, pending.epoch)?;
 
     if !fulfilled {
@@ -1722,6 +1950,7 @@ async fn process_approve_ctl(args: &SignedCmdArgs) -> Result<Option<MgmtPendingC
 /// 管理コマンドの最終決裁共通関数
 async fn finalize_ctl_approval(
     mut pending_ctl: MgmtPendingCtl,
+    authorization: &LifecycleAuthorization<'_>,
     nl_tx: &NlWriter,
 ) -> Result<InternalEvent, String> {
     // epoch整合性
@@ -1748,6 +1977,7 @@ async fn finalize_ctl_approval(
         pending_ctl.kind.clone(),
         &pending_ctl.target_hash,
         pending_ctl.epoch,
+        authorization,
         nl_tx,
     )
     .await?;
@@ -1755,48 +1985,40 @@ async fn finalize_ctl_approval(
     Ok(InternalEvent::CtlApproved { pending_ctl })
 }
 
-async fn finalize_draft_approval(id: &str) -> Option<InternalEvent> {
-    // 1. Draftを取得し、Mutexを即座に解放
+async fn finalize_draft_approval(
+    id: &str,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> Result<InternalEvent, String> {
+    // Caller holds MGMT_EXEC_LOCK throughout finalization.
+    // Consume the fulfilled draft; failed finalization requires a new request.
     let mut draft = {
         let mut st = app_state().lock().await;
-        st.fast.drafts.remove(id)?
-    };
-
-    // 2. ENFORCEモード以外では終了
-    if !is_enforce() {
-        return None;
-    }
-
-    // 3. BLS署名の集約（Mutex外）
-    if let Err(e) = draft.mpa_state.try_aggregate() {
-        eprintln!(
-            "{}[ERROR] Draft {}: signature aggregation failed: {}",
-            ktime_prefix(),
-            id,
-            e
-        );
-        return None;
-    }
-
-    // 4. Ticketを生成（Mutex外）
-    let ticket = match ApprovedTicket::from_draft(&draft) {
-        Some(ticket) => ticket,
-        None => {
-            eprintln!(
-                "{}[ERROR] can't generate ticket for draft={}",
-                ktime_prefix(),
-                draft.draft_id
-            );
-            return None;
+        let pending = st.fast.drafts.get(id).ok_or("no such pending ticket")?;
+        if pending.epoch != auth.epoch() || pending.epoch != policy_snapshot().epoch {
+            return Err("Policy epoch changed".into());
         }
+        if !pending.mpa_state.is_fulfilled() {
+            return Err("MPA requirements are not fulfilled".into());
+        }
+        st.fast.drafts.remove(id).ok_or("no such pending ticket")?
     };
 
-    // 5. 承認済みTicketを登録（Mutex内）
+    if !is_enforce() {
+        return Err("Draft finalization requires ENFORCE mode".into());
+    }
+
+    // Aggregate signatures and construct the ticket outside the AppState lock.
+    draft.mpa_state.try_aggregate()?;
+    let ticket = ApprovedTicket::from_draft(&draft)
+        .ok_or_else(|| format!("can't generate ticket for draft={}", draft.draft_id))?;
+
+    // Revalidate the final approver under the same lock as publication.
     {
         let mut st = app_state().lock().await;
-        st.fast
-            .approved
-            .insert(draft.draft_id.clone(), ticket.clone());
+        publish_approved_draft_locked(&draft.draft_id, ticket.clone(), &mut st, |state| {
+            revalidate_signed_locked(auth, verified_key, state)
+        })?;
     }
 
     eprintln!(
@@ -1805,139 +2027,162 @@ async fn finalize_draft_approval(id: &str) -> Option<InternalEvent> {
         id
     );
 
-    Some(InternalEvent::MpaApproved { draft, ticket })
+    Ok(InternalEvent::MpaApproved { draft, ticket })
 }
 
-async fn finalize_entry_approval(args: &SignedCmdArgs, nl_tx: &NlWriter) -> Option<InternalEvent> {
-    let id_num = args.id.parse().unwrap_or(0);
-    let mut event = None;
+/// Caller holds the lifecycle lock and AppState mutex.
+fn publish_approved_draft_locked(
+    id: &str,
+    ticket: ApprovedTicket,
+    state: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<(), String> {
+    revalidate(state)?;
+    state.fast.approved.insert(id.to_owned(), ticket);
+    Ok(())
+}
 
-    let entry = {
-        let mut lock = app_state().lock().await;
-        lock.slow.pending_requests.remove(&id_num)
-    };
+/// Reserve capacity before revalidating; never await a send under AppState.
+async fn queue_final_entry_approval(
+    id: u64,
+    writer: &NlWriter,
+    state: &Mutex<AppState>,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<(), String> {
+    let permit = writer
+        .tx
+        .reserve()
+        .await
+        .map_err(|_| "Failed to queue APPROVE")?;
+    let state = state.lock().await;
+    revalidate(&state)?;
+    // A receiver may still disappear after this check: no kernel ACK is implied.
+    if writer.tx.is_closed() {
+        return Err("Failed to queue APPROVE".into());
+    }
+    permit.send(crate::netlink::NetlinkSendRequest::Approve(id));
+    Ok(())
+}
 
-    let (cacheable, ticket_payload) = match entry {
-        Some(mut removed_request) => {
-            let rule_id = removed_request
-                .rule_id
-                .clone()
-                .unwrap_or_else(|| "".to_string());
-            let (cacheable, ticket_payload, ticket_id) = match find_rule(Some(&rule_id)) {
-                Ok((Some(rule), epoch)) => match removed_request.is_cacheable(&rule, epoch).await {
-                    Ok(t) => t,
-                    Err(msg) => {
-                        eprintln!("{}[ERROR]{}", ktime_prefix(), msg);
-                        (false, None, "".to_string())
-                    }
-                },
-                Ok((None, epoch)) => {
-                    eprintln!(
-                        "{}[WARN] Cannot create cache: Rule is None, request_id={}, epoch={}",
-                        ktime_prefix(),
-                        id_num,
-                        epoch
-                    );
-                    (false, None, "".to_string())
-                }
-                Err(msg) => {
-                    eprintln!("{}[ERROR]{}", ktime_prefix(), msg);
-                    (false, None, "".to_string())
-                }
-            };
-
-            let _ = removed_request.mpa_state.try_aggregate();
-
-            event = Some(InternalEvent::EntryApproved {
-                entry: removed_request,
-                cacheable,
-                ticket_id,
-            });
-
-            (cacheable, ticket_payload)
+async fn finalize_entry_approval(
+    args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+    nl_tx: &NlWriter,
+) -> Result<InternalEvent, String> {
+    // Caller holds MGMT_EXEC_LOCK throughout finalization.
+    let id_num = args.id.parse::<u64>().map_err(|_| "invalid pending id")?;
+    let mut entry = {
+        let mut state = app_state().lock().await;
+        let pending = state
+            .slow
+            .pending_requests
+            .get(&id_num)
+            .ok_or("no such pending id")?;
+        if pending.policy_epoch != auth.epoch() || pending.policy_epoch != policy_snapshot().epoch {
+            return Err("Policy epoch changed".into());
         }
-        None => (false, None),
+        if !pending.mpa_state.is_fulfilled() {
+            return Err("MPA requirements are not fulfilled".into());
+        }
+        state
+            .slow
+            .pending_requests
+            .remove(&id_num)
+            .ok_or("no such pending id")?
     };
+
+    // Fail closed before any APPROVE or cache creation.
+    entry.mpa_state.try_aggregate()?;
 
     let mut cache_queued = false;
+    let mut ticket_id = "0".to_string();
     if is_enforce() {
-        // Preserve current APPROVE -> TICKET_ADD ordering for this revision.
-        // A future change may add a kernel ACK to confirm cache registration.
-        if let Err(e) = nl_tx.send_approve(id_num).await {
-            eprintln!("{}[ERROR] MPA APPROVE not queued: {}", ktime_prefix(), e);
-        } else if cacheable {
-            if let Some(ticket) = ticket_payload {
-                // Use the original REQUESTER's verified Login UID, not the
-                // approver's login or the old session's current status.
-                let (audit_session_id, loginuid) = match &event {
-                    Some(InternalEvent::EntryApproved { entry, .. }) => {
-                        (entry.subject.audit_session_id, entry.subject.loginuid)
-                    }
-                    _ => (None, None),
-                };
-                match crate::worker::decision::queue_ticket_for_mpa_entry(
-                    nl_tx,
-                    ticket,
-                    audit_session_id,
-                    loginuid,
-                    match &event {
-                        Some(InternalEvent::EntryApproved { entry, .. }) => {
-                            entry.subject.verified_loginuid_at_request
+        // Wait for queue capacity BEFORE the final authorization check.
+        // Sending through a reserved permit does not await under AppState.
+        queue_final_entry_approval(id_num, nl_tx, app_state(), |state| {
+            revalidate_signed_locked(auth, verified_key, state)
+        })
+        .await?;
+
+        // APPROVE has been queued, not acknowledged by the kernel.
+        // Cache creation is optional and must not precede the final check.
+        let rule_id = entry.rule_id.as_deref().unwrap_or("");
+        match find_rule(Some(rule_id)) {
+            Ok((Some(rule), epoch)) => match entry.is_cacheable(&rule, epoch).await {
+                Ok((cacheable, payload, candidate_id)) => {
+                    if cacheable {
+                        if let Some(ticket) = payload {
+                            // Preserve the original requester's attested login identity.
+                            match crate::worker::decision::queue_ticket_for_mpa_entry(
+                                nl_tx,
+                                ticket,
+                                entry.subject.audit_session_id,
+                                entry.subject.loginuid,
+                                entry.subject.verified_loginuid_at_request,
+                            ).await {
+                                Ok(true) => cache_queued = true,
+                                Ok(false) => eprintln!(
+                                    "{}[WARN] MPA TICKET_ADD skipped: requester login context was not attested (sid={:?}, loginuid={:?})",
+                                    ktime_prefix(), entry.subject.audit_session_id, entry.subject.loginuid,
+                                ),
+                                Err(e) => eprintln!(
+                                    "{}[WARN] MPA TICKET_ADD not queued: {}",
+                                    ktime_prefix(), e,
+                                ),
+                            }
                         }
-                        _ => None,
-                    },
-                )
-                .await
-                {
-                    Ok(true) => cache_queued = true,
-                    Ok(false) => eprintln!(
-                        "{}[WARN] MPA TICKET_ADD skipped: requester login context was not attested (sid={:?}, loginuid={:?})",
-                        ktime_prefix(), audit_session_id, loginuid,
-                    ),
-                    Err(e) => eprintln!(
-                        "{}[WARN] MPA TICKET_ADD not queued: {}",
-                        ktime_prefix(), e,
-                    ),
+                        if cache_queued {
+                            ticket_id = candidate_id;
+                        } else {
+                            ACTIVE_TICKETS.remove(&candidate_id);
+                        }
+                    }
                 }
-            }
+                Err(msg) => eprintln!("{}[WARN] Cannot create MPA cache: {}", ktime_prefix(), msg),
+            },
+            Ok((None, epoch)) => eprintln!(
+                "{}[WARN] Cannot create cache: Rule is None, request_id={}, epoch={}",
+                ktime_prefix(),
+                id_num,
+                epoch,
+            ),
+            Err(msg) => eprintln!("{}[WARN] Cannot create MPA cache: {}", ktime_prefix(), msg),
         }
+    } else {
+        // AUDIT records the approval without sending or creating a cache.
+        let state = app_state().lock().await;
+        revalidate_signed_locked(auth, verified_key, &state)?;
     }
 
-    // is_cacheable() currently creates ACTIVE_TICKETS before sending.
-    // On skip/error/disabled ENFORCE mode, clear that speculative record.
-    if let Some(InternalEvent::EntryApproved {
-        cacheable: logged_cacheable,
+    Ok(InternalEvent::EntryApproved {
+        entry,
+        cacheable: cache_queued,
         ticket_id,
-        ..
-    }) = event.as_mut()
-    {
-        *logged_cacheable = cache_queued;
-        if cacheable && !cache_queued {
-            ACTIVE_TICKETS.remove(ticket_id);
-            *ticket_id = "0".to_string();
-        }
-    }
-
-    event
+    })
 }
 
-async fn record_approval(args: &SignedCmdArgs) -> Result<ApprovalResult, String> {
+async fn record_approval(
+    args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> Result<ApprovalResult, String> {
     if is_mgmt_id(&args.id) {
-        return match process_approve_ctl(args).await? {
+        return match process_approve_ctl(args, auth, verified_key).await? {
             Some(pending_ctl) => Ok(ApprovalResult::CtlReady(Box::new(pending_ctl))),
             None => Ok(ApprovalResult::Pending),
         };
     }
 
     if is_draft_id(&args.id) {
-        return if process_approve_draft(args).await? {
+        return if process_approve_draft(args, auth, verified_key).await? {
             Ok(ApprovalResult::DraftReady)
         } else {
             Ok(ApprovalResult::Pending)
         };
     }
 
-    if process_approve_entry(args).await? {
+    if process_approve_entry(args, auth, verified_key).await? {
         Ok(ApprovalResult::EntryReady)
     } else {
         Ok(ApprovalResult::Pending)
@@ -1954,19 +2199,42 @@ fn check_fully_approved(
     Ok(mpa_state.is_fulfilled())
 }
 
-async fn process_deny(args: SignedCmdArgs, nl_tx: &NlWriter) -> (String, Option<InternalEvent>) {
+async fn process_deny(
+    args: SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+    nl_tx: &NlWriter,
+) -> (String, Option<InternalEvent>) {
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
     if is_mgmt_id(&args.id) {
-        process_deny_ctl(&args).await
+        process_deny_ctl(&args, auth, verified_key).await
     } else if is_draft_id(&args.id) {
-        process_deny_draft(&args.id, args.uid).await
+        process_deny_draft(&args.id, auth, verified_key).await
     } else {
-        process_deny_entry(&args, nl_tx).await
+        process_deny_entry(&args, auth, verified_key, nl_tx).await
     }
 }
 
 /// 保留中の管理コマンド要求を拒否する
-async fn process_deny_ctl(args: &SignedCmdArgs) -> (String, Option<InternalEvent>) {
+async fn process_deny_ctl(
+    args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> (String, Option<InternalEvent>) {
     let mut st = app_state().lock().await;
+    deny_ctl_locked(args, &mut st, |state| {
+        revalidate_signed_locked(auth, verified_key, state)
+    })
+}
+
+fn deny_ctl_locked(
+    args: &SignedCmdArgs,
+    st: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> (String, Option<InternalEvent>) {
+    if let Err(err) = revalidate(st) {
+        return (format!("ERR {err}\n"), None);
+    }
 
     // 1. Pending管理コマンドを取得
     let pending = match st.slow.pending_ctl.as_ref() {
@@ -2011,9 +2279,6 @@ async fn process_deny_ctl(args: &SignedCmdArgs) -> (String, Option<InternalEvent
         .take()
         .expect("pending_ctl was checked above");
 
-    // Mutexはここで明示的に解放
-    drop(st);
-
     let kind = pending_ctl.kind.clone();
 
     let event = Some(InternalEvent::CtlDenied {
@@ -2024,105 +2289,116 @@ async fn process_deny_ctl(args: &SignedCmdArgs) -> (String, Option<InternalEvent
     (format!("OK {} denied\n", kind.as_str()), event)
 }
 
-async fn process_deny_draft(id: &str, uid: u32) -> (String, Option<InternalEvent>) {
-    let (required_roles, expected_epoch) = {
-        let lock = app_state().lock().await;
+async fn process_deny_draft(
+    id: &str,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+) -> (String, Option<InternalEvent>) {
+    let uid = auth.uid();
+    let mut lock = app_state().lock().await;
+    deny_draft_locked(id, uid, &mut lock, |state| {
+        revalidate_signed_locked(auth, verified_key, state)
+    })
+}
 
-        match lock.fast.drafts.get(id) {
-            Some(p) => (p.mpa_state.required_roles.clone(), p.epoch),
-            None => {
-                return ("ERR no such pending ticket\n".to_string(), None);
-            }
-        }
-    };
-
-    let (has_permission, _uid_roles) = match check_permission(uid, &required_roles, expected_epoch)
-    {
-        Ok(result) => result,
-        Err(err) => return (format!("ERR {}\n", err), None),
-    };
-
-    if !has_permission {
-        return ("ERR user are not allowed to deny\n".to_string(), None);
+fn deny_draft_locked(
+    id: &str,
+    uid: u32,
+    lock: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> (String, Option<InternalEvent>) {
+    if let Err(err) = revalidate(lock) {
+        return (format!("ERR {err}\n"), None);
     }
-
-    let mut event = None;
-    let existed = {
-        let mut lock = app_state().lock().await;
-
-        // draft が存在していれば削除し、紐づく ticket も削除する
-        if let Some(draft) = lock.fast.drafts.remove(id) {
-            let ticket = ACTIVE_TICKETS
-                .remove(id)
-                .map(|(_, ticket)| ticket)
-                .unwrap_or_default();
-            event = Some(InternalEvent::DraftDenied {
-                draft,
-                ticket,
-                denier_uid: uid,
-            });
-            true
-        } else {
-            false // チェック直後に他の人が処理済みだった場合
-        }
+    let Some(pending) = lock.fast.drafts.get(id) else {
+        return ("ERR no such pending ticket\n".into(), None);
     };
-
-    if !existed {
-        return ("ERR no such pending ticket\n".to_string(), None);
+    match check_permission(uid, &pending.mpa_state.required_roles, pending.epoch) {
+        Ok((true, _)) => {}
+        Ok((false, _)) => return ("ERR user is not allowed to deny\n".into(), None),
+        Err(err) => return (format!("ERR {err}\n"), None),
     }
-
-    ("DENIED\n".to_string(), event)
+    let draft = lock
+        .fast
+        .drafts
+        .remove(id)
+        .expect("draft checked under lock");
+    let ticket = ACTIVE_TICKETS
+        .remove(id)
+        .map(|(_, ticket)| ticket)
+        .unwrap_or_default();
+    (
+        "DENIED\n".into(),
+        Some(InternalEvent::DraftDenied {
+            draft,
+            ticket,
+            denier_uid: uid,
+        }),
+    )
 }
 
 async fn process_deny_entry(
     args: &SignedCmdArgs,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
     nl_tx: &NlWriter,
 ) -> (String, Option<InternalEvent>) {
-    let id = args.id.parse().unwrap_or(0);
-
-    let (required_roles, expected_epoch) = {
-        let lock = app_state().lock().await;
-
-        match lock.slow.pending_requests.get(&id) {
-            Some(p) => (p.mpa_state.required_roles.clone(), p.policy_epoch),
-            None => {
-                return ("ERR no such pending ticket\n".to_string(), None);
-            }
+    let id = match args.id.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => return ("ERR invalid pending id\n".into(), None),
+    };
+    let removed_request = {
+        let mut lock = app_state().lock().await;
+        match deny_entry_locked(args, id, &mut lock, |state| {
+            revalidate_signed_locked(auth, verified_key, state)
+        }) {
+            Ok(entry) => entry,
+            Err(err) => return (format!("ERR {err}\n"), None),
         }
     };
-
-    let (has_permission, _uid_roles) =
-        match check_permission(args.uid, &required_roles, expected_epoch) {
-            Ok(result) => result,
-            Err(err) => return (format!("ERR {}\n", err), None),
-        };
-
-    if !has_permission {
-        return ("ERR user are not allowed to deny\n".to_string(), None);
-    }
-
-    let removed_request_opt = {
-        let mut lock = app_state().lock().await;
-        lock.slow.pending_requests.remove(&id)
-    };
-
-    let Some(removed_request) = removed_request_opt else {
-        return ("ERR no such pending id\n".to_string(), None);
-    };
-
     let event = Some(InternalEvent::EntryDenied {
         entry: removed_request,
         denier_uid: args.uid,
     });
-
     if is_enforce() {
         let _ = nl_tx.send_deny(id).await;
     }
-
-    ("DENIED\n".to_string(), event)
+    ("DENIED\n".into(), event)
 }
 
-async fn process_ticket(id: &str, uid: u32, nl_tx: &NlWriter) -> (String, Option<InternalEvent>) {
+fn deny_entry_locked(
+    args: &SignedCmdArgs,
+    id: u64,
+    lock: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+) -> Result<crate::types::PendingEntry, String> {
+    revalidate(lock)?;
+    let Some(pending) = lock.slow.pending_requests.get(&id) else {
+        return Err("no such pending id".into());
+    };
+    match check_permission(
+        args.uid,
+        &pending.mpa_state.required_roles,
+        pending.policy_epoch,
+    ) {
+        Ok((true, _)) => {}
+        Ok((false, _)) => return Err("user is not allowed to deny".into()),
+        Err(err) => return Err(err),
+    }
+    Ok(lock
+        .slow
+        .pending_requests
+        .remove(&id)
+        .expect("entry checked under lock"))
+}
+
+async fn process_ticket(
+    id: &str,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
+    nl_tx: &NlWriter,
+) -> (String, Option<InternalEvent>) {
+    let uid = auth.uid();
     if nl_tx.ticket_transition_active() {
         return (
             "ERR policy epoch transition in progress\n".to_string(),
@@ -2139,6 +2415,10 @@ async fn process_ticket(id: &str, uid: u32, nl_tx: &NlWriter) -> (String, Option
         }
         Err(err) => return (format!("ERR {}\n", err), None),
     };
+
+    if epoch != auth.epoch() {
+        return ("ERR management authorization epoch changed\n".into(), None);
+    }
 
     if let Err(err) = is_ticketable(&rule) {
         return (format!("ERR {}\n", err), None);
@@ -2161,43 +2441,100 @@ async fn process_ticket(id: &str, uid: u32, nl_tx: &NlWriter) -> (String, Option
     }
 
     {
+        // Lock order: lifecycle, then AppState.
+        let _lifecycle = MGMT_EXEC_LOCK.lock().await;
         let mut state = app_state().lock().await;
-        if state.fast.has_draft_for_rule(&rule.id) {
-            return (
-                "ERR ticket is already in waiting list for approval\n".to_string(),
-                None,
-            );
+        if let Err(err) = register_draft_locked(
+            &rule.id,
+            draft,
+            &mut state,
+            |state| revalidate_signed_locked(auth, verified_key, state),
+            || policy_snapshot().epoch == epoch && !nl_tx.ticket_transition_active(),
+        ) {
+            return (format!("ERR {err}\n"), None);
         }
-        if policy_snapshot().epoch != epoch || nl_tx.ticket_transition_active() {
-            return (
-                "ERR policy epoch transition in progress\n".to_string(),
-                None,
-            );
-        }
-        state.fast.drafts.insert(draft.draft_id.clone(), draft);
     }
     ("OK\n".to_string(), None)
 }
 
-/// 管理コマンド実行者の権限チェックとハンドラ呼び出しの共通関数
+fn register_draft_locked(
+    rule_id: &str,
+    draft: crate::types::PreApprovalDraft,
+    state: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+    epoch_ready: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    revalidate(state)?;
+    if state.fast.has_draft_for_rule(rule_id) {
+        return Err("ticket is already in waiting list for approval".into());
+    }
+    if !epoch_ready() {
+        return Err("policy epoch transition in progress".into());
+    }
+    state.fast.drafts.insert(draft.draft_id.clone(), draft);
+    Ok(())
+}
+
+/// Verified signed request of the direct initiator or the final MPA approver.
+struct LifecycleAuthorization<'a> {
+    auth: &'a ManagementAuthorization,
+    verified_key: &'a str,
+}
+
+impl LifecycleAuthorization<'_> {
+    fn revalidate_locked(&self, state: &AppState) -> Result<(), String> {
+        revalidate_signed_locked(self.auth, self.verified_key, state)
+    }
+}
+
+/// Start a privileged operation only after successful revalidation.
+/// The caller remains responsible for lifecycle locking and preparation.
+async fn after_revalidation<T, E, F, Fut>(
+    validation: impl std::future::Future<Output = Result<(), E>>,
+    operation: F,
+) -> Result<T, E>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    validation.await?;
+    Ok(operation().await)
+}
+
+/// Revalidate the direct initiator or final MPA approver before execution.
+/// Earlier recorded approvals do not require their signers to stay logged in.
+async fn revalidate_lifecycle_execution(
+    authorization: &LifecycleAuthorization<'_>,
+) -> Result<(), String> {
+    let state = app_state().lock().await;
+    authorization.revalidate_locked(&state)
+}
+
 async fn check_initiator_and_handle(
     kind: MgmtCtlKind,
-    mgmt: &CompiledManagement,
-    uid: u32,
+    auth: &ManagementAuthorization,
+    verified_key: &str,
     target_hash: &str,
     nl_tx: &NlWriter,
 ) -> (String, Option<InternalEvent>) {
-    // 1. kind に応じて該当操作の control (Option) を取得
-    let control_opt = match kind {
+    if kind == MgmtCtlKind::PolicyUpdate && !is_valid_sha256_hex(target_hash) {
+        return ("ERR invalid POLICY_UPDATE target_hash\n".into(), None);
+    }
+    let uid = auth.uid();
+    let initiator_user = resolve_account(uid).await;
+    let audit_id = Uuid::new_v4().to_string();
+    let initiator = LifecycleAuthorization { auth, verified_key };
+    // Lock order: lifecycle, then AppState. Read management only after
+    // acquiring the lifecycle lock, which also protects snapshot publication.
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+    let mgmt = management();
+    let control = match kind {
         MgmtCtlKind::Start => Some(&mgmt.controls.start),
         MgmtCtlKind::Stop => Some(&mgmt.controls.stop),
         MgmtCtlKind::PolicyUpdate => mgmt.controls.policy_update.as_ref(),
         MgmtCtlKind::Flush => mgmt.controls.flush.as_ref(),
     };
-
-    // 2. コントロール自体がポリシーに定義されていない（None）場合は、
-    //    「その操作は許可されていない（Fail-Safe）」として安全に拒否する
-    let Some(control) = control_opt else {
+    let Some(control) = control else {
         return (
             format!(
                 "ERR {} control is not configured in policy\n",
@@ -2206,105 +2543,73 @@ async fn check_initiator_and_handle(
             None,
         );
     };
-
-    // For policy updates, never accept an unstructured hash into Pending state.
-    if kind == MgmtCtlKind::PolicyUpdate && !is_valid_sha256_hex(target_hash) {
-        return ("ERR invalid POLICY_UPDATE target_hash\n".to_string(), None);
-    }
-
-    // 3. initiator 権限チェック
-    if !control.initiator_uids.contains(&uid) {
-        return (format!("ERR not permitted to {}\n", kind.as_str()), None);
-    }
-
-    // 4. 権限OKなら、handle_mgmt_cmd へ委約
-    handle_mgmt_cmd(kind, mgmt, uid, target_hash, nl_tx).await
-}
-
-/// 管理コマンドの受付共通処理 (Start/Stop/PolicyUpdate/Flush)
-async fn handle_mgmt_cmd(
-    kind: MgmtCtlKind,
-    mgmt: &CompiledManagement,
-    uid: u32,
-    target_hash: &str,
-    nl_tx: &NlWriter,
-) -> (String, Option<InternalEvent>) {
-    // 1. kind に応じて該当操作の Control (Option含む) を取得
-    let control_opt = match kind {
-        MgmtCtlKind::Start => Some(&mgmt.controls.start),
-        MgmtCtlKind::Stop => Some(&mgmt.controls.stop),
-        MgmtCtlKind::PolicyUpdate => mgmt.controls.policy_update.as_ref(),
-        MgmtCtlKind::Flush => mgmt.controls.flush.as_ref(),
+    let mut pending_ctl = MgmtPendingCtl {
+        kind: kind.clone(),
+        initiator_uid: uid,
+        initiator_user,
+        audit_id,
+        target_hash: target_hash.to_string(),
+        epoch: auth.epoch(),
+        mpa_state: MpaState::default(),
+        timeout_minutes: 0,
     };
-
-    // 2. コントロールが存在し、かつ MPA が Enabled になっているか判定
-    let mpa_config = control_opt
-        .map(|ctrl| &ctrl.mpa)
-        .unwrap_or(&CompiledMgmtMpa::Disabled); // コントロール未定義なら MPA 不要 (Disabled) 扱い
-
-    // 3. MPAの有効/無効に応じて処理を分岐
-    match mpa_config {
-        CompiledMgmtMpa::Disabled => {
-            // MPA不要: 即時実行
-            execute_mgmt_ctl(kind, uid, target_hash, nl_tx).await
+    {
+        let mut state = app_state().lock().await;
+        match prepare_lifecycle_request_locked(
+            &mut pending_ctl,
+            control,
+            &mut state,
+            |state| initiator.revalidate_locked(state),
+            || MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire),
+        ) {
+            Ok(true) => return ("PENDING\n".into(), None),
+            Ok(false) => {}
+            Err(err) => return (format!("ERR {err}\n"), None),
         }
-        CompiledMgmtMpa::Enabled(mpa) => {
-            // MPA必要: 承認待ち状態を作成
-            create_mgmt_pending(kind, uid, target_hash, mpa).await
-        }
+    }
+    // No AppState guard across Netlink or filesystem operations.
+    // The lifecycle lock remains held; do not reacquire it in the executor.
+    match execute_mgmt_ctl_locked(kind.clone(), target_hash, auth.epoch(), &initiator, nl_tx).await
+    {
+        Ok(outcome) => (
+            format!("OK {} executed (Epoch: {})\n", kind.as_str(), outcome.epoch),
+            Some(InternalEvent::CtlApproved { pending_ctl }),
+        ),
+        Err(e) => (format!("ERR {}: {}\n", kind.as_str(), e), None),
     }
 }
 
-/// ライフサイクル管理コマンドの承認待ち(Pending)状態を作成する
-async fn create_mgmt_pending(
-    kind: MgmtCtlKind,
-    uid: u32,
-    target_hash: &str,
-    mpa: &CompiledMgmtMpaEnabled,
-) -> (String, Option<InternalEvent>) {
-    // 1. 事前準備：重い処理（名前解決とUUID生成）をロックの外で完全に終わらせる
-    let initiator_user = resolve_account(uid).await;
-
-    let audit_id = Uuid::new_v4().to_string();
-    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
-
-    // 2. 具材が揃ったら、一瞬だけロックを取って状態を更新する
-    {
-        let mut st = app_state().lock().await; // ロック取得
-
-        if MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire) {
-            return (
-                "ERR management finalization is in progress\n".to_string(),
-                None,
-            );
-        }
-
-        // 既に何らかの管理コマンドがPending中ならエラーにする（排他制御）
-        if let Some(existing) = &st.slow.pending_ctl {
-            return (
-                format!("ERR {} is already pending\n", existing.kind.as_str()),
-                None,
-            );
-        }
-        let epoch = policy_snapshot().epoch;
-        st.slow.pending_ctl = Some(MgmtPendingCtl {
-            kind: kind.clone(),
-            initiator_uid: uid,
-            initiator_user,
-            audit_id,
-            target_hash: target_hash.to_string(),
-            epoch,
-            mpa_state: MpaState {
-                threshold: mpa.threshold,
-                required_roles: mpa.approver_roles.clone(),
-                approvals: HashMap::new(),
-                aggregated_signature: None,
-            },
-            timeout_minutes: mpa.timeout_minutes,
-        });
-    } // ここで即座にロック解放！
-
-    ("PENDING\n".to_string(), None)
+/// Returns true when an MPA request was stored, false for direct execution.
+/// Caller holds MGMT_EXEC_LOCK and AppState.
+fn prepare_lifecycle_request_locked(
+    pending_ctl: &mut MgmtPendingCtl,
+    control: &CompiledMgmtControl,
+    state: &mut AppState,
+    revalidate: impl FnOnce(&AppState) -> Result<(), String>,
+    finalization_active: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    revalidate(state)?;
+    if !control.initiator_uids.contains(&pending_ctl.initiator_uid) {
+        return Err(format!("not permitted to {}", pending_ctl.kind.as_str()));
+    }
+    if finalization_active() {
+        return Err("management finalization is in progress".into());
+    }
+    if let Some(existing) = &state.slow.pending_ctl {
+        return Err(format!("{} is already pending", existing.kind.as_str()));
+    }
+    if let CompiledMgmtMpa::Enabled(mpa) = &control.mpa {
+        pending_ctl.mpa_state = MpaState {
+            threshold: mpa.threshold,
+            required_roles: mpa.approver_roles.clone(),
+            approvals: HashMap::new(),
+            aggregated_signature: None,
+        };
+        pending_ctl.timeout_minutes = mpa.timeout_minutes;
+        state.slow.pending_ctl = Some(pending_ctl.clone());
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// 管理コマンドの即時実行、またはMPA承認完了後の状態変更とカーネル通知を行う
@@ -2351,47 +2656,25 @@ struct PreparedPolicyUpdate {
     backup_dir: PathBuf,
 }
 
-async fn execute_mgmt_ctl(
-    kind: MgmtCtlKind,
-    uid: u32,
-    target_hash: &str,
-    nl_tx: &NlWriter,
-) -> (String, Option<InternalEvent>) {
-    // Serialize lifecycle operations. Other policy decision/ticket paths must
-    // independently enforce epoch and transition safety.
-    let request_epoch = policy_snapshot().epoch;
-
-    let result = execute_mgmt_ctl_core(kind.clone(), target_hash, request_epoch, nl_tx).await;
-
-    match result {
-        Ok(outcome) => {
-            let pending_ctl = MgmtPendingCtl {
-                kind: kind.clone(),
-                initiator_uid: uid,
-                initiator_user: resolve_account(uid).await,
-                audit_id: Uuid::new_v4().to_string(),
-                target_hash: target_hash.to_string(),
-                epoch: request_epoch,
-                mpa_state: MpaState::default(),
-                timeout_minutes: 0,
-            };
-            (
-                format!("OK {} executed (Epoch: {})\n", kind.as_str(), outcome.epoch),
-                Some(InternalEvent::CtlApproved { pending_ctl }),
-            )
-        }
-        Err(e) => (format!("ERR {}: {}\n", kind.as_str(), e), None),
-    }
-}
-
 async fn execute_mgmt_ctl_core(
     kind: MgmtCtlKind,
     target_hash: &str,
     expected_epoch: u32,
+    authorization: &LifecycleAuthorization<'_>,
     nl_tx: &NlWriter,
 ) -> MgmtResult<MgmtOutcome> {
     let _guard = MGMT_EXEC_LOCK.lock().await;
+    execute_mgmt_ctl_locked(kind, target_hash, expected_epoch, authorization, nl_tx).await
+}
 
+/// Caller holds MGMT_EXEC_LOCK. Authorization is mandatory for every execution path.
+async fn execute_mgmt_ctl_locked(
+    kind: MgmtCtlKind,
+    target_hash: &str,
+    expected_epoch: u32,
+    authorization: &LifecycleAuthorization<'_>,
+    nl_tx: &NlWriter,
+) -> MgmtResult<MgmtOutcome> {
     // 管理コマンドの実行直前にepoch確認
     let current_epoch = policy_snapshot().epoch;
 
@@ -2402,15 +2685,23 @@ async fn execute_mgmt_ctl_core(
         ));
     }
 
+    if authorization.auth.epoch() != expected_epoch {
+        return Err("management authorization epoch mismatch".into());
+    }
+    revalidate_lifecycle_execution(authorization).await?;
+
     match kind {
-        MgmtCtlKind::Start => execute_start(nl_tx).await,
-        MgmtCtlKind::Stop => execute_stop(nl_tx).await,
-        MgmtCtlKind::PolicyUpdate => execute_policy_update(target_hash, nl_tx).await,
-        MgmtCtlKind::Flush => execute_flush(nl_tx).await,
+        MgmtCtlKind::Start => execute_start(nl_tx, authorization).await,
+        MgmtCtlKind::Stop => execute_stop(nl_tx, authorization).await,
+        MgmtCtlKind::PolicyUpdate => execute_policy_update(target_hash, nl_tx, authorization).await,
+        MgmtCtlKind::Flush => execute_flush(nl_tx, authorization).await,
     }
 }
 
-async fn execute_start(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
+async fn execute_start(
+    nl_tx: &NlWriter,
+    authorization: &LifecycleAuthorization<'_>,
+) -> MgmtResult<MgmtOutcome> {
     let epoch = policy_snapshot().epoch;
     let guard = nl_tx.guard_status().await.map_err(|e| e.to_string())?;
     if !guard.daemon_ready
@@ -2426,7 +2717,11 @@ async fn execute_start(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
         ));
     }
     // Switch the kernel first. A send success may not imply kernel ACK.
-    nl_tx.send_mode_switch(1).await.map_err(|e| e.to_string())?;
+    after_revalidation(revalidate_lifecycle_execution(authorization), || {
+        nl_tx.send_mode_switch(1)
+    })
+    .await?
+    .map_err(|e| e.to_string())?;
 
     let ids = {
         let mut state = app_state().lock().await;
@@ -2463,8 +2758,15 @@ async fn execute_start(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
     })
 }
 
-async fn execute_stop(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
-    nl_tx.send_mode_switch(0).await.map_err(|e| e.to_string())?;
+async fn execute_stop(
+    nl_tx: &NlWriter,
+    authorization: &LifecycleAuthorization<'_>,
+) -> MgmtResult<MgmtOutcome> {
+    after_revalidation(revalidate_lifecycle_execution(authorization), || {
+        nl_tx.send_mode_switch(0)
+    })
+    .await?
+    .map_err(|e| e.to_string())?;
     {
         let mut state = app_state().lock().await;
         clear_ephemeral_state_for_enforce(&mut state);
@@ -2475,7 +2777,11 @@ async fn execute_stop(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
     })
 }
 
-async fn execute_policy_update(target_hash: &str, nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
+async fn execute_policy_update(
+    target_hash: &str,
+    nl_tx: &NlWriter,
+    authorization: &LifecycleAuthorization<'_>,
+) -> MgmtResult<MgmtOutcome> {
     // Stage 3 cannot yet guarantee that in-flight ALLOW/APPROVE decisions are
     // serialized with the Rust-side policy snapshot. Restrict updates to AUDIT.
     if is_enforce() {
@@ -2496,7 +2802,10 @@ async fn execute_policy_update(target_hash: &str, nl_tx: &NlWriter) -> MgmtResul
 
     // The caller must ensure other kernel ticket-producing paths cannot race
     // through this transition; see integration notes.
-    switch_policy_directory(&prepared, target_hash).await?;
+    after_revalidation(revalidate_lifecycle_execution(authorization), || {
+        switch_policy_directory(&prepared, target_hash)
+    })
+    .await??;
 
     if let Err(e) = nl_tx
         .sync_guard_manifest(&prepared.new_guard, old_epoch, prepared.new_epoch)
@@ -2708,11 +3017,18 @@ async fn invalidate_old_approvals() {
     ACTIVE_TICKETS.clear();
 }
 
-async fn execute_flush(nl_tx: &NlWriter) -> MgmtResult<MgmtOutcome> {
+async fn execute_flush(
+    nl_tx: &NlWriter,
+    authorization: &LifecycleAuthorization<'_>,
+) -> MgmtResult<MgmtOutcome> {
     let ticket_guard = nl_tx.begin_ticket_transition().map_err(|e| e.to_string())?;
     let old_epoch = policy_snapshot().epoch;
     let new_epoch = old_epoch.checked_add(1).ok_or("epoch overflow")?;
-    if let Err(e) = nl_tx.reuse_guard_verified(old_epoch, new_epoch).await {
+    if let Err(e) = after_revalidation(revalidate_lifecycle_execution(authorization), || {
+        nl_tx.reuse_guard_verified(old_epoch, new_epoch)
+    })
+    .await?
+    {
         terminate_on_epoch_uncertainty("FLUSH", old_epoch, new_epoch, &e.to_string());
     }
     let actual_epoch = match advance_epoch(old_epoch) {
@@ -3046,5 +3362,955 @@ mod policy_update_hash_approval_tests {
             decision_message(DecisionKind::Deny, &deny).unwrap(),
             format!("DENY:POLICY_UPDATE:{AUDIT}")
         );
+    }
+}
+
+#[cfg(test)]
+mod management_login_gate_tests {
+    use super::*;
+
+    #[test]
+    fn monitoring_commands_are_exempt() {
+        for cmd in ["STATUS", "NETLINK_STATUS", "GUARD_VERIFY"] {
+            assert!(!requires_management_login(cmd));
+        }
+    }
+
+    #[test]
+    fn management_commands_require_login() {
+        for cmd in [
+            "LIST",
+            "STAGE_INIT",
+            "REGISTER",
+            "TICKET",
+            "APPROVE",
+            "DENY",
+            "START",
+            "STOP",
+            "POLICY_UPDATE",
+            "FLUSH",
+            "NOTIFY",
+        ] {
+            assert!(requires_management_login(cmd));
+        }
+    }
+
+    #[test]
+    fn unknown_commands_require_login_by_default() {
+        assert!(requires_management_login("UNKNOWN"));
+        assert!(requires_management_login("FUTURE_COMMAND"));
+        assert!(requires_management_login(""));
+    }
+}
+
+#[cfg(test)]
+mod management_login_flush_tests {
+    use super::*;
+
+    #[test]
+    fn flush_requires_signature_and_no_extra_arguments() {
+        for cmd in ["FLUSH", "FLUSH deadbeef extra", "START deadbeef"] {
+            assert!(parse_args(cmd, DecisionKind::Flush, 1001).is_err());
+        }
+        let args = parse_args("FLUSH deadbeef", DecisionKind::Flush, 1001).unwrap();
+        assert!(args.id.is_empty());
+        assert_eq!(
+            decision_message(DecisionKind::Flush, &args).unwrap(),
+            "FLUSH:"
+        );
+    }
+
+    #[test]
+    fn flush_signature_is_command_bound() {
+        let key = blst::min_pk::SecretKey::key_gen(&[41u8; 32], &[]).unwrap();
+        let public = hex::encode(key.sk_to_pk().to_bytes());
+        let mut args = parse_args("FLUSH placeholder", DecisionKind::Flush, 1001).unwrap();
+        args.sig_hex = hex::encode(key.sign(b"FLUSH:", TEAL_DST, &[]).to_bytes());
+        assert!(verify_request(&public, DecisionKind::Flush, &args).is_ok());
+        assert!(verify_request(&public, DecisionKind::Start, &args).is_err());
+        let other = blst::min_pk::SecretKey::key_gen(&[42u8; 32], &[]).unwrap();
+        assert!(verify_request(
+            &hex::encode(other.sk_to_pk().to_bytes()),
+            DecisionKind::Flush,
+            &args
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod management_login_key_revalidation_tests {
+    use super::*;
+
+    const UID: u32 = 1001;
+    const OTHER_UID: u32 = 1000;
+    const KEY_A: &str = "verified-key-a";
+    const KEY_B: &str = "replacement-key-b";
+
+    #[test]
+    fn registered_key_unchanged() {
+        let keys = HashMap::from([(UID, KEY_A.to_string())]);
+
+        assert_eq!(validate_registered_key(UID, KEY_A, &keys), Ok(()));
+    }
+
+    #[test]
+    fn registered_key_replaced() {
+        let mut keys = HashMap::from([(UID, KEY_A.to_string())]);
+
+        assert!(validate_registered_key(UID, KEY_A, &keys).is_ok());
+
+        keys.insert(UID, KEY_B.to_string());
+
+        assert!(validate_registered_key(UID, KEY_A, &keys).is_err());
+    }
+
+    #[test]
+    fn registered_key_removed() {
+        let mut keys = HashMap::from([(UID, KEY_A.to_string())]);
+
+        assert!(validate_registered_key(UID, KEY_A, &keys).is_ok());
+
+        keys.remove(&UID);
+
+        assert!(validate_registered_key(UID, KEY_A, &keys).is_err());
+    }
+
+    #[test]
+    fn another_users_key_is_not_accepted() {
+        let keys = HashMap::from([(UID, KEY_B.to_string()), (OTHER_UID, KEY_A.to_string())]);
+
+        assert!(validate_registered_key(UID, KEY_A, &keys).is_err());
+    }
+
+    #[test]
+    fn unrelated_key_change_does_not_revoke_authorization() {
+        let mut keys = HashMap::from([(UID, KEY_A.to_string()), (OTHER_UID, KEY_A.to_string())]);
+
+        keys.insert(OTHER_UID, KEY_B.to_string());
+
+        assert_eq!(validate_registered_key(UID, KEY_A, &keys), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod management_login_state_invariance_tests {
+    use super::*;
+    use crate::types::{
+        ApproverAction, EntityId, FastState, ObjectContext, PendingEntry, PreApprovalDraft,
+        SlowState, SubjectContext, TealDeviceState,
+    };
+
+    const UID: u32 = 1001;
+    const EPOCH: u32 = 7;
+    const DRAFT: &str = "T-test";
+    const ENTRY: u64 = 42;
+    const AUDIT: &str = "123e4567-e89b-12d3-a456-426614174000";
+    const KEY: &str = "verified-key";
+
+    fn mpa() -> MpaState {
+        MpaState {
+            threshold: 2,
+            required_roles: HashSet::from(["security_officer".into()]),
+            approvals: HashMap::from([(
+                1000,
+                ApproverAction {
+                    account: "officer".into(),
+                    roles: HashSet::from(["security_officer".into()]),
+                    approved_at: chrono::Utc::now(),
+                    method: "test".into(),
+                    comment: None,
+                    signature: vec![1; 96],
+                    epoch: EPOCH,
+                },
+            )]),
+            aggregated_signature: None,
+        }
+    }
+
+    fn state() -> AppState {
+        AppState {
+            fast: FastState {
+                drafts: HashMap::from([(
+                    DRAFT.into(),
+                    PreApprovalDraft {
+                        draft_id: DRAFT.into(),
+                        epoch: EPOCH,
+                        audit_id: AUDIT.into(),
+                        rule_id: "test-rule".into(),
+                        uid: UID,
+                        origin_program_id: EntityId::default(),
+                        origin_script_id: None,
+                        origin_applet: None,
+                        object_id: EntityId::default(),
+                        new_object_id: None,
+                        op_mask: 1,
+                        mpa_state: mpa(),
+                        ttl_sec: 60,
+                        max_uses: 1,
+                    },
+                )]),
+                approved: HashMap::new(),
+            },
+            slow: SlowState {
+                pending_requests: HashMap::from([(
+                    ENTRY,
+                    PendingEntry {
+                        audit_id: AUDIT.into(),
+                        transport_id: ENTRY,
+                        timestamp: chrono::Utc::now(),
+                        subject: SubjectContext {
+                            pid: 1234,
+                            ppid: 1233,
+                            uid: UID,
+                            gid: UID,
+                            session_id: 1,
+                            audit_session_id: Some(42),
+                            loginuid: Some(UID),
+                            verified_loginuid_at_request: Some(UID),
+                            prog_dev: 1,
+                            prog_ino: 2,
+                            program_path: "/bin/cat".into(),
+                            script_dev: 0,
+                            script_ino: 0,
+                            script_path: None,
+                            applet_name: None,
+                            program_hash: None,
+                            lsm_label: String::new(),
+                            client_ip: None,
+                            auth_method: None,
+                            session_tty: "pts/1".into(),
+                            pam_session_verified: Some(true),
+                            cmd_args: None,
+                        },
+                        object: ObjectContext {
+                            path: "/test".into(),
+                            inode: 3,
+                            device_id: 1,
+                            new_path: None,
+                            new_inode: None,
+                            new_device_id: None,
+                        },
+                        op: 1,
+                        rule_id: Some("test-rule".into()),
+                        reason: "test".into(),
+                        policy_epoch: EPOCH,
+                        ttl_seconds: 60,
+                        max_uses: 1,
+                        mpa_state: mpa(),
+                    },
+                )]),
+                registered_keys: HashMap::from([(UID, "replacement-key".into())]),
+                pending_ctl: Some(MgmtPendingCtl {
+                    kind: MgmtCtlKind::Stop,
+                    initiator_uid: 1000,
+                    initiator_user: "admin".into(),
+                    audit_id: AUDIT.into(),
+                    target_hash: String::new(),
+                    epoch: EPOCH,
+                    mpa_state: mpa(),
+                    timeout_minutes: 30,
+                }),
+                active_login_sessions: HashMap::new(),
+            },
+            dev: TealDeviceState {
+                dev_teal_path: "test".into(),
+                device_file: None,
+            },
+            is_flushed: false,
+        }
+    }
+
+    fn rejected(state: &AppState) -> Result<(), String> {
+        validate_registered_key(UID, KEY, &state.slow.registered_keys)
+    }
+
+    fn args(id: &str) -> SignedCmdArgs {
+        SignedCmdArgs {
+            id: id.into(),
+            uid: UID,
+            account: "test".into(),
+            sig_hex: "deadbeef".into(),
+            audit_id: Some(AUDIT.into()),
+            staged_hash: None,
+        }
+    }
+
+    const ERROR: &str = "registered public key changed during authorization";
+
+    // Exercise the actual locked mutation paths, with a local state and
+    // an injected revalidation failure. No policy snapshot or Netlink is needed.
+    #[test]
+    fn approve_entry_rejected_preserves_state() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        assert_eq!(
+            approve_entry_locked(&args("42"), &mut st, rejected).unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+    #[test]
+    fn approve_draft_rejected_preserves_state() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        assert_eq!(
+            approve_draft_locked(&args(DRAFT), &mut st, rejected).unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+    #[test]
+    fn approve_ctl_rejected_preserves_state() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        assert_eq!(
+            approve_ctl_locked(&args("STOP"), &mut st, rejected).unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+    #[test]
+    fn deny_entry_rejected_preserves_state() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        assert_eq!(
+            deny_entry_locked(&args("42"), ENTRY, &mut st, rejected).unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+    #[test]
+    fn deny_draft_rejected_preserves_state() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        let (reply, event) = deny_draft_locked(DRAFT, UID, &mut st, rejected);
+        assert_eq!(reply, format!("ERR {ERROR}\n"));
+        assert!(event.is_none());
+        assert_eq!(format!("{st:?}"), before);
+    }
+    #[test]
+    fn deny_ctl_rejected_preserves_state() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        let (reply, event) = deny_ctl_locked(&args("STOP"), &mut st, rejected);
+        assert_eq!(reply, format!("ERR {ERROR}\n"));
+        assert!(event.is_none());
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    fn candidate_draft(st: &AppState) -> PreApprovalDraft {
+        let mut draft = st.fast.drafts.get(DRAFT).unwrap().clone();
+        draft.draft_id = "T-new".into();
+        draft.rule_id = "new-rule".into();
+        draft.mpa_state = MpaState::default();
+        draft
+    }
+
+    fn candidate_ctl(st: &AppState) -> MgmtPendingCtl {
+        let mut ctl = st.slow.pending_ctl.as_ref().unwrap().clone();
+        ctl.kind = MgmtCtlKind::Flush;
+        ctl.initiator_uid = UID;
+        ctl.audit_id = "new-audit".into();
+        ctl.mpa_state = MpaState::default();
+        ctl.timeout_minutes = 0;
+        ctl
+    }
+
+    fn control() -> CompiledMgmtControl {
+        CompiledMgmtControl {
+            description: None,
+            initiator_uids: HashSet::from([UID]),
+            mpa: CompiledMgmtMpa::Enabled(CompiledMgmtMpaEnabled {
+                threshold: 2,
+                approver_roles: HashSet::from(["security_officer".into()]),
+                timeout_minutes: 30,
+            }),
+        }
+    }
+
+    #[test]
+    fn register_rejected_preserves_existing_key() {
+        let mut st = state();
+        let before = st.slow.registered_keys.clone();
+        let err = register_key_locked(UID, "new-key".into(), &mut st, |_| {
+            Err("management authorization: SessionNotRegistered".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "management authorization: SessionNotRegistered");
+        assert_eq!(st.slow.registered_keys, before);
+    }
+
+    #[test]
+    fn register_rejected_does_not_create_key() {
+        let mut st = state();
+        let before = st.slow.registered_keys.clone();
+        assert!(!before.contains_key(&1002));
+        assert!(register_key_locked(1002, "new-key".into(), &mut st, |_| {
+            Err("management authorization: EpochChanged".into())
+        })
+        .is_err());
+        assert_eq!(st.slow.registered_keys, before);
+    }
+
+    #[test]
+    fn ticket_rejected_preserves_state() {
+        let mut st = state();
+        let draft = candidate_draft(&st);
+        let before = format!("{st:?}");
+        assert_eq!(
+            register_draft_locked("new-rule", draft, &mut st, rejected, || panic!(
+                "epoch check reached after failed authorization"
+            ))
+            .unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn ticket_duplicate_preserves_state() {
+        let mut st = state();
+        let mut draft = candidate_draft(&st);
+        draft.rule_id = "test-rule".into();
+        let before = format!("{st:?}");
+        assert_eq!(
+            register_draft_locked("test-rule", draft, &mut st, |_| Ok(()), || true).unwrap_err(),
+            "ticket is already in waiting list for approval"
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn ticket_epoch_transition_preserves_state() {
+        let mut st = state();
+        let draft = candidate_draft(&st);
+        let before = format!("{st:?}");
+        assert_eq!(
+            register_draft_locked("new-rule", draft, &mut st, |_| Ok(()), || false).unwrap_err(),
+            "policy epoch transition in progress"
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn lifecycle_rejected_does_not_create_pending() {
+        let mut st = state();
+        let mut candidate = candidate_ctl(&st);
+        st.slow.pending_ctl = None;
+        let before = format!("{st:?}");
+        assert_eq!(
+            prepare_lifecycle_request_locked(
+                &mut candidate,
+                &control(),
+                &mut st,
+                rejected,
+                || panic!("finalization check reached after failed authorization")
+            )
+            .unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn lifecycle_rejected_preserves_existing_pending() {
+        let mut st = state();
+        let mut candidate = candidate_ctl(&st);
+        let before = format!("{st:?}");
+        assert_eq!(
+            prepare_lifecycle_request_locked(&mut candidate, &control(), &mut st, rejected, || {
+                false
+            })
+            .unwrap_err(),
+            ERROR
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn lifecycle_existing_pending_is_not_overwritten() {
+        let mut st = state();
+        let mut candidate = candidate_ctl(&st);
+        let before = format!("{st:?}");
+        assert_eq!(
+            prepare_lifecycle_request_locked(
+                &mut candidate,
+                &control(),
+                &mut st,
+                |_| Ok(()),
+                || false
+            )
+            .unwrap_err(),
+            "STOP is already pending"
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn lifecycle_finalization_blocks_new_pending() {
+        let mut st = state();
+        let mut candidate = candidate_ctl(&st);
+        st.slow.pending_ctl = None;
+        let before = format!("{st:?}");
+        assert_eq!(
+            prepare_lifecycle_request_locked(
+                &mut candidate,
+                &control(),
+                &mut st,
+                |_| Ok(()),
+                || true
+            )
+            .unwrap_err(),
+            "management finalization is in progress"
+        );
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn lifecycle_authorized_creates_pending_with_original_epoch() {
+        let mut st = state();
+        let mut candidate = candidate_ctl(&st);
+        st.slow.pending_ctl = None;
+        assert_eq!(
+            prepare_lifecycle_request_locked(
+                &mut candidate,
+                &control(),
+                &mut st,
+                |_| Ok(()),
+                || false
+            ),
+            Ok(true)
+        );
+        let pending = st.slow.pending_ctl.as_ref().unwrap();
+        assert_eq!(pending.epoch, EPOCH);
+        assert_eq!(pending.audit_id, "new-audit");
+        assert_eq!(pending.mpa_state.threshold, 2);
+        assert!(pending.mpa_state.approvals.is_empty());
+        assert_eq!(pending.timeout_minutes, 30);
+    }
+
+    // Use genuine BLS signatures for a locally constructed two-person approval.
+    fn fulfilled_mpa() -> MpaState {
+        let mut mpa = mpa();
+        let mut second = mpa.approvals.get(&1000).unwrap().clone();
+        second.account = "final-officer".into();
+        mpa.approvals.insert(UID, second);
+        for (uid, action) in &mut mpa.approvals {
+            let key = blst::min_pk::SecretKey::key_gen(&[(*uid % 251) as u8; 32], &[]).unwrap();
+            action.signature = key.sign(b"APPROVE:42", TEAL_DST, &[]).to_bytes().to_vec();
+        }
+        mpa
+    }
+
+    #[test]
+    fn mpa_final_recorded_approval_survives_logout() {
+        let st = state(); // No active login sessions in this fixture.
+        assert!(st.slow.active_login_sessions.is_empty());
+        let mut mpa = fulfilled_mpa();
+        assert!(mpa.is_fulfilled());
+        mpa.try_aggregate().unwrap();
+        assert_eq!(mpa.approvals.len(), 2);
+        assert_eq!(mpa.aggregated_signature.as_ref().unwrap().len(), 96);
+    }
+
+    #[test]
+    fn mpa_final_invalid_signature_fails_aggregation() {
+        let mut mpa = fulfilled_mpa();
+        mpa.approvals.get_mut(&UID).unwrap().signature = vec![0];
+        assert!(mpa.is_fulfilled());
+        assert!(mpa.try_aggregate().is_err());
+        assert!(mpa.aggregated_signature.is_none());
+    }
+
+    #[test]
+    fn mpa_final_draft_rejected_preserves_approved_map() {
+        let mut st = state();
+        let before = st.fast.approved.clone();
+        assert_eq!(
+            publish_approved_draft_locked(DRAFT, ApprovedTicket::default(), &mut st, rejected),
+            Err(ERROR.into())
+        );
+        assert_eq!(st.fast.approved, before);
+    }
+
+    #[test]
+    fn mpa_final_draft_authorized_publishes() {
+        let mut st = state();
+        publish_approved_draft_locked(DRAFT, ApprovedTicket::default(), &mut st, |_| Ok(()))
+            .unwrap();
+        assert!(st.fast.approved.contains_key(DRAFT));
+    }
+
+    #[tokio::test]
+    async fn mpa_final_entry_revoked_while_queue_full() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let mut initial = state();
+        initial.slow.registered_keys.insert(UID, KEY.into());
+        let state = Mutex::new(initial);
+        let capacity = writer.tx.capacity();
+        assert!(capacity > 0);
+        for _ in 0..capacity {
+            assert!(writer.tx.try_send(NetlinkSendRequest::Approve(99)).is_ok());
+        }
+        let mut future = Box::pin(queue_final_entry_approval(ENTRY, &writer, &state, rejected));
+        assert_waiting(future.as_mut()).await;
+        state.lock().await.slow.registered_keys.remove(&UID);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NetlinkSendRequest::Approve(99)
+        ));
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), future)
+                .await
+                .unwrap(),
+            Err(ERROR.into())
+        );
+        for _ in 1..capacity {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                NetlinkSendRequest::Approve(99)
+            ));
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(writer.tx.capacity(), capacity);
+    }
+
+    #[tokio::test]
+    async fn mpa_final_entry_closed_queue_rejected() {
+        let (writer, rx) = crate::netlink::ticket_transition_test_writer();
+        drop(rx);
+        let state = Mutex::new(state());
+        assert!(
+            queue_final_entry_approval(ENTRY, &writer, &state, |_| panic!(
+                "closed queue must fail before validation"
+            ))
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn mpa_final_entry_authorized_queues_once() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let state = Mutex::new(state());
+        queue_final_entry_approval(ENTRY, &writer, &state, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NetlinkSendRequest::Approve(ENTRY)
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mpa_final_lifecycle_rejected_after_aggregation() {
+        let mut mpa = fulfilled_mpa();
+        mpa.try_aggregate().unwrap();
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let result = after_revalidation(
+            std::future::ready(Err::<(), _>("SessionNotRegistered")),
+            || writer.send_mode_switch(0),
+        )
+        .await;
+        assert!(matches!(result, Err("SessionNotRegistered")));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    // Poll once while another request owns the lifecycle lock. No sleeps or
+    // scheduler timing assumptions are needed to establish contention.
+    async fn assert_waiting<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lifecycle_contention_revalidates_key_after_wait() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        let state = Mutex::new(state());
+        let owner = timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await
+            .unwrap();
+        {
+            let mut st = state.lock().await;
+            st.slow.registered_keys.insert(UID, KEY.into());
+            st.slow.pending_ctl = None;
+        }
+        let mut waiter = std::pin::pin!(async {
+            let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+            let mut st = state.lock().await;
+            let draft = candidate_draft(&st);
+            register_draft_locked("new-rule", draft, &mut st, rejected, || true)
+        });
+        assert_waiting(waiter.as_mut()).await;
+        // Simulate REGISTER winning the lifecycle lock before the TICKET.
+        {
+            let mut st = state.lock().await;
+            register_key_locked(UID, "replacement-key".into(), &mut st, |_| Ok(())).unwrap();
+        }
+        drop(owner);
+        assert_eq!(
+            timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            ERROR
+        );
+        assert!(!state.lock().await.fast.drafts.contains_key("T-new"));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_contention_pending_not_overwritten() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        let mut initial = state();
+        let mut first = candidate_ctl(&initial);
+        let mut second = first.clone();
+        second.audit_id = "second-audit".into();
+        initial.slow.pending_ctl = None;
+        let state = Mutex::new(initial);
+        let owner = timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await
+            .unwrap();
+        let mut waiter = std::pin::pin!(async {
+            let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+            let mut st = state.lock().await;
+            prepare_lifecycle_request_locked(&mut second, &control(), &mut st, |_| Ok(()), || false)
+        });
+        assert_waiting(waiter.as_mut()).await;
+        {
+            let mut st = state.lock().await;
+            assert_eq!(
+                prepare_lifecycle_request_locked(
+                    &mut first,
+                    &control(),
+                    &mut st,
+                    |_| Ok(()),
+                    || false
+                ),
+                Ok(true)
+            );
+        }
+        drop(owner);
+        assert_eq!(
+            timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            "FLUSH is already pending"
+        );
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .slow
+                .pending_ctl
+                .as_ref()
+                .unwrap()
+                .audit_id,
+            "new-audit"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_contention_finalization_reservation_released() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        let _lifecycle = timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await
+            .unwrap();
+        assert!(MGMT_APPROVAL_EXECUTING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok());
+        let execution = MgmtApprovalExecution;
+        let mut st = state();
+        let mut candidate = candidate_ctl(&st);
+        st.slow.pending_ctl = None;
+        let mut direct = control();
+        direct.mpa = CompiledMgmtMpa::Disabled;
+        for ctl in [&control(), &direct] {
+            assert_eq!(
+                prepare_lifecycle_request_locked(
+                    &mut candidate,
+                    ctl,
+                    &mut st,
+                    |_| Ok(()),
+                    || MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire)
+                )
+                .unwrap_err(),
+                "management finalization is in progress"
+            );
+            assert!(st.slow.pending_ctl.is_none());
+        }
+        drop(execution);
+        assert!(!MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire));
+        assert_eq!(
+            prepare_lifecycle_request_locked(
+                &mut candidate,
+                &direct,
+                &mut st,
+                |_| Ok(()),
+                || MGMT_APPROVAL_EXECUTING.load(Ordering::Acquire)
+            ),
+            Ok(false)
+        );
+        assert!(st.slow.pending_ctl.is_none());
+    }
+}
+
+#[cfg(test)]
+mod management_login_effect_gate_tests {
+    use super::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn rejected_does_not_construct_or_poll_operation() {
+        let result = after_revalidation(
+            ready(Err("SessionNotRegistered")),
+            || -> std::future::Ready<()> {
+                panic!("operation constructed after failed authorization")
+            },
+        )
+        .await;
+        assert_eq!(result, Err("SessionNotRegistered"));
+    }
+
+    #[tokio::test]
+    async fn rejected_preserves_file_and_message_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        fs::write(&path, b"original").unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let result = after_revalidation(ready(Err("EpochChanged")), || async {
+            fs::write(&path, b"changed").unwrap();
+            tx.send(1u32).await.unwrap();
+        })
+        .await;
+        assert_eq!(result, Err("EpochChanged"));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn authorized_runs_operation_once_after_validation() {
+        let phase = std::cell::Cell::new(0);
+        let result = after_revalidation(
+            async {
+                phase.set(1);
+                Ok::<(), &str>(())
+            },
+            || {
+                assert_eq!(phase.get(), 1);
+                phase.set(2);
+                async {
+                    assert_eq!(phase.get(), 2);
+                    phase.set(3);
+                    42
+                }
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(42));
+        assert_eq!(phase.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn authorized_preserves_operation_error() {
+        let result = after_revalidation(ready(Ok::<(), &str>(())), || {
+            ready(Err::<(), _>("operation failed"))
+        })
+        .await;
+        assert_eq!(result, Ok(Err("operation failed")));
+    }
+}
+
+#[cfg(test)]
+mod management_login_ticket_transition_tests {
+    use super::*;
+    use crate::netlink::ticket_transition_test_writer;
+    use std::future::Future;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn ticket_transition_revalidation_error_releases_both_locks() {
+        async fn run(writer: &NlWriter) -> Result<(), String> {
+            let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+            let _transition = writer
+                .begin_ticket_transition()
+                .map_err(|e| e.to_string())?;
+            after_revalidation(
+                async {
+                    assert!(writer.ticket_transition_active());
+                    Err::<(), _>("SessionNotRegistered".to_string())
+                },
+                || writer.send_mode_switch(0),
+            )
+            .await?
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run(&writer))
+            .await
+            .unwrap();
+        assert_eq!(outcome.unwrap_err(), "SessionNotRegistered");
+        assert!(!writer.ticket_transition_active());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let _lifecycle = tokio::time::timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await
+            .unwrap();
+        let _transition = writer.begin_ticket_transition().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ticket_transition_precommit_cancellation_releases_both_locks() {
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let lifecycle = tokio::time::timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await
+            .unwrap();
+        let mut operation = Box::pin(async {
+            let _lifecycle = lifecycle;
+            let _transition = writer.begin_ticket_transition().unwrap();
+            std::future::pending::<()>().await;
+        });
+        std::future::poll_fn(|cx| {
+            assert!(operation.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(writer.ticket_transition_active());
+        assert!(MGMT_EXEC_LOCK.try_lock().is_err());
+        drop(operation);
+        assert!(!writer.ticket_transition_active());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let _lifecycle = tokio::time::timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await
+            .unwrap();
+        let _transition = writer.begin_ticket_transition().unwrap();
     }
 }

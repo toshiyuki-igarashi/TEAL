@@ -97,7 +97,7 @@ enum Commands {
     },
     /// Update policies and increment Epoch
     PolicyUpdate,
-    /// Flush caches (Global Kill Switch)
+    /// Invalidate cached tickets and pending approvals
     Flush,
     /// Activate Break-Glass Mode
     Emergency {
@@ -272,7 +272,7 @@ fn main() -> Result<()> {
             cmd::update::run()?;
         }
         Commands::Flush => {
-            send_command("FLUSH", true)?;
+            run_signed_decision(DecisionKind::Flush, "", None)?;
         }
         Commands::Emergency { token } => {
             send_command(&format!("EMERGENCY {}", token), true)?;
@@ -474,6 +474,13 @@ fn build_signed_decision_payload(
         }
     } else if staged_hash.is_some() {
         anyhow::bail!("staged_hash is only valid for POLICY_UPDATE approval");
+    }
+
+    if kind == DecisionKind::Flush {
+        if !id.is_empty() {
+            anyhow::bail!("FLUSH does not accept an id");
+        }
+        return Ok(("FLUSH:".into(), "FLUSH ".into()));
     }
 
     // 署名対象と送信コマンドを同じ条件で生成する
@@ -802,5 +809,25 @@ mod guard_verify_cli_tests {
         ] {
             assert!(parse_guard_verify_response(invalid).is_err(), "{invalid}");
         }
+    }
+}
+
+#[cfg(test)]
+mod signed_flush_tests {
+    use super::*;
+
+    #[test]
+    fn flush_wire_and_message() {
+        let (message, wire) =
+            build_signed_decision_payload(DecisionKind::Flush, "", None, None).unwrap();
+        assert_eq!(message, "FLUSH:");
+        assert_eq!(wire, "FLUSH ");
+        assert!(build_signed_decision_payload(DecisionKind::Flush, "extra", None, None).is_err());
+        assert!(
+            build_signed_decision_payload(DecisionKind::Flush, "", Some("extra"), None).is_err()
+        );
+        assert!(
+            build_signed_decision_payload(DecisionKind::Flush, "", None, Some("extra")).is_err()
+        );
     }
 }

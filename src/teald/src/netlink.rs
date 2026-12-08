@@ -3170,3 +3170,84 @@ mod guard_sync_compiler_tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) fn ticket_transition_test_writer() -> (NlWriter, mpsc::Receiver<NetlinkSendRequest>) {
+    let (tx, rx) = mpsc::channel(8);
+    let writer = NlWriter {
+        tx,
+        family_id: 32,
+        ticket_transition: Arc::new(AtomicBool::new(false)),
+    };
+    (writer, rx)
+}
+
+#[cfg(test)]
+mod management_login_ticket_transition_tests {
+    use super::*;
+
+    #[test]
+    fn ticket_transition_shared_exclusive_and_reusable() {
+        let (writer, _rx) = ticket_transition_test_writer();
+        let cloned = writer.clone();
+        assert!(!writer.ticket_transition_active());
+        let guard = writer.begin_ticket_transition().unwrap();
+        assert!(writer.ticket_transition_active());
+        assert!(cloned.ticket_transition_active());
+        assert!(cloned.begin_ticket_transition().is_err());
+        assert!(writer.ticket_transition_active());
+        drop(guard);
+        assert!(!cloned.ticket_transition_active());
+        let next = cloned.begin_ticket_transition().unwrap();
+        assert!(writer.ticket_transition_active());
+        drop(next);
+        assert!(!writer.ticket_transition_active());
+    }
+
+    #[test]
+    fn ticket_transition_released_on_preparation_error() {
+        fn prepare() -> Result<()> {
+            anyhow::bail!("test preparation failed")
+        }
+        fn run(writer: &NlWriter) -> Result<()> {
+            let _guard = writer.begin_ticket_transition()?;
+            assert!(writer.ticket_transition_active());
+            prepare()?;
+            Ok(())
+        }
+        let (writer, mut rx) = ticket_transition_test_writer();
+        assert_eq!(
+            run(&writer).unwrap_err().to_string(),
+            "test preparation failed"
+        );
+        assert!(!writer.ticket_transition_active());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(writer.begin_ticket_transition().is_ok());
+    }
+
+    #[tokio::test]
+    async fn ticket_transition_released_on_future_drop() {
+        use std::future::Future;
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let mut operation = Box::pin(async {
+            let _guard = writer.begin_ticket_transition().unwrap();
+            std::future::pending::<()>().await;
+        });
+        std::future::poll_fn(|cx| {
+            assert!(operation.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(writer.ticket_transition_active());
+        drop(operation);
+        assert!(!writer.ticket_transition_active());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(writer.begin_ticket_transition().is_ok());
+    }
+}
