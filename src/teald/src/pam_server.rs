@@ -7,6 +7,7 @@
 // teald/src/pam_server.rs
 
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -26,7 +27,9 @@ use teal_common::{
 use teal_policy_engine::ir::{LoginSessionKind, RegisteredSession};
 
 use crate::netlink::pam_netlink_writer;
+use crate::peer_identity::{PamPeerIdentity, PeerProcess};
 use crate::state::app_state;
+use crate::types::AppState;
 
 const MAX_PAM_EVENT_BYTES: usize = 8 * 1024;
 const PAM_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -97,50 +100,7 @@ fn is_authorized_pam_peer(uid: u32) -> bool {
     uid == 0
 }
 
-// Snapshot the kernel-maintained audit identity of the *connecting process*.
-// This is a consistency check, not proof that pam_teal.so was invoked.
-// SO_PEERCRED pins credentials at connect time, but /proc/<pid> does not
-// preserve process identity if that task has exited; fail closed if unavailable.
-#[derive(Debug, Clone, Copy)]
-struct PamPeerAuditIdentity {
-    pid: i32,
-    session_id: u32,
-    loginuid: u32,
-}
-
-fn read_proc_audit_id(pid: i32, name: &str) -> io::Result<u32> {
-    let raw = fs::read_to_string(format!("/proc/{pid}/{name}"))?;
-    let value = raw
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid proc audit identity"))?;
-    if value == u32::MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unset proc audit identity",
-        ));
-    }
-    Ok(value)
-}
-
-fn read_pam_peer_audit_identity(pid: i32) -> io::Result<PamPeerAuditIdentity> {
-    if pid <= 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid peer PID",
-        ));
-    }
-    Ok(PamPeerAuditIdentity {
-        pid,
-        session_id: read_proc_audit_id(pid, "sessionid")?,
-        loginuid: read_proc_audit_id(pid, "loginuid")?,
-    })
-}
-
-fn verify_pam_event_peer(
-    event: &PamLoginNotification,
-    peer: PamPeerAuditIdentity,
-) -> io::Result<()> {
+fn verify_pam_event_peer(event: &PamLoginNotification, peer: &PamPeerIdentity) -> io::Result<()> {
     if event.audit_session_id != Some(peer.session_id) || event.loginuid != Some(peer.loginuid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -329,71 +289,22 @@ async fn write_pam_reply(stream: &mut UnixStream, result: &io::Result<()>) -> io
 }
 
 async fn authenticate_and_process_pam(stream: &mut UnixStream) -> io::Result<()> {
-    let cred = match stream.peer_cred() {
-        Ok(cred) => cred,
-        Err(err) => {
-            eprintln!("[WARN] teald-PAM: SO_PEERCRED failed: {err}");
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "PAM peer or notification rejected",
-            ));
-        }
-    };
-
-    if !is_authorized_pam_peer(cred.uid()) {
-        eprintln!(
-            "[SECURITY] teald-PAM: unauthorized peer uid={} pid={:?}",
-            cred.uid(),
-            cred.pid()
-        );
+    let peer_process = PeerProcess::from_socket(stream).map_err(|err| {
+        eprintln!("[SECURITY] teald-PAM: cannot establish peer process: {err}");
+        err
+    })?;
+    if !is_authorized_pam_peer(peer_process.connection_uid()) {
+        eprintln!("[SECURITY] teald-PAM: unauthorized peer UID");
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "PAM peer or notification rejected",
         ));
     }
-
-    // Capture the peer's actual kernel audit identity before waiting for input.
-    // A sender cannot substitute an arbitrary sid/loginuid in its JSON payload.
-    let Some(pid) = cred.pid() else {
-        eprintln!("[SECURITY] teald-PAM: root peer has no PID");
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "PAM peer or notification rejected",
-        ));
-    };
-    let pid: i32 = match pid.try_into() {
-        Ok(pid) => pid,
-        Err(_) => {
-            eprintln!("[SECURITY] teald-PAM: peer PID out of range");
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "PAM peer or notification rejected",
-            ));
-        }
-    };
-    let peer = match read_pam_peer_audit_identity(pid) {
-        Ok(peer) => peer,
-        Err(err) => {
-            eprintln!(
-                "[SECURITY] teald-PAM: cannot establish peer audit identity pid={pid}: {err}"
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "PAM peer or notification rejected",
-            ));
-        }
-    };
-
-    let exe = match fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(exe) => exe,
-        Err(err) => {
-            eprintln!("[SECURITY] teald-PAM: cannot establish peer executable pid={pid}: {err}");
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "PAM peer or notification rejected",
-            ));
-        }
-    };
+    let peer = peer_process.read_pam_identity().map_err(|err| {
+        eprintln!("[SECURITY] teald-PAM: cannot establish peer audit identity: {err}");
+        err
+    })?;
+    let pid = peer.pid;
 
     let bytes = match read_pam_payload(stream).await {
         Ok(bytes) => bytes,
@@ -408,14 +319,14 @@ async fn authenticate_and_process_pam(stream: &mut UnixStream) -> io::Result<()>
 
     match serde_json::from_slice::<PamLoginNotification>(&bytes) {
         Ok(event) => {
-            if let Err(err) = verify_pam_event_peer(&event, peer) {
+            if let Err(err) = verify_pam_event_peer(&event, &peer) {
                 eprintln!("[SECURITY] teald-PAM: rejecting forged notification: {err}");
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "PAM peer or notification rejected",
                 ));
             }
-            if let Err(err) = verify_pam_service(&event, &exe) {
+            if let Err(err) = verify_pam_service(&event, &peer.exe) {
                 eprintln!("[SECURITY] teald-PAM: rejecting login source pid={pid}: {err}");
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -424,13 +335,9 @@ async fn authenticate_and_process_pam(stream: &mut UnixStream) -> io::Result<()>
             }
             eprintln!(
                 "[TEAL-AUDIT] PAM_PEER action={} peer_pid={} sid={:?} loginuid={:?} service={:?}",
-                event.action,
-                cred.pid().unwrap_or(0),
-                event.audit_session_id,
-                event.loginuid,
-                event.pam_service
+                event.action, pid, event.audit_session_id, event.loginuid, event.pam_service
             );
-            process_pam_event(event).await
+            process_pam_event(event, &peer_process, &peer).await
         }
         Err(err) => {
             // 受信した本文そのものはログへ出さない。
@@ -445,8 +352,36 @@ async fn authenticate_and_process_pam(stream: &mut UnixStream) -> io::Result<()>
 
 /// Publish LOGIN after kernel ACK; revoke local LOGOUT before kernel DEL.
 /// SESSION_LOGOUT removes the session, not any issued tickets.
-async fn process_pam_event(event: PamLoginNotification) -> io::Result<()> {
-    let _guard = PAM_EVENT_LOCK.lock().await;
+async fn process_pam_event(
+    event: PamLoginNotification,
+    peer_process: &PeerProcess,
+    initial_peer: &PamPeerIdentity,
+) -> io::Result<()> {
+    process_pam_event_with(
+        event,
+        initial_peer,
+        &PAM_EVENT_LOCK,
+        app_state(),
+        || peer_process.read_pam_identity(),
+        send_pam_update,
+    )
+    .await
+}
+
+// Explicit dependencies allow rejection tests to exercise the production
+// ordering with isolated state and without sending kernel messages.
+async fn process_pam_event_with<F>(
+    event: PamLoginNotification,
+    initial_peer: &PamPeerIdentity,
+    event_lock: &Mutex<()>,
+    state: &Mutex<AppState>,
+    read_peer: impl FnOnce() -> io::Result<PamPeerIdentity>,
+    send_update: impl FnOnce(u32, u32, bool) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<()>>,
+{
+    let _guard = event_lock.lock().await;
 
     let Some(sid) = event.audit_session_id.filter(|&v| v != u32::MAX) else {
         eprintln!("[WARN] teald-PAM: invalid audit session ID");
@@ -510,7 +445,21 @@ async fn process_pam_event(event: PamLoginNotification) -> io::Result<()> {
     // Never replace an existing login's attributes. Exact duplicates are no-ops.
     // Revoke local authentication before waiting for the kernel on logout.
     {
-        let mut state = app_state().lock().await;
+        let mut state = state.lock().await;
+        // Revalidate after both waits, immediately before state inspection or
+        // mutation. Do not cancel an already submitted kernel update here.
+        let current = read_peer().map_err(|err| {
+            eprintln!("[SECURITY] teald-PAM: peer revalidation failed sid={sid}: {err}");
+            err
+        })?;
+        if current != *initial_peer {
+            eprintln!("[SECURITY] teald-PAM: peer identity changed sid={sid}");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PAM peer identity changed",
+            ));
+        }
+        verify_pam_service(&event, &current.exe)?;
         let sessions = &mut state.slow.active_login_sessions;
         match (sessions.get(&sid), candidate.as_ref()) {
             (Some(existing), Some(next)) => {
@@ -541,6 +490,30 @@ async fn process_pam_event(event: PamLoginNotification) -> io::Result<()> {
         }
     }
 
+    send_update(sid, loginuid, add).await?;
+
+    if let Some(session) = candidate {
+        let audit_entry = format!(
+            "[TEAL-AUDIT] SESSION_LOGIN sid={} uid={} tty={:?} source_ip={:?} auth_method={:?} service={:?}",
+            sid, loginuid, session.session_tty, session.source_ip, session.auth_method, session.pam_service,
+        );
+        state
+            .lock()
+            .await
+            .slow
+            .active_login_sessions
+            .insert(sid, session);
+        eprintln!("{audit_entry}");
+    } else {
+        eprintln!(
+            "[TEAL-AUDIT] SESSION_LOGOUT sid={} uid={} tty={:?} service={:?}",
+            sid, loginuid, event.session_tty, event.pam_service
+        );
+    }
+    Ok(())
+}
+
+async fn send_pam_update(sid: u32, loginuid: u32, add: bool) -> io::Result<()> {
     let Some(writer) = pam_netlink_writer() else {
         eprintln!("[ERROR] teald-PAM: Netlink TX writer is not initialized; sid={sid}");
         return Err(io::Error::new(
@@ -566,25 +539,6 @@ async fn process_pam_event(event: PamLoginNotification) -> io::Result<()> {
         );
         return Err(io::Error::new(io::ErrorKind::Other, err.to_string()));
     }
-
-    if let Some(session) = candidate {
-        let audit_entry = format!(
-            "[TEAL-AUDIT] SESSION_LOGIN sid={} uid={} tty={:?} source_ip={:?} auth_method={:?} service={:?}",
-            sid, loginuid, session.session_tty, session.source_ip, session.auth_method, session.pam_service,
-        );
-        app_state()
-            .lock()
-            .await
-            .slow
-            .active_login_sessions
-            .insert(sid, session);
-        eprintln!("{audit_entry}");
-    } else {
-        eprintln!(
-            "[TEAL-AUDIT] SESSION_LOGOUT sid={} uid={} tty={:?} service={:?}",
-            sid, loginuid, event.session_tty, event.pam_service
-        );
-    }
     Ok(())
 }
 
@@ -594,11 +548,7 @@ mod tests {
 
     #[test]
     fn pam_peer_audit_identity_must_match_notification() {
-        let peer = PamPeerAuditIdentity {
-            pid: 123,
-            session_id: 42,
-            loginuid: 1000,
-        };
+        let peer = PamPeerIdentity::for_test(123, 42, 1000);
         let mut event = PamLoginNotification {
             action: "login".into(),
             uid: 1000,
@@ -609,14 +559,14 @@ mod tests {
             source_ip: None,
             auth_method: None,
         };
-        assert!(verify_pam_event_peer(&event, peer).is_ok());
+        assert!(verify_pam_event_peer(&event, &peer).is_ok());
         event.audit_session_id = Some(43);
-        assert!(verify_pam_event_peer(&event, peer).is_err());
+        assert!(verify_pam_event_peer(&event, &peer).is_err());
         event.audit_session_id = Some(42);
         event.loginuid = Some(0);
-        assert!(verify_pam_event_peer(&event, peer).is_err());
+        assert!(verify_pam_event_peer(&event, &peer).is_err());
         event.loginuid = None;
-        assert!(verify_pam_event_peer(&event, peer).is_err());
+        assert!(verify_pam_event_peer(&event, &peer).is_err());
     }
 
     #[test]
@@ -757,5 +707,304 @@ mod tests {
         changed.uid = 1001;
         assert!(!owns_logout(&session, &changed));
         assert!(owns_logout(&session, &original));
+    }
+
+    fn isolated_state(sid: u32, existing: Option<RegisteredSession>) -> Mutex<AppState> {
+        use crate::types::{FastState, SlowState, TealDeviceState};
+        use std::collections::HashMap;
+
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            sid.wrapping_add(1),
+            login_session(&event("login", None)).unwrap(),
+        );
+        if let Some(session) = existing {
+            sessions.insert(sid, session);
+        }
+        Mutex::new(AppState {
+            fast: FastState {
+                drafts: HashMap::new(),
+                approved: HashMap::new(),
+            },
+            slow: SlowState {
+                pending_requests: HashMap::new(),
+                registered_keys: HashMap::from([(1000, "test-key".into())]),
+                pending_ctl: None,
+                active_login_sessions: sessions,
+            },
+            dev: TealDeviceState {
+                dev_teal_path: "test-only".into(),
+                device_file: None,
+            },
+            is_flushed: false,
+        })
+    }
+
+    fn console_peer() -> PamPeerIdentity {
+        let mut peer = PamPeerIdentity::for_test(123, 42, 1000);
+        peer.exe = fs::canonicalize("/usr/bin/login").expect("target VM login executable");
+        peer
+    }
+
+    // Panic on construction, not just on polling the send future.
+    fn unexpected_send(_: u32, _: u32, _: bool) -> std::future::Ready<io::Result<()>> {
+        panic!("rejected PAM request reached the Netlink send boundary")
+    }
+
+    #[tokio::test]
+    async fn pam_revalidation_unchanged_login_logout() {
+        let initial = console_peer();
+        let login = event("login", None);
+        let expected = login_session(&login).unwrap();
+        let state = isolated_state(42, None);
+        let event_lock = Mutex::new(());
+        let state_ref = &state;
+        timeout(
+            Duration::from_secs(5),
+            process_pam_event_with(
+                login.clone(),
+                &initial,
+                &event_lock,
+                &state,
+                || Ok(initial.clone()),
+                move |sid, uid, add| async move {
+                    assert_eq!((sid, uid, add), (42, 1000, true));
+                    // Local LOGIN publication must follow the successful send/ACK.
+                    assert!(!state_ref
+                        .lock()
+                        .await
+                        .slow
+                        .active_login_sessions
+                        .contains_key(&sid));
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("LOGIN processing timed out")
+        .unwrap();
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.slow.active_login_sessions.len(), 2);
+            assert!(same_login(
+                guard.slow.active_login_sessions.get(&42).unwrap(),
+                &expected
+            ));
+        }
+        let mut logout = login;
+        logout.action = "logout".into();
+        timeout(
+            Duration::from_secs(5),
+            process_pam_event_with(
+                logout,
+                &initial,
+                &event_lock,
+                &state,
+                || Ok(initial.clone()),
+                move |sid, uid, add| async move {
+                    assert_eq!((sid, uid, add), (42, 1000, false));
+                    // Local LOGOUT revocation must precede the send/ACK.
+                    assert!(!state_ref
+                        .lock()
+                        .await
+                        .slow
+                        .active_login_sessions
+                        .contains_key(&sid));
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("LOGOUT processing timed out")
+        .unwrap();
+        let guard = state.lock().await;
+        assert_eq!(guard.slow.active_login_sessions.len(), 1);
+        assert!(guard.slow.active_login_sessions.contains_key(&43));
+    }
+
+    #[tokio::test]
+    async fn pam_revalidation_changed_identity_preserves_state() {
+        let initial = console_peer();
+        let mut changes = Vec::new();
+        let mut changed = initial.clone();
+        changed.pid += 1;
+        changes.push(changed);
+        let mut changed = initial.clone();
+        changed.session_id += 1;
+        changes.push(changed);
+        let mut changed = initial.clone();
+        changed.loginuid += 1;
+        changes.push(changed);
+        let mut changed = initial.clone();
+        changed.exe = "/not-the-login-executable".into();
+        changes.push(changed);
+        for action in ["login", "logout"] {
+            for current in &changes {
+                let mut request = event("login", None);
+                request.action = action.into();
+                let existing = if action == "logout" {
+                    Some(login_session(&request).unwrap())
+                } else {
+                    None
+                };
+                let state = isolated_state(42, existing);
+                let event_lock = Mutex::new(());
+                let before = format!("{:?}", &*state.lock().await);
+                let err = process_pam_event_with(
+                    request,
+                    &initial,
+                    &event_lock,
+                    &state,
+                    || Ok(current.clone()),
+                    unexpected_send,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "PAM peer identity changed");
+                assert_eq!(format!("{:?}", &*state.lock().await), before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pam_revalidation_read_error_preserves_state() {
+        let initial = console_peer();
+        for action in ["login", "logout"] {
+            let mut request = event("login", None);
+            request.action = action.into();
+            let existing = if action == "logout" {
+                Some(login_session(&request).unwrap())
+            } else {
+                None
+            };
+            let state = isolated_state(42, existing);
+            let event_lock = Mutex::new(());
+            let before = format!("{:?}", &*state.lock().await);
+            let err = process_pam_event_with(
+                request,
+                &initial,
+                &event_lock,
+                &state,
+                || {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "test identity unavailable",
+                    ))
+                },
+                unexpected_send,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), "test identity unavailable");
+            assert_eq!(format!("{:?}", &*state.lock().await), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn pam_revalidation_service_executable_mismatch() {
+        let mut initial = console_peer();
+        let request = event("login", None);
+        assert!(verify_pam_service(&request, &initial.exe).is_ok());
+        initial.exe = "/not-the-login-executable".into();
+        let err = verify_pam_service(&request, &initial.exe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "PAM service/executable mismatch");
+        let state = isolated_state(42, None);
+        let event_lock = Mutex::new(());
+        let before = format!("{:?}", &*state.lock().await);
+        let err = process_pam_event_with(
+            request,
+            &initial,
+            &event_lock,
+            &state,
+            || Ok(initial.clone()),
+            unexpected_send,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "PAM service/executable mismatch");
+        assert_eq!(format!("{:?}", &*state.lock().await), before);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, valid audit login, Linux SO_PEERPIDFD and python3; run alone"]
+    async fn pam_live_peer_exit_while_waiting_for_locks() {
+        use crate::peer_identity::pam_test_support::TestPeer;
+        use std::task::Poll;
+
+        for hold_event_lock in [true, false] {
+            for action in ["login", "logout"] {
+                let (mut child, _stream, peer) = TestPeer::connect();
+                let initial = peer.read_pam_identity().unwrap();
+                let mut request = event("login", None);
+                request.action = action.into();
+                request.uid = initial.loginuid;
+                request.audit_session_id = Some(initial.session_id);
+                request.loginuid = Some(initial.loginuid);
+                // The real Python process is not a supported login entry point.
+                assert_eq!(
+                    verify_pam_service(&request, &initial.exe)
+                        .unwrap_err()
+                        .to_string(),
+                    "PAM service/executable mismatch"
+                );
+                // Exercise the post-authentication processing boundary directly
+                // to isolate the liveness check from the initial executable gate.
+                let existing = if action == "logout" {
+                    Some(login_session(&request).unwrap())
+                } else {
+                    None
+                };
+                let state = isolated_state(initial.session_id, existing);
+                let event_lock = Mutex::new(());
+                let before = format!("{:?}", &*state.lock().await);
+                let event_guard = if hold_event_lock {
+                    Some(event_lock.lock().await)
+                } else {
+                    None
+                };
+                let state_guard = if hold_event_lock {
+                    None
+                } else {
+                    Some(state.lock().await)
+                };
+                let read_count = std::cell::Cell::new(0);
+                let mut future = Box::pin(process_pam_event_with(
+                    request,
+                    &initial,
+                    &event_lock,
+                    &state,
+                    || {
+                        read_count.set(read_count.get() + 1);
+                        peer.read_pam_identity()
+                    },
+                    unexpected_send,
+                ));
+                // Poll once while a real mutex is held. The operation must wait,
+                // and the second identity read must not have happened yet.
+                std::future::poll_fn(|cx| {
+                    assert!(future.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(read_count.get(), 0);
+                child.finish();
+                drop(state_guard);
+                drop(event_guard);
+                let err = timeout(Duration::from_secs(5), future)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(
+                    err.to_string(),
+                    "peer process exited or pidfd is not usable"
+                );
+                assert_eq!(read_count.get(), 1);
+                assert_eq!(format!("{:?}", &*state.lock().await), before);
+                assert!(event_lock.try_lock().is_ok());
+            }
+        }
     }
 }

@@ -6,7 +6,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::mem::{size_of, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 
 // Linux asm-generic/socket.h; verified on the target x86_64 6.8.12 kernel.
 const SO_PEERPIDFD: libc::c_int = 77;
@@ -21,6 +23,30 @@ pub struct PeerIdentity {
     pub loginuid: u32,
     pub tty_nr: u32,
     pub session_tty: String,
+}
+
+/// PAM login entry points have a privileged connecting process, not the
+/// credentials or controlling TTY of the logged-in user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PamPeerIdentity {
+    pub pid: i32,
+    pub session_id: u32,
+    pub loginuid: u32,
+    pub exe: PathBuf,
+    uids: [u32; 4],
+}
+
+#[cfg(test)]
+impl PamPeerIdentity {
+    pub(crate) fn for_test(pid: i32, session_id: u32, loginuid: u32) -> Self {
+        Self {
+            pid,
+            session_id,
+            loginuid,
+            exe: PathBuf::from("/usr/sbin/sshd"),
+            uids: [0; 4],
+        }
+    }
 }
 
 /// Retain both the socket-derived pidfd and the original proc directory.
@@ -73,6 +99,37 @@ impl PeerProcess {
             gid: cred.gid,
             pidfd,
             proc_dir,
+        })
+    }
+
+    pub(crate) fn connection_uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// Keep PAM-specific credential checks separate from management checks.
+    pub(crate) fn read_pam_identity(&self) -> io::Result<PamPeerIdentity> {
+        if self.uid != 0 {
+            return Err(denied("PAM connection peer is not root"));
+        }
+        ensure_alive(&self.pidfd)?;
+        let first = self.read_pam_snapshot()?;
+        let second = self.read_pam_snapshot()?;
+        ensure_alive(&self.pidfd)?;
+        if first != second {
+            return Err(denied("PAM peer identity changed while reading"));
+        }
+        Ok(second)
+    }
+
+    fn read_pam_snapshot(&self) -> io::Result<PamPeerIdentity> {
+        let uids = parse_uids(&read_proc(&self.proc_dir, b"status\0")?)?;
+        validate_pam_uids(uids)?;
+        Ok(PamPeerIdentity {
+            pid: self.pid,
+            session_id: parse_audit_id(&read_proc(&self.proc_dir, b"sessionid\0")?)?,
+            loginuid: parse_audit_id(&read_proc(&self.proc_dir, b"loginuid\0")?)?,
+            exe: read_proc_exe(&self.proc_dir)?,
+            uids,
         })
     }
 
@@ -213,6 +270,28 @@ fn read_proc(dir: &File, name: &'static [u8]) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Read the original proc directory's magic link without resolving its target.
+fn read_proc_exe(dir: &File) -> io::Result<PathBuf> {
+    let mut bytes = vec![0u8; 4096];
+    // SAFETY: fixed NUL-terminated name, open directory and writable buffer.
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            b"exe\0".as_ptr().cast(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 || n as usize >= bytes.len() {
+        return Err(invalid("empty or truncated peer executable"));
+    }
+    bytes.truncate(n as usize);
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
 fn parse_audit_id(bytes: &[u8]) -> io::Result<u32> {
     let value: u32 = std::str::from_utf8(bytes)
         .map_err(|_| invalid("invalid audit ID"))?
@@ -236,7 +315,7 @@ fn proc_field<'a>(text: &'a str, name: &str) -> io::Result<&'a str> {
     Ok(field)
 }
 
-fn validate_uids(bytes: &[u8], uid: u32) -> io::Result<()> {
+fn parse_uids(bytes: &[u8]) -> io::Result<[u32; 4]> {
     // Name in /proc/PID/status may contain non-UTF8 bytes. Only parse Uid.
     let mut fields = bytes
         .split(|b| *b == b'\n')
@@ -251,9 +330,20 @@ fn validate_uids(bytes: &[u8], uid: u32) -> io::Result<()> {
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| invalid("invalid UID field"))?;
-    if values.len() != 4 {
-        return Err(invalid("invalid UID field count"));
+    values
+        .try_into()
+        .map_err(|_| invalid("invalid UID field count"))
+}
+
+fn validate_pam_uids(uids: [u32; 4]) -> io::Result<()> {
+    if uids[1] != 0 {
+        return Err(denied("current PAM peer effective UID is not root"));
     }
+    Ok(())
+}
+
+fn validate_uids(bytes: &[u8], uid: u32) -> io::Result<()> {
+    let values = parse_uids(bytes)?;
     if values.iter().any(|v| *v != uid) {
         return Err(denied("current peer UID differs from connection UID"));
     }
@@ -356,6 +446,35 @@ mod tests {
         ensure_alive(&peer.pidfd).unwrap();
     }
 
+    #[test]
+    fn pam_uid_policy_does_not_relax_management_policy() {
+        let mixed = b"Uid: 1001 0 0 0\n";
+        assert!(validate_pam_uids(parse_uids(mixed).unwrap()).is_ok());
+        assert!(validate_uids(mixed, 0).is_err());
+        assert!(validate_pam_uids([0, 1001, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn pinned_proc_exe_matches_current_process() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let peer = PeerProcess::from_socket(&a).unwrap();
+        assert_eq!(
+            read_proc_exe(&peer.proc_dir).unwrap(),
+            std::fs::read_link("/proc/self/exe").unwrap()
+        );
+    }
+
+    #[test]
+    fn non_root_connection_cannot_read_pam_identity() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut peer = PeerProcess::from_socket(&a).unwrap();
+        peer.uid = 1001;
+        assert_eq!(
+            peer.read_pam_identity().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
     // Run explicitly from a real PAM login on the target VM, not CI.
     #[test]
     #[ignore = "requires a valid audit login session and interactive TTY"]
@@ -370,5 +489,99 @@ mod tests {
             identity.session_tty,
             expected.strip_prefix("/dev/").unwrap_or(&expected)
         );
+    }
+}
+
+// Live tests use a separate connecting process, not a socketpair created
+// by the parent (whose SO_PEERCRED would identify the parent).
+#[cfg(test)]
+pub(crate) mod pam_test_support {
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub(crate) struct TestPeer {
+        child: Child,
+    }
+
+    impl TestPeer {
+        pub(crate) fn connect() -> (Self, UnixStream, PeerProcess) {
+            assert_eq!(unsafe { libc::geteuid() }, 0, "run as root in the VM");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("peer.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let child = Command::new("python3")
+                .arg("-c")
+                .arg("import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\nsys.stdin.buffer.read()")
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child = Self { child };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(child.child.try_wait().unwrap().is_none());
+                        assert!(Instant::now() < deadline, "child connect timeout");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            let peer = PeerProcess::from_socket(&stream).unwrap();
+            assert_eq!(peer.pid, child.child.id() as i32);
+            (child, stream, peer)
+        }
+
+        pub(crate) fn finish(&mut self) {
+            drop(self.child.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    assert!(status.success(), "child failed: {status}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "child exit timeout");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for TestPeer {
+        fn drop(&mut self) {
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root, valid audit login, Linux SO_PEERPIDFD and python3; run alone"]
+    fn pam_live_peer_exit_and_fd_release() {
+        let (mut child, _stream, peer) = TestPeer::connect();
+        let first = peer.read_pam_identity().unwrap();
+        assert_eq!(first, peer.read_pam_identity().unwrap());
+        ensure_alive(&peer.pidfd).unwrap();
+        let pidfd = peer.pidfd.as_raw_fd();
+        let procfd = peer.proc_dir.as_raw_fd();
+        child.finish();
+        let err = ensure_alive(&peer.pidfd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = peer.read_pam_identity().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "peer process exited or pidfd is not usable"
+        );
+        drop(peer);
+        // Run this test alone, without other threads opening/reusing FDs.
+        for fd in [pidfd, procfd] {
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+        }
     }
 }
