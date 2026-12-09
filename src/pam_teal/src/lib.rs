@@ -5,10 +5,11 @@
 // Copyright (c) 2026 Toshiyuki Igarashi
 use nix::unistd::User;
 use std::ffi::{CStr, CString};
-use std::io::Write;
-use std::net::IpAddr;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 // pam_sys から公式の型、Enum、生C関数インポート
 use pam_sys::raw::{pam_get_data, pam_get_item, pam_get_user, pam_set_data};
@@ -57,7 +58,76 @@ fn read_audit_id(path: &str) -> Option<u32> {
         .ok()
 }
 
-/// teald に UNIX Domain Socket 経由でイベント（JSON文字列）を送信する
+const PAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const PAM_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_PAM_EVENT_BYTES: usize = 8 * 1024;
+
+// One bounded response line. EOF, malformed responses and timeouts are errors,
+// not evidence that the notification had no effect.
+fn read_pam_reply(stream: &mut UnixStream, budget: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + budget;
+    let mut reply = [0u8; 4];
+    for i in 0..reply.len() {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "PAM reply timed out",
+                ));
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            match stream.read(&mut reply[i..=i]) {
+                Ok(1) => break,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "missing PAM reply",
+                    ))
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if reply[i] == b'\n' {
+            return match &reply[..=i] {
+                b"OK\n" => Ok(()),
+                b"ERR\n" => Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "teald reported PAM notification failure",
+                )),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid PAM reply",
+                )),
+            };
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid PAM reply",
+    ))
+}
+
+fn exchange_pam_notification(
+    mut stream: UnixStream,
+    payload: &[u8],
+    reply_budget: Duration,
+) -> io::Result<()> {
+    if payload.is_empty() || payload.len() > MAX_PAM_EVENT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid PAM notification size",
+        ));
+    }
+    stream.set_write_timeout(Some(PAM_WRITE_TIMEOUT))?;
+    stream.write_all(payload)?;
+    // EOF for teald's read_to_end(), without closing the reply direction.
+    stream.shutdown(Shutdown::Write)?;
+    read_pam_reply(&mut stream, reply_budget)
+}
+
+/// Notify teald and wait for its processing result (including kernel ACK).
 fn notify_teald(
     action: &str,
     identity: SessionIdentity,
@@ -65,7 +135,7 @@ fn notify_teald(
     service: &str,
     source_ip: Option<String>,
     auth_method: Option<String>,
-) {
+) -> io::Result<()> {
     let notification = PamLoginNotification {
         action: action.to_string(),
         uid: identity.uid,
@@ -77,24 +147,11 @@ fn notify_teald(
         auth_method,
     };
 
-    let msg = match serde_json::to_string(&notification) {
-        Ok(json) => json,
-        Err(e) => {
-            eprintln!("[TEAL PAM] Failed to serialize notification: {}", e);
-            return;
-        }
-    };
-
-    if let Ok(mut stream) = UnixStream::connect(PAM_SOCKET_PATH) {
-        let mut payload = msg.into_bytes();
-        payload.push(b'\n');
-
-        if let Err(e) = stream.write_all(&payload) {
-            eprintln!("[TEAL PAM] Failed to send notification: {}", e);
-        }
-    } else {
-        eprintln!("[TEAL PAM] Failed to connect to teald PAM socket");
-    }
+    let mut payload = serde_json::to_vec(&notification)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    payload.push(b'\n');
+    let stream = UnixStream::connect(PAM_SOCKET_PATH)?;
+    exchange_pam_notification(stream, &payload, PAM_REPLY_TIMEOUT)
 }
 
 /// PAM service is selected by the login application, not by the user shell.
@@ -296,7 +353,10 @@ pub unsafe extern "C" fn pam_sm_open_session(
         user, uid, tty, log_ip, log_auth
     );
 
-    notify_teald("login", identity, &tty, &service, source_ip, auth_method);
+    if let Err(err) = notify_teald("login", identity, &tty, &service, source_ip, auth_method) {
+        eprintln!("[TEAL PAM] LOGIN notification not confirmed: {err}");
+        return PamReturnCode::SESSION_ERR as c_int;
+    }
 
     PamReturnCode::SUCCESS as c_int
 }
@@ -336,7 +396,10 @@ pub unsafe extern "C" fn pam_sm_close_session(
     };
 
     // ログイン時に保存した識別情報でログアウトを通知
-    notify_teald("logout", identity, &tty, &service, None, None);
+    if let Err(err) = notify_teald("logout", identity, &tty, &service, None, None) {
+        eprintln!("[TEAL PAM] LOGOUT notification not confirmed: {err}");
+        return PamReturnCode::SESSION_ERR as c_int;
+    }
 
     PamReturnCode::SUCCESS as c_int
 }
@@ -371,4 +434,63 @@ pub unsafe extern "C" fn pam_sm_acct_mgmt(
     _av: *const *const c_char,
 ) -> c_int {
     PamReturnCode::SUCCESS as c_int
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    fn exchange_with_reply(reply: &'static [u8]) -> io::Result<()> {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut payload = Vec::new();
+            server.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, b"{}\n");
+            server.write_all(reply).unwrap();
+        });
+        let result = exchange_pam_notification(client, b"{}\n", Duration::from_secs(2));
+        worker.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn half_close_preserves_reply_direction() {
+        assert!(exchange_with_reply(b"OK\n").is_ok());
+    }
+
+    #[test]
+    fn explicit_error_is_not_success() {
+        assert!(exchange_with_reply(b"ERR\n").is_err());
+    }
+
+    #[test]
+    fn eof_and_truncated_reply_are_not_success() {
+        for reply in [b"".as_slice(), b"OK".as_slice()] {
+            assert_eq!(
+                exchange_with_reply(reply).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_reply_is_not_success() {
+        for reply in [b"NO\n".as_slice(), b"XXXX".as_slice()] {
+            assert_eq!(
+                exchange_with_reply(reply).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn missing_reply_times_out() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let err =
+            exchange_pam_notification(client, b"{}\n", Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+    }
 }

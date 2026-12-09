@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
@@ -30,6 +30,7 @@ use crate::state::app_state;
 
 const MAX_PAM_EVENT_BYTES: usize = 8 * 1024;
 const PAM_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const PAM_REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_PAM_CONNECTIONS: usize = 64;
 
 // Serialize LOGIN/LOGOUT including kernel ACK to prevent reorder in teald.
@@ -280,8 +281,8 @@ pub async fn run_pam_listener(listener: UnixListener) {
 }
 
 /// 8 KiB を超える入力や、2 秒以内に完了しない入力を拒否する。
-/// pam_teal.so は JSON と LF を送信後、接続を閉じる。
-async fn read_pam_payload(stream: UnixStream) -> io::Result<Vec<u8>> {
+/// pam_teal.so は JSON と LF を送信後、送信方向のみを閉じる。
+async fn read_pam_payload(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut limited = stream.take((MAX_PAM_EVENT_BYTES + 1) as u64);
     let mut bytes = Vec::with_capacity(256);
 
@@ -312,12 +313,30 @@ async fn read_pam_payload(stream: UnixStream) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn handle_pam_connection(stream: UnixStream) {
+async fn handle_pam_connection(mut stream: UnixStream) {
+    let result = authenticate_and_process_pam(&mut stream).await;
+    if let Err(err) = write_pam_reply(&mut stream, &result).await {
+        eprintln!("[WARN] teald-PAM: notification result not delivered: {err}");
+    }
+}
+
+async fn write_pam_reply(stream: &mut UnixStream, result: &io::Result<()>) -> io::Result<()> {
+    // Do not expose internal errors to the peer. Details stay in server logs.
+    let reply: &[u8] = if result.is_ok() { b"OK\n" } else { b"ERR\n" };
+    timeout(PAM_REPLY_WRITE_TIMEOUT, stream.write_all(reply))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PAM reply write timed out"))?
+}
+
+async fn authenticate_and_process_pam(stream: &mut UnixStream) -> io::Result<()> {
     let cred = match stream.peer_cred() {
         Ok(cred) => cred,
         Err(err) => {
             eprintln!("[WARN] teald-PAM: SO_PEERCRED failed: {err}");
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PAM peer or notification rejected",
+            ));
         }
     };
 
@@ -327,20 +346,29 @@ async fn handle_pam_connection(stream: UnixStream) {
             cred.uid(),
             cred.pid()
         );
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PAM peer or notification rejected",
+        ));
     }
 
     // Capture the peer's actual kernel audit identity before waiting for input.
     // A sender cannot substitute an arbitrary sid/loginuid in its JSON payload.
     let Some(pid) = cred.pid() else {
         eprintln!("[SECURITY] teald-PAM: root peer has no PID");
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PAM peer or notification rejected",
+        ));
     };
     let pid: i32 = match pid.try_into() {
         Ok(pid) => pid,
         Err(_) => {
             eprintln!("[SECURITY] teald-PAM: peer PID out of range");
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PAM peer or notification rejected",
+            ));
         }
     };
     let peer = match read_pam_peer_audit_identity(pid) {
@@ -349,7 +377,10 @@ async fn handle_pam_connection(stream: UnixStream) {
             eprintln!(
                 "[SECURITY] teald-PAM: cannot establish peer audit identity pid={pid}: {err}"
             );
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PAM peer or notification rejected",
+            ));
         }
     };
 
@@ -357,7 +388,10 @@ async fn handle_pam_connection(stream: UnixStream) {
         Ok(exe) => exe,
         Err(err) => {
             eprintln!("[SECURITY] teald-PAM: cannot establish peer executable pid={pid}: {err}");
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PAM peer or notification rejected",
+            ));
         }
     };
 
@@ -365,7 +399,10 @@ async fn handle_pam_connection(stream: UnixStream) {
         Ok(bytes) => bytes,
         Err(err) => {
             eprintln!("[WARN] teald-PAM: invalid notification stream: {err}");
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PAM peer or notification rejected",
+            ));
         }
     };
 
@@ -373,11 +410,17 @@ async fn handle_pam_connection(stream: UnixStream) {
         Ok(event) => {
             if let Err(err) = verify_pam_event_peer(&event, peer) {
                 eprintln!("[SECURITY] teald-PAM: rejecting forged notification: {err}");
-                return;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PAM peer or notification rejected",
+                ));
             }
             if let Err(err) = verify_pam_service(&event, &exe) {
                 eprintln!("[SECURITY] teald-PAM: rejecting login source pid={pid}: {err}");
-                return;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PAM peer or notification rejected",
+                ));
             }
             eprintln!(
                 "[TEAL-AUDIT] PAM_PEER action={} peer_pid={} sid={:?} loginuid={:?} service={:?}",
@@ -387,7 +430,7 @@ async fn handle_pam_connection(stream: UnixStream) {
                 event.loginuid,
                 event.pam_service
             );
-            process_pam_event(event).await;
+            process_pam_event(event).await
         }
         Err(err) => {
             // 受信した本文そのものはログへ出さない。
@@ -395,41 +438,57 @@ async fn handle_pam_connection(stream: UnixStream) {
                 "[WARN] teald-PAM: invalid notification JSON ({} bytes): {err}",
                 bytes.len()
             );
+            Err(io::Error::new(io::ErrorKind::InvalidData, err))
         }
     }
 }
 
 /// Publish LOGIN after kernel ACK; revoke local LOGOUT before kernel DEL.
 /// SESSION_LOGOUT removes the session, not any issued tickets.
-async fn process_pam_event(event: PamLoginNotification) {
+async fn process_pam_event(event: PamLoginNotification) -> io::Result<()> {
     let _guard = PAM_EVENT_LOCK.lock().await;
 
     let Some(sid) = event.audit_session_id.filter(|&v| v != u32::MAX) else {
         eprintln!("[WARN] teald-PAM: invalid audit session ID");
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PAM session update rejected",
+        ));
     };
     let Some(loginuid) = event.loginuid.filter(|&v| v != u32::MAX) else {
         eprintln!("[WARN] teald-PAM: invalid loginuid sid={sid}");
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PAM session update rejected",
+        ));
     };
     if event.uid != loginuid {
         eprintln!(
             "[SECURITY] teald-PAM: uid/loginuid mismatch sid={sid} uid={} auid={loginuid}",
             event.uid
         );
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PAM session update rejected",
+        ));
     }
     let add = match event.action.as_str() {
         "login" => true,
         "logout" => false,
         _ => {
             eprintln!("[WARN] teald-PAM: unknown notification action");
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PAM session update rejected",
+            ));
         }
     };
 
     if !is_supported_login_service(&event.pam_service) {
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PAM session update rejected",
+        ));
     }
 
     let candidate = if add {
@@ -437,7 +496,10 @@ async fn process_pam_event(event: PamLoginNotification) {
             Ok(session) => Some(session),
             Err(err) => {
                 eprintln!("[SECURITY] teald-PAM: rejecting login sid={sid}: {err}");
-                return;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PAM session update rejected",
+                ));
             }
         }
     } else {
@@ -454,12 +516,20 @@ async fn process_pam_event(event: PamLoginNotification) {
             (Some(existing), Some(next)) => {
                 if !same_login(existing, next) {
                     eprintln!("[SECURITY] teald-PAM: conflicting login sid={sid}");
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "conflicting login",
+                    ));
                 }
-                return;
+                // Existing registration was published only after a kernel ADD ACK.
+                return Ok(());
             }
             (Some(existing), None) if !owns_logout(existing, &event) => {
                 eprintln!("[SECURITY] teald-PAM: conflicting logout sid={sid}");
-                return;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PAM session update rejected",
+                ));
             }
             (Some(_), None) => {
                 sessions.remove(&sid);
@@ -473,7 +543,10 @@ async fn process_pam_event(event: PamLoginNotification) {
 
     let Some(writer) = pam_netlink_writer() else {
         eprintln!("[ERROR] teald-PAM: Netlink TX writer is not initialized; sid={sid}");
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "PAM Netlink writer unavailable",
+        ));
     };
     // Kernel DEL is idempotent. Never restore local authentication on failure.
     let mut last_error = None;
@@ -491,7 +564,7 @@ async fn process_pam_event(event: PamLoginNotification) {
             "[CRITICAL] teald-PAM: kernel PAM session {} failed: sid={} loginuid={} error={}. Kernel and user login state may differ; inspect kernel logs.",
             if add { "registration" } else { "unregistration" }, sid, loginuid, err,
         );
-        return;
+        return Err(io::Error::new(io::ErrorKind::Other, err.to_string()));
     }
 
     if let Some(session) = candidate {
@@ -512,12 +585,12 @@ async fn process_pam_event(event: PamLoginNotification) {
             sid, loginuid, event.session_tty, event.pam_service
         );
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn pam_peer_audit_identity_must_match_notification() {
@@ -555,7 +628,7 @@ mod tests {
 
     #[tokio::test]
     async fn payload_rejects_oversize() {
-        let (server, mut client) = UnixStream::pair().unwrap();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
         let writer = tokio::spawn(async move {
             client
                 .write_all(&vec![b'x'; MAX_PAM_EVENT_BYTES + 1])
@@ -563,21 +636,43 @@ mod tests {
                 .unwrap();
         });
 
-        let err = read_pam_payload(server).await.unwrap_err();
+        let err = read_pam_payload(&mut server).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         writer.await.unwrap();
     }
 
     #[tokio::test]
     async fn payload_accepts_valid_size() {
-        let (server, mut client) = UnixStream::pair().unwrap();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
         let writer = tokio::spawn(async move {
             client.write_all(b"{}\n").await.unwrap();
         });
 
-        let bytes = read_pam_payload(server).await.unwrap();
+        let bytes = read_pam_payload(&mut server).await.unwrap();
         assert_eq!(bytes, b"{}\n");
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn half_close_allows_processing_reply() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(b"{}\n").await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(read_pam_payload(&mut server).await.unwrap(), b"{}\n");
+        write_pam_reply(&mut server, &Ok(())).await.unwrap();
+        let mut reply = [0u8; 3];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"OK\n");
+    }
+
+    #[tokio::test]
+    async fn processing_error_returns_err_reply() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let result = Err(io::Error::new(io::ErrorKind::Other, "internal failure"));
+        write_pam_reply(&mut server, &result).await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ERR\n");
     }
 
     fn event(service: &str, ip: Option<&str>) -> PamLoginNotification {
