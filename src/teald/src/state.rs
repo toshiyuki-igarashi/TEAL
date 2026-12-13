@@ -21,7 +21,8 @@ pub fn app_state() -> &'static Arc<Mutex<AppState>> {
 }
 
 /// state の初期化
-pub async fn init_state() {
+pub async fn init_state() -> std::io::Result<()> {
+    let session_watches = crate::types::SessionWatchRegistry::from_process_limit()?;
     set_app_state(Arc::new(Mutex::new(AppState {
         fast: FastState {
             drafts: HashMap::new(),
@@ -32,11 +33,13 @@ pub async fn init_state() {
             registered_keys: HashMap::new(),
             pending_ctl: None,
             active_login_sessions: HashMap::new(),
+            session_watches,
         },
         dev: TealDeviceState {
             dev_teal_path: String::from("netlink:teal_ctrl"),
             device_file: None,
         },
         is_flushed: false,
-    })))
+    })));
+    Ok(())
 }

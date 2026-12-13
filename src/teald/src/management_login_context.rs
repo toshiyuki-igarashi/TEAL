@@ -21,12 +21,14 @@ pub enum ManagementLoginError {
     SessionNotRegistered,
     LoginContextRejected,
     EpochChanged,
+    SessionGenerationChanged,
 }
 
 #[derive(Debug)]
 pub struct ManagementLoginContext {
     pub identity: PeerIdentity,
     pub epoch: u32,
+    pub session_generation: Option<u64>,
 }
 
 /// Evaluate management-specific login requirements
@@ -35,13 +37,16 @@ fn validate_login_context(
     identity: &PeerIdentity,
     state: &AppState,
     bundle: &CompiledBundle,
-) -> Result<(), ManagementLoginError> {
+) -> Result<Option<u64>, ManagementLoginError> {
     if identity.uid != identity.loginuid {
         return Err(ManagementLoginError::LoginUidMismatch);
     }
 
-    let session = state
-        .check_registered_session(Some(identity.audit_session_id), Some(identity.loginuid))
+    let (session, generation) = state
+        .check_registered_session_with_generation(
+            Some(identity.audit_session_id),
+            Some(identity.loginuid),
+        )
         .ok_or(ManagementLoginError::SessionNotRegistered)?;
 
     let matcher = LoginContextMatcher {
@@ -61,7 +66,7 @@ fn validate_login_context(
         return Err(ManagementLoginError::LoginContextRejected);
     }
 
-    Ok(())
+    Ok(generation)
 }
 
 /// Validate the connected peer against the current
@@ -76,7 +81,7 @@ pub async fn authorize_management_login(
         .read_identity()
         .map_err(|_| ManagementLoginError::PeerIdentityUnavailable)?;
 
-    validate_login_context(&identity, &state, &snapshot.bundle)?;
+    let session_generation = validate_login_context(&identity, &state, &snapshot.bundle)?;
 
     if policy_snapshot().epoch != snapshot.epoch {
         return Err(ManagementLoginError::EpochChanged);
@@ -85,6 +90,7 @@ pub async fn authorize_management_login(
     Ok(ManagementLoginContext {
         identity,
         epoch: snapshot.epoch,
+        session_generation,
     })
 }
 
@@ -155,7 +161,10 @@ fn revalidate_context(
     if identity != context.identity {
         return Err(ManagementLoginError::PeerIdentityChanged);
     }
-    validate_login_context(&identity, state, bundle)?;
+    let generation = validate_login_context(&identity, state, bundle)?;
+    if generation != context.session_generation {
+        return Err(ManagementLoginError::SessionGenerationChanged);
+    }
     if current_epoch() != context.epoch {
         return Err(ManagementLoginError::EpochChanged);
     }
@@ -201,8 +210,24 @@ mod tests {
         }
     }
 
+    fn add_watch(st: &mut AppState, sid: u32, uid: u32) -> u64 {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let peer = PeerProcess::from_socket(&a).unwrap();
+        st.slow
+            .session_watches
+            .insert(
+                sid,
+                uid,
+                std::process::id() as i32,
+                std::sync::Arc::new(peer.lifetime_handle().unwrap()),
+            )
+            .unwrap()
+    }
+
     fn state(session: RegisteredSession) -> AppState {
-        AppState {
+        let uid = session.uid;
+        let monitored = matches!(session.pam_service.as_str(), "sshd" | "login");
+        let mut st = AppState {
             fast: FastState {
                 drafts: HashMap::new(),
                 approved: HashMap::new(),
@@ -212,13 +237,18 @@ mod tests {
                 registered_keys: HashMap::new(),
                 pending_ctl: None,
                 active_login_sessions: HashMap::from([(SID, session)]),
+                session_watches: crate::types::SessionWatchRegistry::from_process_limit().unwrap(),
             },
             dev: TealDeviceState {
                 dev_teal_path: "netlink:teal_ctrl".into(),
                 device_file: None,
             },
             is_flushed: false,
+        };
+        if monitored {
+            add_watch(&mut st, SID, uid);
         }
+        st
     }
 
     fn bundle(system_type: SystemType) -> CompiledBundle {
@@ -243,20 +273,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registered_ssh_with_tty() {
+    #[tokio::test]
+    async fn registered_ssh_with_tty() {
         assert_eq!(
             validate_login_context(
                 &identity(),
                 &state(ssh_session()),
                 &bundle(SystemType::Server)
             ),
-            Ok(())
+            Ok(Some(1))
         );
     }
 
-    #[test]
-    fn ssh_without_tty() {
+    #[tokio::test]
+    async fn ssh_without_tty() {
         let mut peer = identity();
         peer.tty_nr = 0;
         peer.session_tty.clear();
@@ -268,8 +298,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registered_console() {
+    #[tokio::test]
+    async fn registered_console() {
         let mut peer = identity();
         peer.tty_nr = 1027;
         peer.session_tty = "tty3".into();
@@ -279,12 +309,12 @@ mod tests {
         session.session_tty = "tty3".into();
         assert_eq!(
             validate_login_context(&peer, &state(session), &bundle(SystemType::Server)),
-            Ok(())
+            Ok(Some(1))
         );
     }
 
-    #[test]
-    fn unregistered_session() {
+    #[tokio::test]
+    async fn unregistered_session() {
         let mut peer = identity();
         peer.audit_session_id = SID + 1;
         assert_eq!(
@@ -293,8 +323,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn peer_uid_mismatch() {
+    #[tokio::test]
+    async fn peer_uid_mismatch() {
         let mut peer = identity();
         for uid in [0, UID + 1] {
             peer.uid = uid;
@@ -305,8 +335,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registered_uid_mismatch() {
+    #[tokio::test]
+    async fn registered_uid_mismatch() {
         let mut session = ssh_session();
         session.uid = UID + 1;
         assert_eq!(
@@ -315,8 +345,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unset_audit_identity() {
+    #[tokio::test]
+    async fn unset_audit_identity() {
         let mut peer = identity();
         let mut st = state(ssh_session());
         let b = bundle(SystemType::Server);
@@ -344,20 +374,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn allowed_ssh_cidr() {
+    #[tokio::test]
+    async fn allowed_ssh_cidr() {
         let mut b = bundle(SystemType::Server);
         b.roles
             .allowed_ssh_networks
             .insert(UID, vec!["192.0.2.0/24".parse().unwrap()]);
         assert_eq!(
             validate_login_context(&identity(), &state(ssh_session()), &b),
-            Ok(())
+            Ok(Some(1))
         );
     }
 
-    #[test]
-    fn rejected_ssh_cidr() {
+    #[tokio::test]
+    async fn rejected_ssh_cidr() {
         let mut b = bundle(SystemType::Server);
         b.roles
             .allowed_ssh_networks
@@ -373,8 +403,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalid_ssh_source() {
+    #[tokio::test]
+    async fn invalid_ssh_source() {
         for source in [None, Some("invalid-ip".into())] {
             let mut session = ssh_session();
             session.source_ip = source;
@@ -397,8 +427,8 @@ mod tests {
         (peer, state(session))
     }
 
-    #[test]
-    fn server_rejects_gui_without_tty() {
+    #[tokio::test]
+    async fn server_rejects_gui_without_tty() {
         let (peer, st) = gui();
         assert_eq!(
             validate_login_context(&peer, &st, &bundle(SystemType::Server)),
@@ -406,21 +436,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn workstation_accepts_registered_gui_without_tty() {
+    #[tokio::test]
+    async fn workstation_accepts_registered_gui_without_tty() {
         let (peer, st) = gui();
         assert_eq!(
             validate_login_context(&peer, &st, &bundle(SystemType::Workstation)),
-            Ok(())
+            Ok(None)
         );
     }
 
-    #[test]
-    fn logout_revokes_session() {
+    #[tokio::test]
+    async fn logout_revokes_session() {
         let peer = identity();
         let mut st = state(ssh_session());
         let b = bundle(SystemType::Server);
-        assert_eq!(validate_login_context(&peer, &st, &b), Ok(()));
+        assert_eq!(validate_login_context(&peer, &st, &b), Ok(Some(1)));
         st.slow.active_login_sessions.remove(&SID);
         assert_eq!(
             validate_login_context(&peer, &st, &b),
@@ -434,11 +464,12 @@ mod tests {
         ManagementLoginContext {
             identity: identity(),
             epoch: REVALIDATION_EPOCH,
+            session_generation: Some(1),
         }
     }
 
-    #[test]
-    fn revalidation_unchanged_identity() {
+    #[tokio::test]
+    async fn revalidation_unchanged_identity() {
         assert_eq!(
             revalidate_context(
                 &context(),
@@ -452,8 +483,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn revalidation_identity_unavailable() {
+    #[tokio::test]
+    async fn revalidation_identity_unavailable() {
         assert_eq!(
             revalidate_context(
                 &context(),
@@ -470,8 +501,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn revalidation_tty_changed() {
+    #[tokio::test]
+    async fn revalidation_tty_changed() {
         let mut changed = identity();
         changed.tty_nr = 0;
         changed.session_tty.clear();
@@ -488,8 +519,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn revalidation_session_revoked() {
+    #[tokio::test]
+    async fn revalidation_session_revoked() {
         let mut st = state(ssh_session());
         st.slow.active_login_sessions.remove(&SID);
         assert_eq!(
@@ -505,8 +536,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn revalidation_epoch_changed_before_read() {
+    #[tokio::test]
+    async fn revalidation_epoch_changed_before_read() {
         assert_eq!(
             revalidate_context(
                 &context(),
@@ -520,8 +551,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn revalidation_epoch_changed_during_read() {
+    #[tokio::test]
+    async fn revalidation_epoch_changed_during_read() {
         assert_eq!(
             revalidate_context(
                 &context(),
@@ -537,9 +568,9 @@ mod tests {
 
     // Real peer test: requires a PAM login with audit identity, a controlling
     // terminal, SO_PEERPIDFD, and Python 3. The child is not a privileged process.
-    #[test]
+    #[tokio::test]
     #[ignore = "requires interactive PAM login, Linux SO_PEERPIDFD and python3"]
-    fn revalidation_live_peer_lifecycle() {
+    async fn revalidation_live_peer_lifecycle() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use std::process::{Child, Command};
@@ -608,6 +639,11 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         session.uid = initial.uid;
         session.session_tty = initial.session_tty.clone();
         let mut st = state(session.clone());
+        st.slow
+            .session_watches
+            .remove_if_matches(SID, session.uid, 1)
+            .unwrap();
+        let session_generation = Some(add_watch(&mut st, initial.audit_session_id, session.uid));
         st.slow.active_login_sessions.clear();
         st.slow
             .active_login_sessions
@@ -616,6 +652,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         let ctx = ManagementLoginContext {
             identity: initial,
             epoch: REVALIDATION_EPOCH,
+            session_generation,
         };
         let revalidate = || {
             revalidate_context(
@@ -649,5 +686,126 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             revalidate(),
             Err(ManagementLoginError::PeerIdentityUnavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn c5c_missing_mismatched_and_unpublished_watch_rejected() {
+        let mut st = state(ssh_session());
+        let b = bundle(SystemType::Server);
+        assert_eq!(validate_login_context(&identity(), &st, &b), Ok(Some(1)));
+        st.slow
+            .session_watches
+            .remove_if_matches(SID, UID, 1)
+            .unwrap();
+        assert_eq!(
+            validate_login_context(&identity(), &st, &b),
+            Err(ManagementLoginError::SessionNotRegistered)
+        );
+        let wrong = add_watch(&mut st, SID, UID + 1);
+        assert!(st.check_registered_session(Some(SID), Some(UID)).is_none());
+        st.slow
+            .session_watches
+            .remove_if_matches(SID, UID + 1, wrong)
+            .unwrap();
+        add_watch(&mut st, SID, UID);
+        st.slow.active_login_sessions.remove(&SID);
+        assert!(st.check_registered_session(Some(SID), Some(UID)).is_none());
+    }
+
+    #[tokio::test]
+    async fn c5c_replacement_generation_rejected() {
+        let mut st = state(ssh_session());
+        let b = bundle(SystemType::Server);
+        let ctx = context();
+        let revalidate = |st: &AppState| {
+            revalidate_context(
+                &ctx,
+                st,
+                &b,
+                REVALIDATION_EPOCH,
+                || Ok(identity()),
+                || REVALIDATION_EPOCH,
+            )
+        };
+        assert_eq!(revalidate(&st), Ok(()));
+        st.slow
+            .session_watches
+            .remove_if_matches(SID, UID, 1)
+            .unwrap();
+        assert_eq!(add_watch(&mut st, SID, UID), 2);
+        assert_eq!(validate_login_context(&identity(), &st, &b), Ok(Some(2)));
+        assert_eq!(
+            revalidate(&st),
+            Err(ManagementLoginError::SessionGenerationChanged)
+        );
+    }
+
+    #[tokio::test]
+    async fn c5c_unknown_service_rejected() {
+        let mut session = ssh_session();
+        session.pam_service = "unknown".into();
+        let st = state(session);
+        assert!(st.check_registered_session(Some(SID), Some(UID)).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, valid audit login, Linux SO_PEERPIDFD and python3; run alone"]
+    async fn pam_live_c5c_dead_watch_rejected_before_removal() {
+        use crate::peer_identity::pam_test_support::TestPeer;
+        let (mut child, stream, peer) = TestPeer::connect();
+        let actual = peer.read_pam_identity().unwrap();
+        let mut st = state(ssh_session());
+        st.slow
+            .session_watches
+            .remove_if_matches(SID, UID, 1)
+            .unwrap();
+        let generation = st
+            .slow
+            .session_watches
+            .insert(
+                SID,
+                UID,
+                actual.pid,
+                std::sync::Arc::new(peer.lifetime_handle().unwrap()),
+            )
+            .unwrap();
+        let other_sid = SID + 1;
+        st.slow
+            .active_login_sessions
+            .insert(other_sid, ssh_session());
+        add_watch(&mut st, other_sid, UID);
+        let b = bundle(SystemType::Server);
+        let ctx = ManagementLoginContext {
+            session_generation: Some(generation),
+            ..context()
+        };
+        let revalidate = |st: &AppState| {
+            revalidate_context(
+                &ctx,
+                st,
+                &b,
+                REVALIDATION_EPOCH,
+                || Ok(identity()),
+                || REVALIDATION_EPOCH,
+            )
+        };
+        assert_eq!(revalidate(&st), Ok(()));
+        drop(stream);
+        child.finish();
+        // No watcher task runs in this test: both entries deliberately remain.
+        assert!(st.slow.active_login_sessions.contains_key(&SID));
+        assert!(st.slow.session_watches.get(SID).is_some());
+        assert!(st.check_registered_session(Some(SID), Some(UID)).is_none());
+        assert_eq!(
+            validate_login_context(&identity(), &st, &b),
+            Err(ManagementLoginError::SessionNotRegistered)
+        );
+        assert_eq!(
+            revalidate(&st),
+            Err(ManagementLoginError::SessionNotRegistered)
+        );
+        assert!(st
+            .check_registered_session(Some(other_sid), Some(UID))
+            .is_some());
     }
 }

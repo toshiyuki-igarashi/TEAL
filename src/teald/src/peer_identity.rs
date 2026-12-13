@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use tokio::io::unix::AsyncFd;
 
 // Linux asm-generic/socket.h; verified on the target x86_64 6.8.12 kernel.
 const SO_PEERPIDFD: libc::c_int = 77;
@@ -61,6 +62,28 @@ pub struct PeerProcess {
     proc_dir: File,
 }
 
+/// A socket-derived process lifetime handle. Owns only a duplicate pidfd,
+/// not the proc directory. It does not grant or revoke session authorization.
+#[derive(Debug)]
+pub(crate) struct PeerLifetime {
+    pidfd: AsyncFd<OwnedFd>,
+}
+
+impl PeerLifetime {
+    /// Fail closed if the original process has exited or polling fails.
+    pub(crate) fn ensure_alive(&self) -> io::Result<()> {
+        ensure_alive(self.pidfd.get_ref())
+    }
+
+    /// Linux pidfds become readable when the process exits. Readiness is
+    /// terminal: do not read the fd or clear the readiness indication.
+    /// An I/O error must also be treated as loss of liveness by the caller.
+    pub(crate) async fn wait_for_exit(&self) -> io::Result<()> {
+        let _ready = self.pidfd.readable().await?;
+        Ok(())
+    }
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -104,6 +127,19 @@ impl PeerProcess {
 
     pub(crate) fn connection_uid(&self) -> u32 {
         self.uid
+    }
+
+    /// Must be called in a Tokio runtime with I/O enabled, after peer
+    /// authentication. Duplicating the existing pidfd preserves identity
+    /// even if the numeric PID is later reused. No procfs lookup is needed.
+    pub(crate) fn lifetime_handle(&self) -> io::Result<PeerLifetime> {
+        ensure_alive(&self.pidfd)?;
+        let pidfd = self.pidfd.try_clone()?;
+        let handle = PeerLifetime {
+            pidfd: AsyncFd::new(pidfd)?,
+        };
+        handle.ensure_alive()?;
+        Ok(handle)
     }
 
     /// Keep PAM-specific credential checks separate from management checks.
@@ -475,6 +511,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn lifetime_handle_owns_independent_cloexec_pidfd() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let peer = PeerProcess::from_socket(&a).unwrap();
+        let handle = peer.lifetime_handle().unwrap();
+        let fd = handle.pidfd.get_ref().as_raw_fd();
+        assert_ne!(fd, peer.pidfd.as_raw_fd());
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        drop(peer);
+        drop(a);
+        drop(b);
+        handle.ensure_alive().unwrap();
+        // A live process must not produce a terminal readiness event.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), handle.wait_for_exit(),)
+                .await
+                .is_err()
+        );
+        handle.ensure_alive().unwrap();
+    }
+
     // Run explicitly from a real PAM login on the target VM, not CI.
     #[test]
     #[ignore = "requires a valid audit login session and interactive TTY"]
@@ -558,6 +616,40 @@ pub(crate) mod pam_test_support {
                 let _ = self.child.wait();
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, valid audit login, Linux SO_PEERPIDFD and python3; run alone"]
+    async fn pam_live_lifetime_handle_exit_and_release() {
+        let (mut child, stream, peer) = TestPeer::connect();
+        peer.read_pam_identity().unwrap();
+        let handle = peer.lifetime_handle().unwrap();
+        let fd = handle.pidfd.get_ref().as_raw_fd();
+        handle.ensure_alive().unwrap();
+        // Poll once while the process is alive, then cancel this wait.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), handle.wait_for_exit())
+                .await
+                .is_err()
+        );
+        drop(stream);
+        child.finish();
+        assert!(peer.lifetime_handle().is_err());
+        drop(peer);
+        // The duplicate survives the original PeerProcess and detects exit.
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_exit())
+            .await
+            .expect("pidfd exit notification timed out")
+            .unwrap();
+        assert!(handle.ensure_alive().is_err());
+        // Terminal readiness remains observable by subsequent waiters.
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_exit())
+            .await
+            .expect("terminal pidfd readiness lost")
+            .unwrap();
+        drop(handle);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
     }
 
     #[test]

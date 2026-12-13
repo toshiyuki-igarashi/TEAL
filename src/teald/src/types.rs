@@ -189,6 +189,17 @@ impl AppState {
         audit_session_id: Option<u32>,
         loginuid: Option<u32>,
     ) -> Option<RegisteredSession> {
+        self.check_registered_session_with_generation(audit_session_id, loginuid)
+            .map(|(session, _)| session)
+    }
+
+    /// Return the verified session and its daemon-local watch generation together.
+    /// The caller holds AppState; no other lock or asynchronous wait is needed.
+    pub(crate) fn check_registered_session_with_generation(
+        &self,
+        audit_session_id: Option<u32>,
+        loginuid: Option<u32>,
+    ) -> Option<(RegisteredSession, Option<u64>)> {
         // 未設定のAudit情報は認証済みセッションとして扱わない
         let sid = audit_session_id.filter(|&v| v != u32::MAX)?;
         let auid = loginuid.filter(|&v| v != u32::MAX)?;
@@ -206,7 +217,21 @@ impl AppState {
             return None;
         }
 
-        Some(session.clone())
+        let generation = match session.pam_service.as_str() {
+            "sshd" | "login" => {
+                let watch = self.slow.session_watches.get(sid)?;
+                if watch.loginuid != auid {
+                    return None;
+                }
+                watch.lifetime.ensure_alive().ok()?;
+                Some(watch.generation)
+            }
+            // Temporary compatibility until LightDM peer lifetime is validated.
+            "lightdm" => None,
+            _ => return None,
+        };
+
+        Some((session.clone(), generation))
     }
 }
 
@@ -267,6 +292,270 @@ pub struct SlowState {
 
     // PAMから通知されたアクティブなログインセッション
     pub active_login_sessions: HashMap<u32, RegisteredSession>,
+    pub(crate) session_watches: SessionWatchRegistry,
+}
+
+// Session watches are daemon-local and independent of the policy epoch.
+// The caller will serialize registry and session mutations with AppState.
+const MAX_SESSION_WATCHES: usize = 65_536;
+const RESERVED_SESSION_FDS: usize = 512;
+
+#[derive(Debug)]
+pub(crate) struct SessionWatch {
+    pub(crate) generation: u64,
+    pub(crate) peer_pid: i32,
+    pub(crate) loginuid: u32,
+    pub(crate) lifetime: std::sync::Arc<crate::peer_identity::PeerLifetime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionWatchError {
+    InvalidIdentity,
+    DuplicateSid,
+    CapacityExceeded,
+    GenerationExhausted,
+    PeerUnavailable,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionWatchRegistry {
+    watches: HashMap<u32, SessionWatch>,
+    capacity: usize,
+    last_generation: u64,
+}
+
+impl SessionWatchRegistry {
+    fn capacity_for_limit(soft_limit: libc::rlim_t) -> usize {
+        let limit = usize::try_from(soft_limit).unwrap_or(usize::MAX);
+        limit
+            .saturating_sub(RESERVED_SESSION_FDS)
+            .min(MAX_SESSION_WATCHES)
+    }
+
+    pub(crate) fn from_process_limit() -> std::io::Result<Self> {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes the output on success.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let limit = unsafe { limit.assume_init() };
+        Ok(Self::new(Self::capacity_for_limit(limit.rlim_cur)))
+    }
+
+    fn new(capacity: usize) -> Self {
+        Self {
+            watches: HashMap::new(),
+            capacity: capacity.min(MAX_SESSION_WATCHES),
+            last_generation: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_capacity(capacity: usize) -> Self {
+        Self::new(capacity)
+    }
+
+    pub(crate) fn get(&self, sid: u32) -> Option<&SessionWatch> {
+        self.watches.get(&sid)
+    }
+
+    // The handle must originate from the authenticated LOGIN peer. This
+    // registry is not an authentication mechanism and does not publish a session.
+    pub(crate) fn insert(
+        &mut self,
+        sid: u32,
+        loginuid: u32,
+        peer_pid: i32,
+        lifetime: std::sync::Arc<crate::peer_identity::PeerLifetime>,
+    ) -> Result<u64, SessionWatchError> {
+        if sid == u32::MAX || loginuid == u32::MAX || peer_pid <= 0 {
+            return Err(SessionWatchError::InvalidIdentity);
+        }
+        if self.watches.contains_key(&sid) {
+            return Err(SessionWatchError::DuplicateSid);
+        }
+        if self.watches.len() >= self.capacity {
+            return Err(SessionWatchError::CapacityExceeded);
+        }
+        let generation = self
+            .last_generation
+            .checked_add(1)
+            .ok_or(SessionWatchError::GenerationExhausted)?;
+        lifetime
+            .ensure_alive()
+            .map_err(|_| SessionWatchError::PeerUnavailable)?;
+        self.watches.insert(
+            sid,
+            SessionWatch {
+                generation,
+                peer_pid,
+                loginuid,
+                lifetime,
+            },
+        );
+        self.last_generation = generation;
+        Ok(generation)
+    }
+
+    // A delayed exit notification must never remove a replacement watch.
+    pub(crate) fn remove_if_matches(
+        &mut self,
+        sid: u32,
+        loginuid: u32,
+        generation: u64,
+    ) -> Option<SessionWatch> {
+        let watch = self.watches.get(&sid)?;
+        if watch.loginuid != loginuid || watch.generation != generation {
+            return None;
+        }
+        self.watches.remove(&sid)
+    }
+}
+
+#[cfg(test)]
+mod session_watch_registry_tests {
+    use super::*;
+    use crate::peer_identity::{PeerLifetime, PeerProcess};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    fn lifetime() -> Arc<PeerLifetime> {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let peer = PeerProcess::from_socket(&a).unwrap();
+        Arc::new(peer.lifetime_handle().unwrap())
+    }
+
+    #[test]
+    fn capacity_reserves_fds_and_caps_unlimited() {
+        for (limit, expected) in [
+            (0, 0),
+            (511, 0),
+            (512, 0),
+            (513, 1),
+            (1024, 512),
+            (4096, 3584),
+            (131072, 65536),
+            (libc::RLIM_INFINITY, 65536),
+        ] {
+            assert_eq!(SessionWatchRegistry::capacity_for_limit(limit), expected);
+        }
+        let registry = SessionWatchRegistry::from_process_limit().unwrap();
+        assert!(registry.capacity <= MAX_SESSION_WATCHES);
+    }
+
+    #[tokio::test]
+    async fn insert_and_conditional_remove() {
+        let mut registry = SessionWatchRegistry::new(2);
+        let handle = lifetime();
+        let generation = registry.insert(10, 1001, 42, handle.clone()).unwrap();
+        assert_eq!(generation, 1);
+        let watch = registry.get(10).unwrap();
+        assert_eq!(
+            (watch.generation, watch.loginuid, watch.peer_pid),
+            (1, 1001, 42)
+        );
+        assert!(Arc::ptr_eq(&watch.lifetime, &handle));
+        assert!(registry.remove_if_matches(10, 1000, generation).is_none());
+        assert!(registry
+            .remove_if_matches(10, 1001, generation + 1)
+            .is_none());
+        assert!(registry.remove_if_matches(11, 1001, generation).is_none());
+        assert!(registry.get(10).is_some());
+        let removed = registry.remove_if_matches(10, 1001, generation).unwrap();
+        assert!(registry.get(10).is_none());
+        assert!(registry.remove_if_matches(10, 1001, generation).is_none());
+        drop(removed);
+        assert_eq!(Arc::strong_count(&handle), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_capacity_fail_without_mutation() {
+        let mut registry = SessionWatchRegistry::new(1);
+        let handle = lifetime();
+        assert_eq!(registry.insert(10, 1001, 42, handle.clone()), Ok(1));
+        assert_eq!(
+            registry.insert(10, 1000, 43, handle.clone()),
+            Err(SessionWatchError::DuplicateSid)
+        );
+        assert_eq!(
+            registry.insert(11, 1001, 42, handle.clone()),
+            Err(SessionWatchError::CapacityExceeded)
+        );
+        assert_eq!(registry.last_generation, 1);
+        assert_eq!(registry.watches.len(), 1);
+        assert_eq!(registry.get(10).unwrap().loginuid, 1001);
+        assert_eq!(Arc::strong_count(&handle), 2);
+        drop(registry.remove_if_matches(10, 1001, 1));
+        assert_eq!(registry.insert(11, 1001, 42, handle), Ok(2));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cannot_remove_replacement() {
+        let mut registry = SessionWatchRegistry::new(1);
+        let handle = lifetime();
+        let old = registry.insert(10, 1001, 42, handle.clone()).unwrap();
+        drop(registry.remove_if_matches(10, 1001, old));
+        let new = registry.insert(10, 1001, 42, handle).unwrap();
+        assert!(new > old);
+        assert!(registry.remove_if_matches(10, 1001, old).is_none());
+        assert_eq!(registry.get(10).unwrap().generation, new);
+    }
+
+    #[tokio::test]
+    async fn invalid_identity_and_zero_capacity() {
+        let handle = lifetime();
+        let mut registry = SessionWatchRegistry::new(1);
+        for (sid, uid, pid) in [
+            (u32::MAX, 1001, 42),
+            (10, u32::MAX, 42),
+            (10, 1001, 0),
+            (10, 1001, -1),
+        ] {
+            assert_eq!(
+                registry.insert(sid, uid, pid, handle.clone()),
+                Err(SessionWatchError::InvalidIdentity)
+            );
+        }
+        assert_eq!(registry.last_generation, 0);
+        assert!(registry.watches.is_empty());
+        let mut zero = SessionWatchRegistry::new(0);
+        assert_eq!(
+            zero.insert(10, 1001, 42, handle.clone()),
+            Err(SessionWatchError::CapacityExceeded)
+        );
+        assert_eq!(Arc::strong_count(&handle), 1);
+    }
+
+    #[tokio::test]
+    async fn generation_exhaustion_does_not_wrap() {
+        let mut registry = SessionWatchRegistry::new(2);
+        let handle = lifetime();
+        registry.last_generation = u64::MAX - 1;
+        assert_eq!(registry.insert(10, 1001, 42, handle.clone()), Ok(u64::MAX));
+        assert_eq!(
+            registry.insert(11, 1001, 42, handle.clone()),
+            Err(SessionWatchError::GenerationExhausted)
+        );
+        drop(registry.remove_if_matches(10, 1001, u64::MAX));
+        assert_eq!(
+            registry.insert(10, 1001, 42, handle.clone()),
+            Err(SessionWatchError::GenerationExhausted)
+        );
+        assert_eq!(registry.last_generation, u64::MAX);
+        assert!(registry.watches.is_empty());
+        assert_eq!(Arc::strong_count(&handle), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_registry_releases_handle_ownership() {
+        let mut registry = SessionWatchRegistry::new(1);
+        let handle = lifetime();
+        let weak = Arc::downgrade(&handle);
+        registry.insert(10, 1001, 42, handle).unwrap();
+        assert!(weak.upgrade().is_some());
+        drop(registry);
+        assert!(weak.upgrade().is_none());
+    }
 }
 
 #[derive(Debug)]

@@ -3612,6 +3612,7 @@ mod management_login_state_invariance_tests {
                     timeout_minutes: 30,
                 }),
                 active_login_sessions: HashMap::new(),
+                session_watches: crate::types::SessionWatchRegistry::from_process_limit().unwrap(),
             },
             dev: TealDeviceState {
                 dev_teal_path: "test".into(),

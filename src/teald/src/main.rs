@@ -26,7 +26,7 @@ use teald::netlink::{
     compile_guard_manifest, get_netlink_socket_metrics, init_socket, kernel_next_epoch,
     kernel_runtime_mode, NlWriter, TealNetlinkMessage,
 };
-use teald::pam_server::{init_pam_socket, run_pam_listener};
+use teald::pam_server::{init_pam_socket, run_pam_listener, PamListener};
 use teald::ticket::preload_silent_directory_tickets;
 use teald::types::{set_daemon_mode, DaemonMode, InternalEvent};
 
@@ -131,7 +131,7 @@ pub async fn run_workers(
     rx_decision: mpsc::Receiver<TealNetlinkMessage>, // ★ Decision用受信
     rx_audit: mpsc::Receiver<TealNetlinkMessage>,    // ★ Audit用受信
     admin_listener: UnixListener,
-    pam_listener: UnixListener,
+    pam_listener: PamListener,
     inherited_kernel_mode: u32,
     startup_ready_tx: oneshot::Sender<()>,
 ) -> Result<()> {
@@ -342,7 +342,7 @@ async fn main() -> Result<()> {
         next_epoch
     );
 
-    init_state().await;
+    init_state().await?;
 
     let ai_runtime = ai::init_ai().map_err(|e| anyhow::anyhow!(e))?;
 

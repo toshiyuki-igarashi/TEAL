@@ -689,3 +689,38 @@ pub fn enrich_pending_entry(entry: &mut PendingEntry) {
         entry.subject.auth_method = Some("unknown".to_string());
     }
 }
+
+#[cfg(test)]
+pub(super) async fn c5e_audit_evaluation_and_gate(
+    mut live: Request,
+    mut dead: Request,
+    ordinary_payload: TicketPayload,
+) {
+    live.is_audit = true;
+    dead.is_audit = true;
+    let live_result = evaluate_audit_request(&mut live).await;
+    assert_eq!(live.pam_session_verified, Some(true));
+    assert_eq!(live_result.effect, Effect::Allow);
+    let dead_result = evaluate_audit_request(&mut dead).await;
+    assert_eq!(dead.pam_session_verified, Some(false));
+    assert_eq!(dead_result.effect, Effect::Deny);
+    assert!(dead_result.rule.is_none());
+    assert!(dead_result.ticket_to_send.is_none());
+    // The current Audit builder does not generate flags=0 tickets. Exercise
+    // its shared queue gate with an ordinary payload from the Decision path.
+    assert!(live_result.ticket_to_send.is_none());
+    assert_eq!(ordinary_payload.flags, 0);
+    let (writer, mut rx) = netlink::ticket_transition_test_writer();
+    assert!(!queue_ticket_for_login_context(
+        &writer,
+        ordinary_payload,
+        dead.audit_session_id,
+        dead.loginuid
+    )
+    .await
+    .unwrap());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}

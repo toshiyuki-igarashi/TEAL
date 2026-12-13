@@ -670,3 +670,424 @@ mod fastpath_session_cache_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod c5e_boundary_tests {
+    use super::*;
+    use crate::bundle::init_bundle;
+    use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest, TealReq};
+    use crate::peer_identity::pam_test_support::TestPeer;
+    use crate::state::init_state;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use teal_policy_engine::errors::CompileWarnings;
+    use teal_policy_engine::ir::*;
+    use teal_policy_engine::types::{Effect, RuleType, SystemType};
+
+    const A: u32 = 1000;
+    const B: u32 = 1001;
+    const LIVE: u32 = 42;
+    const LATE: u32 = 43;
+    const MPA: u32 = 44;
+    const RESTRICTED: u32 = 45;
+
+    fn rule(id: &str, effect: Effect, uid: Option<u32>, bound: bool, flags: u32) -> CompiledRule {
+        CompiledRule {
+            id: id.into(),
+            source_file: None,
+            description: None,
+            rule_type: RuleType::Standard,
+            effect,
+            max_uses: 1,
+            subject: SubjectMatcher {
+                uid,
+                required_roles: HashSet::new(),
+                origin_program: None,
+                origin_script: None,
+                origin_applet: None,
+                login_context: bound.then_some(LoginContextMatcher {
+                    source_ip_network: None,
+                    auth_method: None,
+                    require_interactive_tty: false,
+                    bind_registered_session: true,
+                }),
+            },
+            time_constraints: Vec::new(),
+            object: Some(ObjectMatcher {
+                path: Some(PathMatcher::Exact(PathBuf::from(format!("/c5e/{id}")))),
+                ..ObjectMatcher::default()
+            }),
+            action_match: ActionMatcher::OneOf(HashSet::from([Action::Write])),
+            mpa: (effect == Effect::NeedApproval).then_some(MpaMatcher {
+                threshold: 1,
+                approver_roles: HashSet::from(["officer".into()]),
+            }),
+            audit: AuditCfg::default(),
+            pre_approval: CompiledPreApproval {
+                enabled: true,
+                ttl_sec: 60,
+            },
+            audit_level: AuditLevel::Standard,
+            out_reason: "c5e fixture".into(),
+            ticket_profile: TicketProfile { flags },
+        }
+    }
+
+    fn fixture() -> CompiledBundle {
+        let rules = vec![
+            rule("allow", Effect::Allow, None, true, 0),
+            rule("independent", Effect::Allow, None, false, 0),
+            rule(
+                "silent",
+                Effect::Allow,
+                None,
+                false,
+                TEAL_TICKET_FLG_SILENT_IO,
+            ),
+            rule(
+                "nameless",
+                Effect::Allow,
+                None,
+                false,
+                TEAL_TICKET_FLG_NAMELESS_IPC,
+            ),
+            rule("mpa", Effect::NeedApproval, None, true, 0),
+            rule("uid-mpa", Effect::NeedApproval, Some(A), true, 0),
+        ];
+        CompiledBundle {
+            policy: CompiledPolicy {
+                version: PolicyVersion::V1_4,
+                system_type: SystemType::Server,
+                scope: ManagedScopeIndex::from_rules(&rules),
+                rules,
+                pre_approval_defaults: CompiledPreApprovalDefaults::default(),
+                ttl_minutes: 10,
+                sweep_minutes: 5,
+            },
+            roles: CompiledRolesCore {
+                roles: RoleCatalog {
+                    known_roles: HashSet::new(),
+                    meta: HashMap::new(),
+                },
+                assignments: SubjectRoleIndex::default(),
+                group_assignments: GroupRoleIndex::default(),
+                defaults: CompiledDefaults {
+                    roles_for_unknown_user: HashSet::new(),
+                    deny_if_role_unknown: true,
+                },
+                allowed_ssh_networks: HashMap::new(),
+            },
+            warnings: CompileWarnings::default(),
+        }
+    }
+
+    fn request(id: u64, path: &str, sid: u32, uid: u32) -> Request {
+        let mut req = Request::from_enforce_teal_req(TealReq {
+            trans_id: id,
+            uid,
+            audit_session_id: Some(sid),
+            loginuid: Some(uid),
+            program: "/c5e/program".into(),
+            action: "WRITE".into(),
+            target: format!("/c5e/{path}"),
+            prog_dev: 1,
+            prog_ino: 2,
+            target_dev: 3,
+            target_ino: 4,
+            session_tty: "pts/1".into(),
+            ..TealReq::default()
+        });
+        // The evidence hash is deliberately prefilled: no real file or /proc
+        // lookup is needed for these synthetic kernel requests.
+        req.prog_sha256 = Some("ab".repeat(32));
+        req
+    }
+
+    async fn register(sid: u32, uid: u32) -> TestPeer {
+        let (child, _socket, peer) = TestPeer::connect();
+        let identity = peer.read_pam_identity().unwrap();
+        let lifetime = Arc::new(peer.lifetime_handle().unwrap());
+        let mut state = app_state().lock().await;
+        state
+            .slow
+            .session_watches
+            .insert(sid, uid, identity.pid, lifetime)
+            .unwrap();
+        assert!(state
+            .slow
+            .active_login_sessions
+            .insert(
+                sid,
+                RegisteredSession {
+                    uid,
+                    source_ip: None,
+                    auth_method: Some("password".into()),
+                    pam_service: "login".into(),
+                    session_kind: LoginSessionKind::Terminal,
+                    session_tty: "pts/1".into(),
+                }
+            )
+            .is_none());
+        child
+    }
+
+    async fn assert_dead_but_registered(sid: u32) {
+        let st = app_state().lock().await;
+        assert!(st.slow.active_login_sessions.contains_key(&sid));
+        assert!(st
+            .slow
+            .session_watches
+            .get(sid)
+            .unwrap()
+            .lifetime
+            .ensure_alive()
+            .is_err());
+        assert!(st.check_registered_session(Some(sid), Some(B)).is_none());
+    }
+
+    async fn approved(rule_id: &str) -> String {
+        let snapshot = policy_snapshot();
+        let rule = snapshot
+            .bundle
+            .policy
+            .rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .unwrap();
+        let draft = crate::ticket::draft_from_rule(rule, A, snapshot.epoch)
+            .await
+            .unwrap();
+        // Fixture starts at the already-approved boundary, not BLS approval.
+        let ticket = ApprovedTicket::from_draft(&draft).unwrap();
+        assert_eq!(ticket.uid, A);
+        let id = ticket.ticket_id.clone();
+        assert!(app_state()
+            .lock()
+            .await
+            .fast
+            .approved
+            .insert(id.clone(), ticket)
+            .is_none());
+        id
+    }
+
+    async fn reply(
+        req: &Request,
+        result: &mut PolicyResult,
+        allow: bool,
+        cache: bool,
+    ) -> Option<TicketPayload> {
+        let (writer, mut rx) = ticket_transition_test_writer();
+        assert_eq!(reply_to_kernel(&writer, req, result).await.unwrap(), cache);
+        match rx.try_recv().unwrap() {
+            NetlinkSendRequest::Approve(id) if allow => assert_eq!(id, req.id),
+            NetlinkSendRequest::Deny(id) if !allow => assert_eq!(id, req.id),
+            _ => panic!("unexpected decision for request {}", req.id),
+        }
+        let payload = if cache {
+            match rx.try_recv().unwrap() {
+                NetlinkSendRequest::TicketAdd(t) => Some(t),
+                _ => panic!("expected TICKET_ADD"),
+            }
+        } else {
+            None
+        };
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        payload
+    }
+
+    #[test]
+    fn c5e_rule_scope_not_requester_uid() {
+        let bundle = fixture();
+        let mut req = request(1, "mpa", LIVE, B);
+        let session = RegisteredSession {
+            uid: B,
+            source_ip: None,
+            auth_method: None,
+            pam_service: "login".into(),
+            session_kind: LoginSessionKind::Terminal,
+            session_tty: "pts/1".into(),
+        };
+        let ctx = request_to_ctx(&req, &bundle.roles, Some(session.clone()));
+        assert!(matches!(evaluate(&bundle, &ctx), Decision::Matched(r) if r.id == "mpa"));
+        req.raw_target = "/c5e/uid-mpa".into();
+        let ctx = request_to_ctx(&req, &bundle.roles, Some(session));
+        assert!(matches!(evaluate(&bundle, &ctx), Decision::NoMatchManaged));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, valid audit login, SO_PEERPIDFD and python3; initializes global test state, run alone"]
+    async fn pam_live_c5e_authorization_boundaries() {
+        init_state().await.unwrap();
+        init_bundle(fixture()).unwrap();
+        let mut live = register(LIVE, B).await;
+        let mut late = register(LATE, B).await;
+        let mut mpa_peer = register(MPA, B).await;
+        let mut requester = register(RESTRICTED, A).await;
+
+        // E1: live login, actual decision and reply path.
+        let mut req = request(1, "allow", LIVE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::Allow);
+        assert_eq!(req.pam_session_verified, Some(true));
+        let issued = reply(&req, &mut result, true, true).await.unwrap();
+        assert_eq!(issued.uid, B);
+        assert_eq!(issued.flags, 0);
+        assert!(ACTIVE_TICKETS.contains_key(&issued.ticket_id));
+
+        // E3/E4: a completed ALLOW remains valid, but no new cache is issued.
+        let mut req = request(2, "allow", LATE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::Allow);
+        let suppressed_id = result.ticket.as_ref().unwrap().ticket_id.clone();
+        late.finish();
+        assert_dead_but_registered(LATE).await;
+        reply(&req, &mut result, true, false).await;
+        assert_eq!(req.pam_session_verified, Some(true));
+        assert!(!ACTIVE_TICKETS.contains_key(&suppressed_id));
+
+        // E2: a new request after exit fails before rule authorization.
+        let mut req = request(3, "allow", LATE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(req.pam_session_verified, Some(false));
+        assert_eq!(result.decision, PolicyDecision::NoRuleMatched);
+        reply(&req, &mut result, false, false).await;
+
+        // E5/E6: independent allow and explicit safe special-ticket fixtures.
+        for (id, path, flags) in [
+            (4, "independent", 0),
+            (5, "silent", TEAL_TICKET_FLG_SILENT_IO),
+            (6, "nameless", TEAL_TICKET_FLG_NAMELESS_IPC),
+        ] {
+            let mut req = request(id, path, LATE, B);
+            let mut result = process_policy_decision(&mut req).await;
+            assert_eq!(result.decision, PolicyDecision::Allow);
+            assert_eq!(req.pam_session_verified, Some(false));
+            let payload = reply(&req, &mut result, true, flags != 0).await;
+            if let Some(payload) = payload {
+                assert_eq!(payload.flags, flags);
+            }
+        }
+
+        // E8/E9: A's rule approval is usable by B; dead login cannot consume it.
+        let ticket_id = approved("mpa").await;
+        let mut req = request(7, "mpa", LATE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::NoRuleMatched);
+        reply(&req, &mut result, false, false).await;
+        assert!(app_state()
+            .lock()
+            .await
+            .fast
+            .approved
+            .contains_key(&ticket_id));
+        assert!(!ACTIVE_TICKETS.contains_key(&ticket_id));
+
+        // UID restriction belongs to the rule, not to the draft initiator.
+        let restricted_id = approved("uid-mpa").await;
+        let mut req = request(8, "uid-mpa", LIVE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::NoRuleMatched);
+        reply(&req, &mut result, false, false).await;
+        assert!(app_state()
+            .lock()
+            .await
+            .fast
+            .approved
+            .contains_key(&restricted_id));
+        assert!(!ACTIVE_TICKETS.contains_key(&restricted_id));
+
+        let mut req = request(80, "uid-mpa", RESTRICTED, A);
+        let mut result = process_policy_decision(&mut req).await;
+        assert!(
+            matches!(&result.decision, PolicyDecision::Approved(t) if t.ticket_id == restricted_id)
+        );
+        let ticket = reply(&req, &mut result, true, true).await.unwrap();
+        assert_eq!(ticket.uid, A);
+        assert!(!app_state()
+            .lock()
+            .await
+            .fast
+            .approved
+            .contains_key(&restricted_id));
+
+        let mut req = request(9, "mpa", LIVE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert!(matches!(&result.decision, PolicyDecision::Approved(t) if t.uid == A));
+        let ticket = reply(&req, &mut result, true, true).await.unwrap();
+        assert_eq!(ticket.ticket_id, ticket_id);
+        assert_eq!(ticket.uid, B);
+        assert_eq!(
+            (ticket.prog_dev, ticket.prog_ino),
+            (req.prog_dev, req.prog_ino)
+        );
+        assert_eq!(
+            (ticket.target_dev, ticket.target_ino),
+            (req.target_dev, req.target_ino)
+        );
+        assert_eq!(ACTIVE_TICKETS.get(&ticket_id).unwrap().uid, B);
+        assert!(!app_state()
+            .lock()
+            .await
+            .fast
+            .approved
+            .contains_key(&ticket_id));
+
+        // Without a further approval, another Slow Path request is denied.
+        let mut req = request(90, "mpa", LIVE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::NeedApproval);
+        reply(&req, &mut result, false, false).await;
+        assert!(app_state().lock().await.slow.pending_requests.is_empty());
+
+        // E10: split the real evaluation/dispatch stages deterministically.
+        // A new approval may arrive after the request's successful evaluation.
+        let mut req = request(10, "mpa", MPA, B);
+        let snapshot = policy_snapshot();
+        let session = app_state()
+            .lock()
+            .await
+            .check_registered_session(req.audit_session_id, req.loginuid);
+        assert!(session.is_some());
+        req.pam_session_verified = Some(true);
+        let ctx = request_to_ctx(&req, &snapshot.bundle.roles, session);
+        let Decision::Matched(rule) = evaluate(&snapshot.bundle, &ctx) else {
+            panic!("expected MPA rule")
+        };
+        assert_eq!(rule.effect, Effect::NeedApproval);
+        mpa_peer.finish();
+        assert_dead_but_registered(MPA).await;
+        let late_ticket = approved("mpa").await;
+        let mut result = apply_matched_rule(rule, &req, snapshot.epoch).await;
+        assert!(
+            matches!(&result.decision, PolicyDecision::Approved(t) if t.ticket_id == late_ticket)
+        );
+        reply(&req, &mut result, true, false).await;
+        assert!(!app_state()
+            .lock()
+            .await
+            .fast
+            .approved
+            .contains_key(&late_ticket));
+        assert!(!ACTIVE_TICKETS.contains_key(&late_ticket));
+
+        // E11: real Audit evaluation + shared issuance gate, not disk logging.
+        super::super::audit::c5e_audit_evaluation_and_gate(
+            request(11, "allow", LIVE, B),
+            request(12, "allow", LATE, B),
+            issued.clone(),
+        )
+        .await;
+
+        // E12: local evidence survives logout; actual kernel reuse is a VM test.
+        live.finish();
+        requester.finish();
+        assert_dead_but_registered(LIVE).await;
+        assert!(ACTIVE_TICKETS.contains_key(&issued.ticket_id));
+        assert!(ACTIVE_TICKETS.contains_key(&ticket_id));
+    }
+}

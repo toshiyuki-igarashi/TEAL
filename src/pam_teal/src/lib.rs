@@ -3,10 +3,12 @@
 // TEAL PAM module (pam_teal)
 //
 // Copyright (c) 2026 Toshiyuki Igarashi
+use nix::libc;
 use nix::unistd::User;
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -58,9 +60,104 @@ fn read_audit_id(path: &str) -> Option<u32> {
         .ok()
 }
 
+const PAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PAM_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PAM_EVENT_BYTES: usize = 8 * 1024;
+
+// Linux pathname AF_UNIX address (not an abstract namespace address).
+fn pam_socket_address(path: &str) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let bytes = path.as_bytes();
+    // SAFETY: sockaddr_un consists of integer fields; all-zero is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid PAM socket pathname",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    Ok((addr, len as libc::socklen_t))
+}
+
+// Test-only proof that connect() itself returned EINTR.
+#[cfg(test)]
+std::thread_local! {
+    static E1_TEST_CONNECT_INTERRUPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Keep the socket blocking. Linux AF_UNIX connect honors SO_SNDTIMEO, so
+// backlog pressure does not require a userspace polling or retry loop.
+fn connect_with_timeout(path: &str, budget: Duration) -> io::Result<UnixStream> {
+    let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid PAM connect timeout")
+    })?;
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "PAM socket connect timed out");
+    let (addr, addr_len) = pam_socket_address(path)?;
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        // SAFETY: valid Linux socket parameters. CLOEXEC is atomic.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        // SAFETY: socket returned a fresh owned FD; UnixStream takes ownership.
+        // Every error/continue path closes it through Drop.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        // set_write_timeout configures SO_SNDTIMEO. Never pass a zero timeval:
+        // on Linux that would disable the timeout.
+        match stream.set_write_timeout(Some(remaining.max(Duration::from_micros(1)))) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        // SAFETY: addr is initialized and addr_len covers only its used bytes.
+        let rc = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            // exchange_pam_notification replaces SO_SNDTIMEO before writing.
+            return Ok(stream);
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            // A failed connect leaves the socket state unspecified. Retry
+            // only interruption, using a fresh FD and the original deadline.
+            io::ErrorKind::Interrupted => {
+                #[cfg(test)]
+                E1_TEST_CONNECT_INTERRUPTS.with(|n| n.set(n.get() + 1));
+                continue;
+            }
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => return Err(timed_out()),
+            _ => return Err(err),
+        }
+    }
+}
 
 // One bounded response line. EOF, malformed responses and timeouts are errors,
 // not evidence that the notification had no effect.
@@ -127,7 +224,7 @@ fn exchange_pam_notification(
     read_pam_reply(&mut stream, reply_budget)
 }
 
-/// Notify teald and wait for its processing result (including kernel ACK).
+/// Notify teald and wait for its local session processing result.
 fn notify_teald(
     action: &str,
     identity: SessionIdentity,
@@ -150,7 +247,7 @@ fn notify_teald(
     let mut payload = serde_json::to_vec(&notification)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     payload.push(b'\n');
-    let stream = UnixStream::connect(PAM_SOCKET_PATH)?;
+    let stream = connect_with_timeout(PAM_SOCKET_PATH, PAM_CONNECT_TIMEOUT)?;
     exchange_pam_notification(stream, &payload, PAM_REPLY_TIMEOUT)
 }
 
@@ -492,5 +589,435 @@ mod handshake_tests {
             err.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ));
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Private test sockets only. No access to the live TEAL socket.
+    struct TestSocket {
+        dir: PathBuf,
+    }
+
+    impl TestSocket {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = PathBuf::from(format!("/tmp/teal-e1-{}-{n}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => return Self { dir },
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("test socket directory: {err}"),
+                }
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.join("pam.sock")
+        }
+    }
+
+    impl Drop for TestSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.path());
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn full_listener(path: &str) -> (UnixListener, Vec<UnixStream>) {
+        let listener = UnixListener::bind(path).unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let (addr, len) = pam_socket_address(path).unwrap();
+        let mut queued = Vec::new();
+        // Confirm saturation independently with nonblocking connect, rather
+        // than assuming the exact Linux backlog size or testing our helper.
+        for _ in 0..8 {
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    0,
+                )
+            };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            let client = unsafe { UnixStream::from_raw_fd(fd) };
+            let rc = unsafe {
+                libc::connect(
+                    client.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    len,
+                )
+            };
+            if rc == 0 {
+                queued.push(client);
+            } else {
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EAGAIN)
+                );
+                assert!(!queued.is_empty());
+                return (listener, queued);
+            }
+        }
+        panic!("test listener backlog did not fill");
+    }
+
+    #[test]
+    fn e1_normal_connect_and_handshake() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let stream = connect_with_timeout(path.to_str().unwrap(), PAM_CONNECT_TIMEOUT).unwrap();
+        let fd = stream.as_raw_fd();
+        let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(status >= 0 && flags >= 0);
+        assert_eq!(status & libc::O_NONBLOCK, 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let worker = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut payload = Vec::new();
+            peer.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, b"{}\n");
+            peer.write_all(b"OK\n").unwrap();
+        });
+        let result = exchange_pam_notification(stream, b"{}\n", Duration::from_secs(2));
+        worker.join().unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn e1_missing_and_stale_socket() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            connect_with_timeout(path, PAM_CONNECT_TIMEOUT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        drop(UnixListener::bind(path).unwrap());
+        assert_eq!(
+            connect_with_timeout(path, PAM_CONNECT_TIMEOUT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[test]
+    fn e1_invalid_path_and_zero_budget() {
+        for path in ["", "invalid\0path", &"x".repeat(108)] {
+            assert_eq!(
+                connect_with_timeout(path, PAM_CONNECT_TIMEOUT)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let _listener = UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            connect_with_timeout(path.to_str().unwrap(), Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn e1_full_backlog_times_out() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        let (_listener, _queued) = full_listener(path);
+        let budget = Duration::from_millis(100);
+        let start = Instant::now();
+        let err = connect_with_timeout(path, budget).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= budget.saturating_sub(Duration::from_millis(10)));
+        // Broad watchdog margin for scheduling delays; quantitative timing is
+        // evaluated separately by the QEMU benchmark.
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn e1_backlog_release_recovers() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        let (listener, _queued) = full_listener(path);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let accepted = listener.accept().unwrap();
+            (listener, accepted)
+        });
+        let result = connect_with_timeout(path, PAM_CONNECT_TIMEOUT);
+        let (_listener, _accepted) = worker.join().unwrap();
+        result.unwrap();
+    }
+
+    // These tests run separately: signals and RLIMIT_NOFILE affect the test
+    // process, and concurrent tests would invalidate the FD/CPU measurements.
+    fn e1_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+
+    fn e1_thread_cpu_ns() -> u64 {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) },
+            0
+        );
+        let ts = unsafe { ts.assume_init() };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    extern "C" fn e1_noop_signal(_: c_int) {}
+
+    struct E1SignalGuard(libc::sigaction);
+
+    impl E1SignalGuard {
+        fn install() -> Self {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = e1_noop_signal as *const () as usize;
+            // Deliberately do not request SA_RESTART.
+            action.sa_flags = 0;
+            let mut old = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+            assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGUSR1, &action, old.as_mut_ptr()) },
+                0
+            );
+            Self(unsafe { old.assume_init() })
+        }
+    }
+
+    impl Drop for E1SignalGuard {
+        fn drop(&mut self) {
+            unsafe { libc::sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+        }
+    }
+
+    #[test]
+    #[ignore = "changes process-wide SIGUSR1 handler; run alone"]
+    fn e1_adv_eintr_preserves_deadline() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        let (_listener, _queued) = full_listener(path);
+        let baseline = e1_fd_count();
+        let _signal = E1SignalGuard::install();
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        assert_eq!(
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), mask.as_mut_ptr())
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&mask.assume_init(), libc::SIGUSR1) },
+            0
+        );
+        let target = unsafe { libc::pthread_self() };
+        E1_TEST_CONNECT_INTERRUPTS.with(|n| n.set(0));
+        let sender = std::thread::spawn(move || {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGUSR1) }, 0);
+            }
+        });
+        let start = Instant::now();
+        let result = connect_with_timeout(path, PAM_CONNECT_TIMEOUT);
+        let elapsed = start.elapsed();
+        sender.join().unwrap();
+        let interruptions = E1_TEST_CONNECT_INTERRUPTS.with(|n| n.get());
+        let after = e1_fd_count();
+        eprintln!("E1 EINTR: interruptions={interruptions} wall_ms={:.3} fd_before={baseline} fd_after={after}", elapsed.as_secs_f64() * 1000.0);
+        assert!(
+            interruptions >= 5,
+            "insufficient actual connect interruptions"
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed >= PAM_CONNECT_TIMEOUT.saturating_sub(Duration::from_millis(10)));
+        assert!(elapsed <= PAM_CONNECT_TIMEOUT + Duration::from_millis(100));
+        assert_eq!(after, baseline);
+    }
+
+    struct E1FdLimit(libc::rlimit);
+
+    impl E1FdLimit {
+        fn lower() -> Self {
+            let mut old = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, old.as_mut_ptr()) },
+                0
+            );
+            let old = unsafe { old.assume_init() };
+            let highest = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_str()
+                        .unwrap()
+                        .parse::<libc::rlim_t>()
+                        .unwrap()
+                })
+                .max()
+                .unwrap();
+            let limit = libc::rlimit {
+                rlim_cur: old.rlim_cur.min(highest + 32),
+                rlim_max: old.rlim_max,
+            };
+            assert!(limit.rlim_cur > highest + 4);
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            Self(old)
+        }
+    }
+
+    impl Drop for E1FdLimit {
+        fn drop(&mut self) {
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) }, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "changes process-wide RLIMIT_NOFILE; run alone"]
+    fn e1_adv_emfile_and_recovery() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        let listener = UnixListener::bind(path).unwrap();
+        let baseline = e1_fd_count();
+        let limit = E1FdLimit::lower();
+        let mut fill = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(fd) => fill.push(fd),
+                Err(err) => {
+                    assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+                    break;
+                }
+            }
+            assert!(fill.len() <= 256, "FD test limit unexpectedly large");
+        }
+        let start = Instant::now();
+        let err = connect_with_timeout(path, PAM_CONNECT_TIMEOUT).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        assert!(elapsed < Duration::from_millis(100));
+        drop(fill.pop().unwrap());
+        let stream = connect_with_timeout(path, PAM_CONNECT_TIMEOUT).unwrap();
+        drop(stream);
+        drop(fill);
+        drop(limit);
+        drop(listener.accept().unwrap());
+        let after = e1_fd_count();
+        eprintln!(
+            "E1 EMFILE: wall_ms={:.3} fd_before={baseline} fd_after={after} recovered=true",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert_eq!(after, baseline);
+    }
+
+    #[test]
+    #[ignore = "process-wide FD count; run alone"]
+    fn e1_adv_repeated_fd_cleanup() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        let baseline = e1_fd_count();
+        for _ in 0..100 {
+            assert_eq!(
+                connect_with_timeout(path, PAM_CONNECT_TIMEOUT)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        assert_eq!(e1_fd_count(), baseline);
+        {
+            let listener = UnixListener::bind(path).unwrap();
+            let with_listener = e1_fd_count();
+            for _ in 0..100 {
+                let stream = connect_with_timeout(path, PAM_CONNECT_TIMEOUT).unwrap();
+                let accepted = listener.accept().unwrap();
+                drop((stream, accepted));
+            }
+            assert_eq!(e1_fd_count(), with_listener);
+        }
+        assert_eq!(e1_fd_count(), baseline);
+        for _ in 0..100 {
+            assert_eq!(
+                connect_with_timeout(path, PAM_CONNECT_TIMEOUT)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        }
+        assert_eq!(e1_fd_count(), baseline);
+        std::fs::remove_file(path).unwrap();
+        {
+            let (_listener, _queued) = full_listener(path);
+            let saturated = e1_fd_count();
+            for _ in 0..20 {
+                assert_eq!(
+                    connect_with_timeout(path, Duration::from_millis(100))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
+            assert_eq!(e1_fd_count(), saturated);
+        }
+        let after = e1_fd_count();
+        eprintln!("E1 FD cleanup: missing=100 success=100 stale=100 timeout=20 fd_before={baseline} fd_after={after}");
+        assert_eq!(after, baseline);
+    }
+
+    #[test]
+    #[ignore = "quantitative CPU measurement; run alone in release mode"]
+    fn e1_adv_rust_cpu_budget() {
+        let socket = TestSocket::new();
+        let path = socket.path();
+        let path = path.to_str().unwrap();
+        let (_listener, _queued) = full_listener(path);
+        let baseline = e1_fd_count();
+        let mut max_pct = 0.0_f64;
+        let mut max_wall_ms = 0.0_f64;
+        let mut min_wall_ms = f64::INFINITY;
+        eprintln!("repeat,wall_ms,cpu_ms,cpu_pct");
+        for repeat in 1..=10 {
+            let start = Instant::now();
+            let cpu_start = e1_thread_cpu_ns();
+            let result = connect_with_timeout(path, PAM_CONNECT_TIMEOUT);
+            let cpu_ms = (e1_thread_cpu_ns() - cpu_start) as f64 / 1_000_000.0;
+            let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let pct = 100.0 * cpu_ms / wall_ms;
+            eprintln!("{repeat},{wall_ms:.6},{cpu_ms:.6},{pct:.6}");
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(e1_fd_count(), baseline);
+            max_pct = max_pct.max(pct);
+            max_wall_ms = max_wall_ms.max(wall_ms);
+            min_wall_ms = min_wall_ms.min(wall_ms);
+        }
+        eprintln!("E1 Rust CPU: max_pct={max_pct:.6} min_wall_ms={min_wall_ms:.3} max_wall_ms={max_wall_ms:.3}");
+        assert!(max_pct <= 0.1, "CPU budget exceeded");
+        assert!(
+            min_wall_ms >= 2000.0 && max_wall_ms <= 2100.0,
+            "timeout timing outside test budget"
+        );
     }
 }

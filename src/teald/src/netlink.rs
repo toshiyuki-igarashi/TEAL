@@ -15,7 +15,6 @@ use neli::neli_enum;
 use neli::nl::{NlPayload, Nlmsghdr};
 use neli::socket::NlSocketHandle;
 use neli::types::GenlBuffer;
-use once_cell::sync::OnceCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
@@ -34,7 +33,6 @@ use teal_policy_engine::util::ktime_prefix;
 // in teald, but no login attributes are included in TICKET_ADD.
 const TEAL_TICKET_FLG_SESSION_BOUND: u32 = 1 << 5;
 const TEAL_TICKET_FLG_LOGIN_REQUIRED: u32 = 1 << 6;
-const TEAL_UNSET_AUDIT_ID: u32 = u32::MAX;
 
 fn ticket_wire_flags(flags: u32) -> Result<u32> {
     anyhow::ensure!(
@@ -42,13 +40,6 @@ fn ticket_wire_flags(flags: u32) -> Result<u32> {
         "session-bound ticket flags are deprecated"
     );
     Ok(flags)
-}
-
-// PAM notification handler uses the same authenticated TX socket as TICKET_ADD.
-// Keeps the caller's public start_pam_listener() signature unchanged.
-static PAM_NETLINK_WRITER: OnceCell<NlWriter> = OnceCell::new();
-pub(crate) fn pam_netlink_writer() -> Option<NlWriter> {
-    PAM_NETLINK_WRITER.get().cloned()
 }
 
 // --- グローバル受信 PortID 管理 ---
@@ -183,8 +174,7 @@ pub enum TealCmd {
     TicketAdd = 6,
     ModeSwitch = 7,
     PolicyUpdate = 8,
-    PamSessionAdd = 9,
-    PamSessionDel = 10,
+    // Command IDs 9 and 10 are retired; do not reuse.
     GuardBegin = 11,
     GuardAdd = 12,
     GuardAbort = 13,
@@ -457,12 +447,6 @@ pub enum NetlinkSendRequest {
     Approve(u64),
     Deny(u64),
     TicketAdd(TicketPayload),
-    PamSessionUpdate {
-        sid: u32,
-        loginuid: u32,
-        add: bool,
-        ack: oneshot::Sender<Result<()>>,
-    },
     ModeSwitch(u32, oneshot::Sender<Result<()>>),
     SyncEpoch(u32, oneshot::Sender<Result<()>>),
     CommitGuard {
@@ -549,29 +533,6 @@ impl NlWriter {
             .send(NetlinkSendRequest::TicketAdd(ticket))
             .await
             .map_err(|_| anyhow::anyhow!("Failed to queue TICKET_ADD"))
-    }
-
-    /// Update the kernel-side verified login table. This method waits for the
-    /// kernel ACK; enqueue success alone does NOT establish PAM registration.
-    pub async fn send_pam_session_update(&self, sid: u32, loginuid: u32, add: bool) -> Result<()> {
-        anyhow::ensure!(
-            sid != TEAL_UNSET_AUDIT_ID && loginuid != TEAL_UNSET_AUDIT_ID,
-            "invalid PAM login identifiers"
-        );
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(NetlinkSendRequest::PamSessionUpdate {
-                sid,
-                loginuid,
-                add,
-                ack: tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("Failed to queue PAM session update"))?;
-        tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .map_err(|_| anyhow::anyhow!("PAM kernel ACK timed out"))?
-            .map_err(|_| anyhow::anyhow!("Netlink sender stopped before PAM ACK"))?
     }
 
     pub async fn send_mode_switch(&self, mode: u32) -> Result<()> {
@@ -1003,10 +964,6 @@ pub async fn init_socket() -> Result<(
     tokio::spawn(async move {
         netlink_send_worker_loop(send_rx, worker_sock, family_id, ticket_transition).await;
     });
-
-    PAM_NETLINK_WRITER
-        .set(nl_tx.clone())
-        .map_err(|_| anyhow::anyhow!("PAM Netlink writer registered more than once"))?;
 
     // RX REGISTER supplied the kernel-owned runtime mode. Never send
     // MODE_SWITCH(0) at daemon startup: this would silently disable ENFORCE.
@@ -1441,30 +1398,6 @@ pub async fn netlink_send_worker_loop(
                 })();
                 let _ = ack.send(result);
             }
-            NetlinkSendRequest::PamSessionUpdate {
-                sid,
-                loginuid,
-                add,
-                ack,
-            } => {
-                let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-                let result = (|| -> Result<()> {
-                    let mut packet = build_pam_session_packet(family_id, sid, loginuid, add)?;
-                    packet.nl_seq = seq;
-                    let mut sock = sock_mutex.lock().unwrap();
-                    sock.send(packet)?;
-                    wait_netlink_command_ack(
-                        &sock,
-                        seq,
-                        if add {
-                            "PAM_SESSION_ADD"
-                        } else {
-                            "PAM_SESSION_DEL"
-                        },
-                    )
-                })();
-                let _ = ack.send(result);
-            }
             other => {
                 // Dispatch-time check also covers requests queued before suspension.
                 if let NetlinkSendRequest::TicketAdd(ref ticket) = other {
@@ -1491,7 +1424,6 @@ pub async fn netlink_send_worker_loop(
                         build_ticket_add(family_id, ticket)
                     }
                     NetlinkSendRequest::SyncEpoch(..)
-                    | NetlinkSendRequest::PamSessionUpdate { .. }
                     | NetlinkSendRequest::GuardBegin(..)
                     | NetlinkSendRequest::GuardAdd { .. }
                     | NetlinkSendRequest::GuardAbort(..)
@@ -2068,45 +2000,6 @@ fn build_mode_switch_packet(
         mode.to_ne_bytes().as_ref(),
     )?);
     let genlhdr = Genlmsghdr::new(TealCmd::ModeSwitch, 1, attrs);
-    Ok(Nlmsghdr::new(
-        None,
-        family_id,
-        NlmFFlags::new(&[NlmF::Request, NlmF::Ack]),
-        None,
-        None,
-        NlPayload::Payload(genlhdr),
-    ))
-}
-
-fn build_pam_session_packet(
-    family_id: u16,
-    sid: u32,
-    loginuid: u32,
-    add: bool,
-) -> Result<Nlmsghdr<u16, Genlmsghdr<TealCmd, TealAttr>>> {
-    anyhow::ensure!(
-        sid != u32::MAX && loginuid != u32::MAX,
-        "invalid PAM session"
-    );
-    let mut attrs = GenlBuffer::new();
-    attrs.push(Nlattr::new(
-        false,
-        false,
-        TealAttr::AuditSessionId,
-        sid.to_ne_bytes().as_ref(),
-    )?);
-    attrs.push(Nlattr::new(
-        false,
-        false,
-        TealAttr::LoginUid,
-        loginuid.to_ne_bytes().as_ref(),
-    )?);
-    let cmd = if add {
-        TealCmd::PamSessionAdd
-    } else {
-        TealCmd::PamSessionDel
-    };
-    let genlhdr = Genlmsghdr::new(cmd, 1, attrs);
     Ok(Nlmsghdr::new(
         None,
         family_id,
