@@ -2,6 +2,8 @@
 
 **2026-12-13 追補（B05.4）:** PAM peer認証・生存監視・発行境界の実装と検証結果を反映。モード遷移時のチケット残存は未解決。第2章、第4章、第7章、第11章の追補は従来記述と矛盾する場合に優先する。
 
+**2026-12-16 追補（C2）:** MPA承認・Ticketの世代整合性、認可応答とキャッシュ登録の分離、NoCache条件、監査上の区別を反映。第2.2節、第3.1.2節、第4.7節、第4.10節、第7.12節を現行実装の正本とする。START/STOPの世代更新（C3）と監査相関情報の寿命管理（C4）は未完了。検証範囲は `C2-verification-report.md` を参照。
+
 ---
 
 ## 1. システム概要
@@ -96,7 +98,9 @@ AUDITモードは通常のポリシー判定対象の操作を許可するが、
 
 **C1実装・検証時点（2026-12-15）:** Slow PathのAPPROVEを評価時Epochに束縛し、カーネルで認可確定時に検証する（第3.1.1節）。既存のMPA FLUSHによるEpoch更新・Guard再同期と、TTL内の旧MPA承認の無効化を実環境で確認した。ただしSTART／STOP自体は依然としてEpochを更新しない。第2.2節のB05.4で実証したSTOP→START時の問題が解消されたとは扱わない。
 
-**後続工程:** START／STOPを承認状態の境界とする設計は `mode-transition-ticket-lifecycle-spec.md` に従う。C2でMPA・Ticketの世代管理、C3でモード切替・旧権限の無効化、C4で監査相関情報の保持・回収、C5で回帰・負荷評価を進める。既存B03/B04/B07との責務を区別する。
+**C2実装・検証時点（2026-12-16）:** MPA承認元と評価時Epochの一致を利用時に検証する。既存FLUSHで承認待ち・承認済み未実体化・登録済みTicketを無効化し、旧承認を意図的に残存させても新Epochの認可に使えないことを試験専用バイナリで確認した。ただしSTART/STOPは同一Epochのままであり、C2の照合だけでは同一世代の旧承認やSelf-Baking権限の残存を解消できない。
+
+**後続工程:** `mode-transition-ticket-lifecycle-spec.md`（設計検討版v0.4）の設計方針に沿い、C3でモード切替・旧権限の無効化とGuard/READYの境界、C4で監査相関情報の保持・回収、C5で総合回帰・負荷評価を進める。既存B03/B04/B07との責務を区別する。
 
 ---
 
@@ -211,6 +215,18 @@ AUDITモードは通常のポリシー判定対象の操作を許可するが、
 
 C1はREQへの世代属性追加、通常APPROVEの同期ACK待機、Fast Pathの追加通信を行わない。全モード遷移の原子性、全Fast Path競合、同一Epoch内でのAPPROVE不成立とTicket発行の整合性はC1の保証範囲外である。
 
+#### 3.1.2 C2：認可と認可キャッシュの責務分離（2026-12-16）
+
+C1のカーネル認可確定条件を維持する。通常認可において、MPA承認は認可の根拠、TicketPayloadは後続操作のための任意のキャッシュである。両者の成否を混同しない。
+
+- `reply_to_kernel()` は評価時 `PolicyResult.current_epoch` をAPPROVEに渡す。`Approved` の承認元Epochが0または評価Epochと不一致ならDENYを送信し、キャッシュも破棄する。キャッシュの有無にかかわらずこの検査を行う。
+- キャッシュ用payloadは非ゼロの評価Epochと一致し、`uses_left > 0` であることが必要。無効payloadは捨て、正当な元の認可結果を維持する。現在Epochへの再ラベルは行わない。
+- Allow、NotManaged、ApprovedではAPPROVEを先に送信キューへ投入する。その後必要に応じTICKET_ADDを投入する。通常Allowでメタデータ生成不能、PAMの発行条件不成立、遷移gateによる抑止、キュー投入エラー等が発生した場合、キャッシュなしで元の認可応答を維持する。B05.4の発行時PAM検証は変更しない。
+- `reply_to_kernel()` の `Ok(true)` はTICKET_ADDのキュー投入成功、`Ok(false)` はキャッシュ投入なし（DENY経路も含む）を意味する。認可応答の投入失敗は `Err` として扱う。APPROVE投入成功後のキャッシュ失敗を `Err` に昇格させず、呼び出し元のフォールバックDENYを誘発しない。成功済みのMPA消費を自動復元しない。
+- 個別REQ承認経路にも同様の責務分離を適用する（第4.7節）。
+
+ここでいう「投入成功」はローカル送信キューの受理であって、カーネルでのAPPROVE確定、TICKET_ADD確定、実システムコール成功のいずれも保証しない。通常認可ごとの同期ACK待機、再送・再評価は追加しない。同一EpochでAPPROVEがREQ消滅等により不成立となった場合のキャッシュ発行可否は別途仕様判断を要する。
+
 ### 3.2 AUDITモード（監視時）
 
 **目的:** システムを止めずにログを収集する。
@@ -264,7 +280,7 @@ C1はREQへの世代属性追加、通常APPROVEの同期ACK待機、Fast Path�
 ## 4. 高速パス（チケットキャッシュ）仕様
 
 TEAL は性能と可用性のため、カーネル内に **「承認済みトークン（Ticket）」の検証済みキャッシュ**を保持し、ホットパスの判定を **ミリ秒未満**で完結させる。
-システムパフォーマンスの低下を防ぐため、`teald` が許可した操作はカーネル内でキャッシュ（チケット）として管理され、2回目以降の同一操作、または許可されたプロセスによる後続操作はIPC通信をバイパスする（Fast Path）。
+システムパフォーマンスの低下を防ぐため、`teald` が許可した操作のうち発行条件を満たすものをカーネル内でキャッシュ（チケット）として管理し、後続の照合条件を満たす操作はIPC通信をバイパスする（Fast Path）。認可自体とキャッシュ登録は独立する（第3.1.2節）。
 
 ### 4.1 チケットの種別とデータ構造
 
@@ -437,7 +453,7 @@ Tier 1 に含めてよい特殊デバイスは、以下の条件を全て満た�
 * `expires_at`: 有効期限（短期）
 * `uses_left`: 残り使用回数（原則 1）
 * **`ticket_id`**: 失効/監査用ID（u64）
-* **`policy_epoch`**: ポリシー世代（発行時点の世代）
+* **`policy_epoch`**: ポリシー評価時の世代。MPAの場合は承認元の世代と一致させ、送信時点の現在世代で再ラベルしない。
 
 #### (2) Intent/Reality ハッシュ
 
@@ -452,54 +468,39 @@ Tier 1 に含めてよい特殊デバイスは、以下の条件を全て満た�
 3. **Fast Path:** カーネルは実行時の `argv[0]` 等から簡易ハッシュを計算し、キャッシュ内の `origin_applet_hash` と照合する。
    * *※Alphaフェーズではハッシュ計算を省略し、0固定とする（9章参照）。*
 
-### 4.6 事前承認チケットの遅延バインディング (Strict Context Lazy Binding)
+### 4.7 事前承認チケットの遅延バインディング (Strict Context Lazy Binding、C2改訂)
 
-オペレーターの事前申請による人間承認（MPA）ルートにおいて、`teald` は承認完了時点でファイルシステムにアクセスして `inode` を取得してはならない。TOCTOU（Time-of-Check to Time-of-Use）攻撃の排除、I/Oブロッキングの回避、および監査ログの完全性保証のため、以下の遅延バインディングおよびJIT Hydration方式を必須とする。
+オペレーターの事前申請と人間承認（MPA）により得られた承認を、実際のREQで得たDev/Inode等の情報に束縛する。事前承認時点で対象のinodeを決め打ちせず、JIT Hydrationを用いる。これにより対象識別子の古さによる問題を抑制するが、全TOCTOU競合や監査完全性の保証を意味しない。
 
-#### (1) データ構造と格納先 (State Management)
+#### (1) データ構造と格納先
 
-状態管理の不整合を防ぐため、ライフサイクルに応じて明確に格納先マップを分離する。
+| 状態 | 格納先 | 意味 |
+|---|---|---|
+| 承認待ち `PreApprovalDraft` | `state.fast.drafts` | Rule ID、Draft ID、評価・作成Epoch、MPA状態 |
+| 承認済み未実体化 `ApprovedTicket` | `state.fast.approved` | 承認元Epochを保持する一回の承認選択元 |
+| 実体化済みの監査用 `ApprovedTicket` | `ACTIVE_TICKETS` | キュー投入されたTicketとの監査相関用メタデータ。カーネル認可の正本ではない |
+| カーネルTicket | カーネル内キャッシュ | カーネル側でEpoch等の登録・使用条件を検証する |
 
-* **`PreApprovalDraft`**: 承認待ちの下書きデータ。ファイルパスやデバイス・inode情報はプレースホルダー（`"-"` や `0:0`）を保持。`state.fast.drafts` に格納される。
+#### (2) 作成・承認確定
 
-* **`ApprovedTicket`**: 承認完了後の実行待ち、および実行中のチケットデータ。消費トラッキング用の `uses_left` や `ttl_sec` を保持。`state.fast.tickets` に格納される。
+1. `teal-cli ticket <rule-id>` は取得したルールとそのsnapshotのEpochでDraftを作る。管理操作の既存認証、重複、遷移gateの検査に加え、`register_draft_locked()` はEpoch 0・Rule ID不一致を拒否する。
+2. `teal-cli approve <draft-id>` は既存の署名・PAM認証・公開鍵再検証を経て承認を記録する。`MpaState::insert_approver()` は記録済み承認のEpochを確認し、`try_aggregate_for_epoch()` は承認対象と全 `ApproverAction.epoch` が同一非ゼロEpochである場合のみ既存BLS集約を許す。Draft、個別REQ、管理操作の確定経路で適用する。BLS署名対象メッセージの形式は変えない。
+3. しきい値成立後、`ApprovedTicket::from_draft()` はDraftの非ゼロEpochと取得したルールのEpochを照合する。`publish_approved_draft_locked()` は管理権限を再検証し、Draft ID・承認元Epochと一致する場合にのみ `state.fast.approved` に登録する。`MGMT_EXEC_LOCK` の既存排他を維持する。
 
-#### (2) 処理シーケンス (Lifecycle Sequence)
+#### (3) 承認の利用・実体化
 
-**フェーズ1: チケット作成と承認（ユーザーランド単独処理）**
+- NeedApprovalの評価時に `FastState::take_approved_for_epoch()` をAppStateロック下で呼ぶ。評価Epochが非ゼロで現在snapshotのEpochに一致し、Rule IDと承認元Epochがともに一致する承認だけを取り出して消費する。古い承認は選択しない（この関数では不一致のエントリを消去しない）。古い評価によって新しい承認を消費しない。
+- 承認がなければ即DENYとし、そのREQを後から承認できる `pending_requests` として登録しない。事前承認を新たに取得して別REQを発生させる。
+- 正常な承認をREQの実コンテキストでHydrationする。payloadのEpochは承認元Epochのままとし、`reply_to_kernel()` でも認可元Epochを照合する。
+- 送信順序は **APPROVE → 任意のTICKET_ADD → 投入成功時のみ `ACTIVE_TICKETS` 登録**。キャッシュ失敗時も正当な一回の認可応答を維持し、追加DENYを誘発しない。MPA承認の自動復元は行わない。
 
-1. **[作成]** `teal-cli ticket <rule-id>` コマンド受信時：
-   
-   * 必要な情報と `rule_id`, `mpa_state` を含む `PreApprovalDraft` を生成。
-   * inode情報等は `0:0` とし、`state.fast.drafts` に保存する。
+#### (4) 既存の個別REQ承認経路
 
-2. **[承認]** `teal-cli approve <draft-id>` コマンド受信時：
-   
-   * MPAのしきい値（Threshold）を満たした場合、対象の `PreApprovalDraft` を `state.fast.drafts` から削除（`remove`）する。
-   * 同時に `ApprovedTicket` へ昇格させ、`state.fast.tickets` に保存（待機状態へ移行）する。
+`finalize_entry_approval()` は `entry.policy_epoch`、管理承認Epoch、現在snapshotの一致、MPA成立・全署名Epochを検証する。キュー容量を予約後に権限を再検証し、元のEpochでAPPROVEを投入する。`PendingEntry::prepare_cache()` はRule ID・各Epoch・TTL・回数・ticketable条件等を検査し、任意のpayloadとメタデータを返す（グローバルマップを変更しない）。`queue_prepared_entry_cache()` はID・Epoch・Rule IDを照合し、元のREQのPAM認証情報による既存発行条件を適用する。投入成功時のみメタデータを登録する。AUDITでは認可応答やこのキャッシュを送らない。現在の通常NeedApproval経路を後承認方式へ変更するものではない。
 
-**フェーズ2: 実体化とキャッシュ登録（カーネル連携 / JIT Hydration）**
+#### (5) INFO・失効・回収
 
-3. **[REQ受信]** Fast Laneにてカーネルから `REQ` を受信し、ポリシー評価結果が `NeedApproval` となった場合：
-   
-   * `state.fast.tickets` を検索し、対象の `rule_id` に合致し、かつ**未実体化（`origin_program_id.dev == 0` 等）の `ApprovedTicket`** が存在するかチェックする。
-   * 存在した場合、REQから得られた実際のコンテキスト（`dev:ino` や生パス文字列）を用いて、チケットのプレースホルダー情報を上書き（Hydration）する。
-
-4. **[応答]** 実体化した `ApprovedTicket` を用いて、以下の順序でカーネルへ応答する。
-   
-   * ① `TICKET_ADD` 送信: カーネルのキャッシュテーブルへ登録。
-   * ② `APPROVE <req.id>` 送信: フリーズ中のプロセスを再開。
-   * *(※レースコンディション防止のため、必ず TICKET_ADD を先に送信すること)*
-
-**フェーズ3: 監査ログ出力と破棄（ライフサイクルの終焉）**
-
-5. **[INFO受信]** Slow Laneにてカーネルから消費（`CONSUME`）または期限切れ（`EXPIRE`）の `INFO` を受信した場合：
-   
-   * `state.fast.tickets` から該当チケットを取得（`get_mut`）。
-   * REQ受信時に書き込んでおいたリッチなコンテキスト（実行元バイナリパス等）を用いて監査ログを出力する。
-   * `CONSUME` の場合は `uses_left` を減算する。
-
-6. **[破棄]** `uses_left == 0` に到達、または `EXPIRE` イベントを受信した時点で、対象チケットを `state.fast.tickets` から完全に削除（`remove`）する。
+消費・失効通知は `ACTIVE_TICKETS` の相関情報を使用する。発行前の承認済みDraftと混同しない。C2はキュー投入成功後に相関情報を登録するが、送信・登録・INFO受信は非同期であり、早着INFOや遅延INFO、カーネル側登録拒否、STOP/FLUSH時の相関情報消去との競合は未解決である。C4で登録・保持・回収と欠落の可視化を設計する（第7.12節）。
 
 ### 4.8 PAT (Post-Approval Ticketing)
 
@@ -536,7 +537,14 @@ Slow Path で同一操作が短時間に再発するケース（I/Oリトライ�
 3. **C1の世代整合性（実装済み）:**
    * APPROVE、評価結果に基づくTicketは同じ評価時Epochを保持する。AUDIT NotManagedのTicket生成にも評価時Epochを明示して渡す。
    * カーネルの既存TICKET_ADD処理は有効回数を持つ登録対象について、READY・非ゼロEpoch・現在Epochとの一致を検証する。旧EpochのTICKET_ADDは登録されない。`uses_left=0` のTicketは登録せずに処理する。
-   * 認可確定は第3.1.1節に従う。同一Epoch内のAPPROVE不成立とTicket生成の関係、MPA承認済みDraftの世代管理、START／STOPによる更新は後続工程。世代更新は論理的な失効と物理的な回収を区別し、全処理が瞬時またはO(1)で終了することを保証しない。
+   * 認可確定は第3.1.1節に従う。世代更新は論理的な失効と物理的な回収を区別し、全処理が瞬時またはO(1)で終了することを保証しない。
+
+4. **C2の世代整合性・発行条件（実装済み）:**
+   * 通常Allowは `pre_approval.ttl_sec > 0` かつ（`max_uses > 0` または明示的SILENT_IO）を満たす場合にpayloadを準備する。生成後も `uses_left=0` を除外する。SILENT_IOの既存Prefixディレクトリ包括化（ディレクトリ実体取得成功時に `uses_left=u32::MAX`）は維持する。通常の `max_uses=0` ではTicket ID採番、payload・相関情報の生成、TICKET_ADDを行わない。
+   * MPAは承認元Epochを認可の根拠とし、ゼロ利用回数等で再利用キャッシュが不要でも、正当な承認に基づく一回の認可は可能とする。旧承認の利用拒否はキャッシュ条件とは独立する（第4.7節）。
+   * AUDITのMatched経路は Allow/AuditOnly、非ゼロ `ticket_profile.flags`、正のTTL、正の `max_uses`、非ゼロ評価Epochをすべて満たす場合にpayloadを準備する。flags=0のAllow、NeedApproval等ではこのキャッシュを生成しない。AUDITの実操作は通常ポリシー評価によりブロックしない。NotManagedの予約ID `T-000000000` は従来の特殊な抑止キャッシュとして扱い、評価Epochを保持する。通常の相関メタデータを登録しない。
+   * `TicketPayload::is_cacheable_for_epoch()` で非ゼロ・評価Epoch一致・正の回数を確認し、`send_ticket_add()` でもゼロEpochとゼロ回数を拒否する。既存の遷移gate、送信時snapshot照合、カーネルREADY/Epoch検査を維持する。キュー投入済みでも後段で登録されないことがある。
+   * 正式実装と試験専用バイナリによる検証結果は `C2-verification-report.md` を参照。START/STOP自体の世代更新はC3、INFO相関の寿命管理はC4。同一Epoch内のAPPROVE不成立とキャッシュ発行の関係は別途仕様判断を要する。
 
 ### 4.11 スクリプト実行主体のキャッシュ最適化 (Script Identity Optimization)**
 
@@ -720,7 +728,7 @@ EPOCH_MISMATCHは正規送信元の未決REQが実際にEpoch不一致でDENYに
 
 #### 6.3.3. TICKET_ISSUE (許可応答とキャッシュ発行: `TEAL_CMD_TICKET_ADD`）
 
-`teald` からカーネルへFast Path用キャッシュ（チケット）の登録を指示する。待機REQの認可確定はAPPROVE/DENYの責務であり、TICKET_ADDはそれと別の処理である。評価Epochを保持し、カーネルで登録条件を検証する（第4.10節）。
+`teald` からカーネルへFast Path用キャッシュ（チケット）の登録を指示する。待機REQの認可確定はAPPROVE/DENYの責務であり、TICKET_ADDはそれと別の処理である。ENFORCEの通常認可応答ではAPPROVEを先に投入し、必要な場合のみTICKET_ADDを投入する。評価Epochを保持し、カーネルで登録条件を検証する（第3.1.2節、第4.10節）。C2によるwire形式変更はない。
 
 * **属性の必須要件:**
   * **客体バインディング型**チケットを発行する場合: `TARGET_DEV`, `TARGET_INO` を必須とする。
@@ -872,17 +880,17 @@ Slow Path（同期承認時）のログは、`teald` が下した判定結果お
 
 **C1の監査上の区別:** 以下の従来ログの「許可」「発行」はポリシー評価・承認完了・発行処理を表す。通常のAPPROVE送信はカーネル認可確定の同期証明ではない。`ACCESS_ALLOWED` はTicketを伴う場合もある。`TICKET_ISSUED` はLazy Bindingの事前承認完了時にも記録される。実際のEpoch不一致拒否は独立した `EPOCH_MISMATCH` で記録する（第7.11節）。
 
-1. **`TICKET_ISSUED` (許可・キャッシュ登録):**
+1. **`TICKET_ISSUED` (承認完了・発行処理):**
    
-   * 承認を行い、かつカーネル内にチケット（キャッシュ）を生成した状態。
-   * 後続の `TICKET_CONSUMED` (Fast Path) ログの親となる。
-   * ticket_context フィールドが**必須**となる。
+   * Lazy Bindingの事前承認完了時にも出力する。カーネルへの登録確定を単独では示さない。
+   * 後続の `TICKET_CONSUMED` (Fast Path) ログとの相関に用いる。
+   * ticket_context を持つ。
 
-2. **`ACCESS_ALLOWED` (許可・キャッシュなし):**
+2. **`ACCESS_ALLOWED` (評価・許可応答の記録):**
    
-   * 今回の要求のみを許可（One-time Allow）した状態。
-   * 監査モード（Audit Mode）や、キャッシュ不可（No-Cache）ルールに該当する場合がこれにあたる。
-   * チケットは生成されないため、同一操作があっても次回も再度 Slow Path となる。
+   * キャッシュを伴う場合と伴わない場合がある。C2では投入失敗・NoCacheの場合に通常Ticket IDを付与しない。
+   * AUDITでは実操作が許可されてもRESULTにNEEDAPPROVAL等のポリシー評価が記録され得る。
+   * 通常のキャッシュなし認可では後続の同一操作も再度Slow Pathで評価する（他の有効なキャッシュ等がない場合）。
 
 3. **`ACCESS_DENIED` (拒否):**
    
@@ -1150,6 +1158,16 @@ TEALシステムの監査ログは、ストレージ効率と検証可能性を�
 
 ---
 
+### 7.12 C2の認可・キャッシュ・監査相関（2026-12-16）
+
+- 通常Ticketの `ACTIVE_TICKETS` 登録は送信キュー投入成功後とする。通常Allow、Lazy Binding MPA、個別REQ MPA、AUDIT Matchedで適用する。キャッシュを準備しただけでは登録しない。NotManagedの予約IDは別扱いとする。
+- `ACCESS_ALLOWED` のTicket IDおよびcacheableはキュー投入結果に合わせる。APPROVE投入後のTICKET_ADD失敗時にも元の認可応答を維持する。TICKET_ADDのキュー投入成功はカーネル確定の証明ではない。
+- `TICKET_ISSUED` は未実体化の事前承認完了を含む。`TICKET_CONSUMED` はINFOと相関情報による記録であり、発行時コンテキストを実アクセス時の事実と混同しない。
+- C2検証でSTOP後のunknown ticket WARN、bashのTicket相関に試験対象パスが現れる事象、遷移中のAUDIT TICKET_ADD抑止、Guard RECOVERING時のUNPROTECTED許可を観測した。前二者の原因・INFO種別の確定と改善、遷移中抑止の詳細な相関、Guard障害経路の証跡はC4等の課題とする。WARNを消すだけで解決とはしない。
+- C2の試験範囲では通常の認可・MPA・キャッシュの整合性、故障注入での旧承認拒否およびキャッシュ失敗時の認可維持を確認した。非同期登録と早着INFOの競合、遅延・欠落INFO、同一Epoch内の登録拒否との相関は未保証。詳細は `C2-verification-report.md` を参照。
+
+---
+
 ## 8. 並行処理アーキテクチャ
 
 本システムは、セキュリティ強度（Guard）とシステム性能（Performance）を両立させるため、カーネルおよび `teald` 内部において、制御フローと監査フローを明確に分離し、並行実行するアーキテクチャを採用する。
@@ -1357,10 +1375,11 @@ ENFORCEモード（防御）での稼働中であっても、特定の操作の�
 
 ポリシーファイル（`policy.json`）で以下のパラメータを使用して制御する。
 
-* **`ttl_sec`**: **Fast Path 有効期限 (秒)**
+* **`pre_approval.ttl_sec`**: 通常ルールのFast Path有効期限（秒）。
   
-  * `0`: キャッシュ無効。毎回ユーザー空間で判定を行う（Strict用）。
-  * `1` 以上: キャッシュ有効。
+  * `0`: 通常の再利用キャッシュを生成しない。
+  * `1` 以上: 他の発行条件を満たす場合のみ生成可能。
+* **`max_uses`**: 通常の再利用回数。`0` は通常NoCache。明示的SILENT_IO Prefixの既存例外、NotManagedの特殊キャッシュ、AUDITの追加条件は第4.10節を参照。`audit_level=strict` 自体はキャッシュ無効を意味しない。
 
 * **`audit_level`**: **ログ出力強度**
   
