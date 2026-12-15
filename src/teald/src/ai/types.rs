@@ -86,6 +86,7 @@ impl From<&AuditLogEntry> for AiEvent {
                     .map(|t| t.ticket_id.clone()),
             ),
 
+            AuthInfo::KernelRejection { .. } => (None, None),
             AuthInfo::FastPath { ticket_context } => (
                 Some(ticket_context.policy_rule.clone()),
                 Some(ticket_context.ticket_id.clone()),

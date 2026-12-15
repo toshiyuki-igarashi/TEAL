@@ -99,6 +99,13 @@ enum teal_nl_commands {
 };
 #define TEAL_CMD_MAX (__TEAL_CMD_MAX - 1)
 
+/* TEAL_CMD_INFO wire subtypes (not enum ticket_event_type values). */
+enum teal_info_evt {
+    TEAL_INFO_TICKET_CONSUMED = 0,
+    TEAL_INFO_TICKET_EXPIRED = 1,
+    TEAL_INFO_EPOCH_MISMATCH = 2,
+};
+
 /*
  * 2. 属性定義 (Attributes / TLV)
  */
@@ -168,8 +175,10 @@ enum teal_nl_attrs {
     TEAL_ATTR_GUARD_COMMIT_VERSION = 56, // u16 REGISTER capability
     TEAL_ATTR_RUNTIME_MODE = 57,        // u32 REGISTER: 0=AUDIT, 1=ENFORCE
     TEAL_ATTR_RECOVERY_STATE = 58,      // u8 STATUS: 0=RECOVERING, 1=READY
-    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: handshake version 1
+    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: handshake v4 (typed INFO rejection evidence)
 
+    TEAL_ATTR_KERNEL_EPOCH = 60, /* u32: epoch at decision commit */
+    TEAL_ATTR_EVENT_TIME_NS = 61, /* u64: CLOCK_REALTIME at commit */
     __TEAL_ATTR_MAX,
 };
 #define TEAL_ATTR_MAX (__TEAL_ATTR_MAX - 1)
@@ -435,9 +444,8 @@ static DECLARE_WORK(teal_daemon_disconnect_work,
  * Called only by Generic Netlink control handlers, never on the LSM fast path.
  */
 static inline int
-teal_nl_check_authorized(const struct genl_info *info)
+teal_nl_check_authorized_locked(const struct genl_info *info)
 {
-    unsigned long flags;
     u32 registered_rx, registered_tx;
     int registered_tgid;
     struct teal_daemon_owner *owner;
@@ -449,17 +457,14 @@ teal_nl_check_authorized(const struct genl_info *info)
     if (genl_info_net(info) != &init_net)
         return -EPERM;
 
-    /* Snapshot the connection owner atomically with respect to the
-     * REGISTER and NETLINK_URELEASE state transitions.
-     */
-    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    /* The caller holds the lock through the authorization decision. */
+    lockdep_assert_held(&teal_daemon_state_lock);
     registered_rx = (u32)atomic_read(&teal_daemon_rx_portid);
     registered_tx = (u32)atomic_read(&teal_daemon_tx_portid);
     registered_tgid = atomic_read(&teal_daemon_tgid);
     owner = rcu_dereference_protected(teal_current_daemon_owner,
                           lockdep_is_held(&teal_daemon_state_lock));
     is_owner = owner && owner->tgid_pid == task_tgid(current);
-    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
     if (!registered_rx || !registered_tx || registered_tgid <= 0)
         return -ENOTCONN;
@@ -469,6 +474,17 @@ teal_nl_check_authorized(const struct genl_info *info)
         return -EPERM;
 
     return 0;
+}
+
+static inline int teal_nl_check_authorized(const struct genl_info *info)
+{
+    unsigned long flags;
+    int rc;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    return rc;
 }
 
 // --- プロトタイプ宣言 ---
@@ -823,8 +839,7 @@ static atomic64_t teal_next_id = ATOMIC64_INIT(1);           // 競合を防ぐ�
 #define TEAL_MODE_ENFORCE  0
 #define TEAL_MODE_AUDIT    1
 
-static void teal_req_detach_free(struct teal_request *req);
-static int teal_req_wait(struct teal_request *req);
+static int teal_req_wait_and_detach(struct teal_request *req);
 static inline int teal_decision_to_rc(int decision);
 static struct teal_request *teal_req_build(const char *action,
                                            const char *target_name,
@@ -903,8 +918,8 @@ int teal_wait_for_approval(const char *action,
         return 0;
     }
 
-    decision = teal_req_wait(req);
-    teal_req_detach_free(req);
+    decision = teal_req_wait_and_detach(req);
+    kfree(req);
 
     return teal_decision_to_rc(decision);
 }
@@ -1201,75 +1216,79 @@ static struct teal_request *teal_req_build(const char *action,
 #define TEAL_DECISION_TIMEOUT_HZ    msecs_to_jiffies(3000)  // 3000ms = 3秒
 #define TEAL_DECISION_APPROVE       1                       // 0 (ALLOW)
 
-int teal_req_wait(struct teal_request *req)
+static int teal_req_wait_and_detach(struct teal_request *req)
 {
     long remaining;
+    int decision;
+    int rc;
 
-    // 無期限待ちではなく、最大3秒でタイムアウトさせる
     remaining = wait_event_interruptible_timeout(
         teal_ctl_wait_queue,
         READ_ONCE(req->decision) != 0,
         TEAL_DECISION_TIMEOUT_HZ
     );
 
+    /* Close the request under the same lock as APPROVE/DENY and FLUSH.
+     * Prefer a committed decision even if timeout or signal raced it.
+     * Once detached, a late reply cannot change the fallback result.
+     */
+    spin_lock(&teal_ctl_lock);
+    decision = req->decision;
+    list_del(&req->list);
+    spin_unlock(&teal_ctl_lock);
+
+    if (decision)
+        return decision;
     if (remaining == 0) {
-        int rc;
-
-        /* A reply may race the timeout: prefer any already-set decision. */
-        if (READ_ONCE(req->decision))
-            return READ_ONCE(req->decision);
-
         rc = teal_guard_failure_decision(req, "TIMEOUT", 0);
         return rc == 0 ? TEAL_DECISION_APPROVE : rc;
-    } else if (remaining < 0) {
-        return -EINTR;
     }
-
-    return req->decision;
+    if (remaining < 0)
+        return -EINTR;
+    return -EIO;
 }
 
 static int teal_req_enqueue(struct teal_request *req, u8 teal_mode)
 {
+    unsigned long flags;
     int rc;
     req->id = atomic64_inc_return(&teal_next_id);
-
-    /* Before READY, do not dispatch ENFORCE requests to a half-started
-     * daemon. The caller immediately classifies using the last active Guard.
-     * This gate is separate from the committed policy/current Epoch.
-     */
-    if (teal_mode != TEAL_MODE_AUDIT &&
-        !atomic_read(&teal_daemon_ready))
-        return -EAGAIN;
 
     if (teal_mode == TEAL_MODE_AUDIT) {
         req->flags |= TEAL_REQ_F_AUDIT;
         /* AUDITモード: リストに入れずに即送信 */
         return teal_genl_send_req(req, teal_mode);
-    } else {
-        /* ENFORCEモード: 判定を待つためにリストに登録 */
-        spin_lock(&teal_ctl_lock);
-        list_add_tail(&req->list, &teal_ctl_list);
-        spin_unlock(&teal_ctl_lock);
-
-        /* Netlinkで判定要求を送信 */
-        rc = teal_genl_send_req(req, teal_mode);
-        
-        /* ★ 送信に失敗した場合、リストから外さないとプロセスが永遠に眠り続ける */
-        if (rc < 0) {
-            spin_lock(&teal_ctl_lock);
-            list_del(&req->list);
-            spin_unlock(&teal_ctl_lock);
-        }
-        return rc;
     }
-}
 
-static void teal_req_detach_free(struct teal_request *req)
-{
+    /* Serialize READY and insertion with the epoch/owner publication.
+     * Requests admitted before READY closes are visible to the flush.
+     * Lock order: daemon_state_lock -> ctl_lock.
+     */
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    if (!atomic_read(&teal_daemon_ready)) {
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+        return -EAGAIN;
+    }
     spin_lock(&teal_ctl_lock);
-    list_del(&req->list);
+    list_add_tail(&req->list, &teal_ctl_list);
     spin_unlock(&teal_ctl_lock);
-    kfree(req);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+
+    /* No Netlink send or Guard classification under either spinlock. */
+    rc = teal_genl_send_req(req, teal_mode);
+    if (rc < 0) {
+        spin_lock(&teal_ctl_lock);
+        if (req->decision) {
+            /* A reply or flush already committed a decision. Leave the
+             * entry for wait_and_detach, not the Guard failure path.
+             */
+            rc = 0;
+        } else {
+            list_del(&req->list);
+        }
+        spin_unlock(&teal_ctl_lock);
+    }
+    return rc;
 }
 
 static inline int teal_decision_to_rc(int decision)
@@ -1287,25 +1306,106 @@ static inline int teal_decision_to_rc(int decision)
 
 static struct workqueue_struct *teal_wq;
 
-static int handle_approve_deny(u64 id, bool approve)
+/* Pure check: caller must hold daemon_state_lock across the epoch/READY
+ * snapshot and the subsequent decision commit.
+ */
+static int teal_approve_epoch_status(u32 decision_epoch, u32 kernel_epoch,
+                                    bool ready)
 {
-    int new_dec = approve ? 1 : -EACCES;
+    if (!decision_epoch)
+        return -EINVAL;
+    if (decision_epoch != kernel_epoch)
+        return -ESTALE;
+    if (!ready)
+        return -EAGAIN;
+    return 0;
+}
+
+/* Count every actual pending-request DENY caused by an epoch mismatch,
+ * independently of the rate limit on diagnostic logs.
+ */
+static atomic64_t teal_approve_epoch_mismatch_count = ATOMIC64_INIT(0);
+
+static int teal_genl_send_epoch_mismatch(const struct teal_request *req,
+                                         u32 portid, u32 decision_epoch,
+                                         u32 kernel_epoch, u64 event_time_ns);
+static atomic64_t teal_epoch_mismatch_notify_dropped = ATOMIC64_INIT(0);
+
+static int handle_approve_deny(const struct genl_info *info, u64 id,
+                               bool approve, u32 decision_epoch)
+{
     struct teal_request *req;
+    unsigned long flags;
+    u32 kernel_epoch = 0, audit_portid = 0;
+    u64 event_time_ns = 0;
+    struct teal_request *audit_req = NULL;
+    bool committed = false;
+    int rc;
 
+    /* Same state lock as epoch publication, READY and disconnect. Hold
+     * it through the decision write; ctl_lock protects request lifetime.
+     */
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    if (rc)
+        goto out_state;
+
+    rc = -ENOENT;
     spin_lock(&teal_ctl_lock);
-
     list_for_each_entry(req, &teal_ctl_list, list) {
-        if (req->id == id && req->decision == 0) {
-            WRITE_ONCE(req->decision, new_dec);
-            spin_unlock(&teal_ctl_lock);
+        if (req->id != id || req->decision != 0)
+            continue;
 
-            wake_up_interruptible(&teal_ctl_wait_queue);
-            return 0;
+        rc = 0;
+        if (approve) {
+            kernel_epoch = (u32)atomic_read(&teal_current_epoch);
+            rc = teal_approve_epoch_status(decision_epoch, kernel_epoch,
+                                          atomic_read(&teal_daemon_ready));
+        }
+        WRITE_ONCE(req->decision, approve && !rc ?
+                   TEAL_DECISION_APPROVE : -EACCES);
+        committed = true;
+        if (rc == -ESTALE) {
+            /* Copy only on actual mismatch, while req is still owned by
+             * the pending list. Never dereference req after unlock/wakeup. */
+            audit_portid = (u32)atomic_read(&teal_daemon_rx_portid);
+            event_time_ns = ktime_get_real_ns();
+            audit_req = kmemdup(req, sizeof(*req), GFP_ATOMIC);
+        }
+        break;
+    }
+    spin_unlock(&teal_ctl_lock);
+out_state:
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+
+    if (committed) {
+        wake_up_interruptible(&teal_ctl_wait_queue);
+        if (rc == -ESTALE) {
+            u64 total = (u64)atomic64_inc_return(
+                &teal_approve_epoch_mismatch_count);
+
+            pr_warn_ratelimited("TEAL: EPOCH_MISMATCH trans_id=%llu decision_epoch=%u kernel_epoch=%u verdict=DENY total=%llu\n",
+                                (unsigned long long)id, decision_epoch,
+                                kernel_epoch, (unsigned long long)total);
+            /* Best effort on the existing RX lane; no wait for teald.
+             * Failure cannot change the already committed DENY. */
+            if (!audit_req || teal_genl_send_epoch_mismatch(audit_req,
+                    audit_portid, decision_epoch, kernel_epoch, event_time_ns)) {
+                u64 dropped = (u64)atomic64_inc_return(
+                    &teal_epoch_mismatch_notify_dropped);
+                pr_warn_ratelimited("TEAL: EPOCH_MISMATCH notification lost trans_id=%llu dropped=%llu\n",
+                                    (unsigned long long)id,
+                                    (unsigned long long)dropped);
+            }
+            kfree(audit_req);
+        } else if (rc == -EINVAL || rc == -EAGAIN) {
+            pr_warn_ratelimited("TEAL: %s trans_id=%llu decision_epoch=%u kernel_epoch=%u verdict=DENY\n",
+                                rc == -EINVAL ? "EPOCH_INVALID" : "NOT_READY",
+                                (unsigned long long)id, decision_epoch,
+                                kernel_epoch);
         }
     }
-
-    spin_unlock(&teal_ctl_lock);
-    return -ENOENT;
+    return rc;
 }
 
 /**
@@ -1793,6 +1893,28 @@ static int teal_guard_check_slot(const struct teal_guard_staging *s,
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
+static void teal_approve_epoch_status_kunit(struct kunit *test)
+{
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(5, 5, true), 0);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(5, 6, true), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(6, 5, true), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(5, 0, false), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(0, 5, true), -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(0, 0, false), -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(5, 5, false), -EAGAIN);
+    KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(5, 6, false), -ESTALE);
+}
+
+static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_approve_epoch_status_kunit),
+    {}
+};
+static struct kunit_suite teal_approve_epoch_suite = {
+    .name = "teal-approve-epoch",
+    .test_cases = teal_approve_epoch_cases,
+};
+kunit_test_suite(teal_approve_epoch_suite);
+
 static void teal_guard_path_validation_kunit(struct kunit *test)
 {
     KUNIT_EXPECT_TRUE(test, teal_guard_valid_path("/etc/hostname", 13));
@@ -2301,7 +2423,7 @@ static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch)
         ret = nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE,
                           (u32)atomic_read(&teal_runtime_mode));
     if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 1);
+        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 4);
     if (ret) {
         genlmsg_cancel(reply, hdr);
         nlmsg_free(reply);
@@ -2403,10 +2525,14 @@ static int teal_nl_recv_register(struct sk_buff *skb,
         teal_guard_discard_staging();
         new_owner->generation =
             atomic64_inc_return(&teal_guard_daemon_generation);
-        /* Close READY before invalidating the old Epoch and tickets. */
+        /* Close READY before invalidating the old Epoch and tickets.
+         * All runtime epoch/READY writes use daemon_state_lock.
+         */
+        spin_lock_irqsave(&teal_daemon_state_lock, flags);
         atomic_set(&teal_daemon_ready, 0);
-        /* 旧セッションのキャッシュと待機要求を破棄 */
         atomic_set(&teal_current_epoch, 0);
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+        /* 旧セッションのキャッシュと待機要求を破棄 */
         teal_flush_all_queues_locked();
 
         spin_lock_irqsave(&teal_daemon_state_lock, flags);
@@ -2549,20 +2675,22 @@ static struct notifier_block teal_nl_nb = {
 static int teal_nl_recv_approve(struct sk_buff *skb, struct genl_info *info)
 {
     u64 trans_id;
-    int rc;
+    u32 decision_epoch = 0;
 
-    /* 送信元認証 */
-    rc = teal_nl_check_authorized(info);
-    if (rc)
-        return rc;
-
-    if (!info->attrs[TEAL_ATTR_TRANS_ID])
+    if (!info || !info->attrs[TEAL_ATTR_TRANS_ID] ||
+        nla_len(info->attrs[TEAL_ATTR_TRANS_ID]) != sizeof(u64))
         return -EINVAL;
-
     trans_id = nla_get_u64(info->attrs[TEAL_ATTR_TRANS_ID]);
-    
-    /* 既存の handle_approve_deny 関数をそのまま再利用 */
-    return handle_approve_deny(trans_id, true);
+
+    /* Missing/invalid epoch is never an approval. If a valid ID reached
+     * the handler, resolve the pending request as DENY, not as a timeout.
+     * Sender authentication takes place at the decision commit.
+     */
+    if (info->attrs[TEAL_ATTR_EPOCH] &&
+        nla_len(info->attrs[TEAL_ATTR_EPOCH]) == sizeof(u32))
+        decision_epoch = nla_get_u32(info->attrs[TEAL_ATTR_EPOCH]);
+
+    return handle_approve_deny(info, trans_id, true, decision_epoch);
 }
 
 /*
@@ -2571,19 +2699,13 @@ static int teal_nl_recv_approve(struct sk_buff *skb, struct genl_info *info)
 static int teal_nl_recv_deny(struct sk_buff *skb, struct genl_info *info)
 {
     u64 trans_id;
-    int rc;
 
-    /* 送信元認証 */
-    rc = teal_nl_check_authorized(info);
-    if (rc)
-        return rc;
-
-    if (!info->attrs[TEAL_ATTR_TRANS_ID])
+    if (!info || !info->attrs[TEAL_ATTR_TRANS_ID] ||
+        nla_len(info->attrs[TEAL_ATTR_TRANS_ID]) != sizeof(u64))
         return -EINVAL;
-
     trans_id = nla_get_u64(info->attrs[TEAL_ATTR_TRANS_ID]);
-    
-    return handle_approve_deny(trans_id, false);
+
+    return handle_approve_deny(info, trans_id, false, 0);
 }
 
 /*
@@ -2909,6 +3031,47 @@ out_unlock:
 
 static atomic_t teal_nl_seq = ATOMIC_INIT(0); // カーネル発信メッセージのシーケンス番号
 
+/* INFO subtype for actual rejection: no ticket lookup, no current-task TTY
+ * lookup (this executes in the daemon's context), no ACK wait. */
+static int teal_genl_send_epoch_mismatch(const struct teal_request *req,
+                                         u32 portid, u32 decision_epoch,
+                                         u32 kernel_epoch, u64 event_time_ns)
+{
+    struct sk_buff *skb;
+    void *hdr;
+
+    if (!portid)
+        return -ENOTCONN;
+    skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
+    if (!skb)
+        return -ENOMEM;
+    hdr = genlmsg_put(skb, 0, atomic_inc_return(&teal_nl_seq),
+                      &teal_nl_family, 0, TEAL_CMD_INFO);
+    if (!hdr)
+        goto fail;
+    if (nla_put_u8(skb, TEAL_ATTR_INFO_EVT, TEAL_INFO_EPOCH_MISMATCH) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_TRANS_ID, req->id, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_EPOCH, decision_epoch) ||
+        nla_put_u32(skb, TEAL_ATTR_KERNEL_EPOCH, kernel_epoch) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_EVENT_TIME_NS, event_time_ns, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_UID, req->uid) ||
+        nla_put_u32(skb, TEAL_ATTR_PID, req->pid) ||
+        nla_put_string(skb, TEAL_ATTR_PROGRAM, req->program[0] ? req->program : "-") ||
+        nla_put_string(skb, TEAL_ATTR_ACTION, req->action[0] ? req->action : "-") ||
+        nla_put_string(skb, TEAL_ATTR_TARGET, req->target[0] ? req->target : "-") ||
+        nla_put_u32(skb, TEAL_ATTR_TARGET_DEV, req->target_dev) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_TARGET_INO, req->target_ino, TEAL_ATTR_UNSPEC) ||
+        nla_put_string(skb, TEAL_ATTR_NEW_TARGET, req->new_target[0] ? req->new_target : "-") ||
+        nla_put_u32(skb, TEAL_ATTR_NEW_TARGET_DEV, req->new_target_dev) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, req->new_target_ino, TEAL_ATTR_UNSPEC))
+        goto fail;
+    genlmsg_end(skb, hdr);
+    return genlmsg_unicast(&init_net, skb, portid);
+fail:
+    nlmsg_free(skb);
+    return -EMSGSIZE;
+}
+
 /*
  * 【送信ヘルパー】REQ (承認依頼 / 監査ログ) メッセージの送信
  * 対象: Slow Path (ENFORCEモードの判定待ち、およびAUDITモードのログ送出)
@@ -3002,7 +3165,7 @@ static int teal_genl_send_req(struct teal_request *req, u8 teal_mode)
 }
 
 /*
- * 【送信ヘルパー】INFO (チケット消費・期限切れ) メッセージの送信
+ * 【送信ヘルパー】INFO のチケット消費・期限切れサブタイプ
  * 対象: Fast Path (CONSUMED / EXPIRED)
  */
 static int teal_genl_send_info(struct teal_log_entry *log)
@@ -3027,7 +3190,9 @@ static int teal_genl_send_info(struct teal_log_entry *log)
     }
 
     /* 文字列（パス）を含めず、IDと数値のみで構成された軽量なパッキング */
-    nla_put_u8(skb, TEAL_ATTR_INFO_EVT, (log->type == TICKET_CONSUMED) ? 0 : 1);
+    nla_put_u8(skb, TEAL_ATTR_INFO_EVT,
+               log->type == TICKET_CONSUMED ? TEAL_INFO_TICKET_CONSUMED :
+                                              TEAL_INFO_TICKET_EXPIRED);
     nla_put_u64_64bit(skb, TEAL_ATTR_TICKET_ID, log->ticket_id, TEAL_ATTR_UNSPEC);
     nla_put_u32(skb, TEAL_ATTR_UID, log->uid);
     nla_put_u32(skb, TEAL_ATTR_USES_LEFT, log->uses_left_snapshot);

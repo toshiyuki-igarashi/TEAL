@@ -156,7 +156,13 @@ fn format_output(entry: &AuditLogEntry, index: &TicketIndex, mode: OutputMode) {
     let new_target_str = new_target_opt.unwrap_or_else(|| "-".to_string());
 
     // --- TTY判定と色付け ---
-    let raw_result = extract_result(entry);
+    let raw_result = if let AuthInfo::KernelRejection { kernel_rejection } = &entry.auth_info {
+        format!("DENY ({} {}->{}, trans_id={})", kernel_rejection.reason,
+            kernel_rejection.decision_epoch, kernel_rejection.kernel_epoch,
+            entry.transaction_id.map(|v| v.to_string()).unwrap_or_else(|| "unknown".to_string()))
+    } else {
+        extract_result(entry)
+    };
 
     let is_tty = std::io::stdout().is_terminal();
 
@@ -218,6 +224,7 @@ fn extract_log_type(entry: &AuditLogEntry) -> &'static str {
         LogType::TicketConsumed => "TICKET_CONSUMED",
         LogType::TicketExpired => "TICKET_EXPIRED",
         LogType::NotManaged => "NOT_MANAGED",
+        LogType::EpochMismatch => "EPOCH_MISMATCH",
     }
 }
 
@@ -230,7 +237,7 @@ fn extract_rule_id(entry: &AuditLogEntry) -> &str {
 
         // 2. Fast Path (TicketConsumed, TicketExpired)
         // 判定結果が存在しないため、ご要望に基づき "-" を返す
-        AuthInfo::FastPath { .. } => "-",
+        AuthInfo::FastPath { .. } | AuthInfo::KernelRejection { .. } => "-",
     }
 }
 
@@ -238,6 +245,7 @@ fn extract_result(entry: &AuditLogEntry) -> String {
     match &entry.auth_info {
         // Fast Path の場合: チケットを使用して実行された＝自動的に許可(キャッシュヒット)
         AuthInfo::FastPath { .. } => "FAST PATH".to_string(),
+        AuthInfo::KernelRejection { .. } => "DENY".to_string(),
         // Slow Path の場合: ポリシーエンジンによる判定結果（Effect::Allow または Deny）を返す
         AuthInfo::SlowPath { policy_eval, .. } => {
             // ※ decision (Effect enum) が Display や Debug を実装している前提です
@@ -251,6 +259,7 @@ fn extract_ticket_id(entry: &AuditLogEntry) -> String {
     match &entry.auth_info {
         // FastPathの場合: 消費したチケットIDを返す
         AuthInfo::FastPath { ticket_context } => ticket_context.ticket_id.clone(),
+        AuthInfo::KernelRejection { .. } => "-".to_string(),
         // SlowPathの場合: チケットが発行されていればそのIDを、なければ "-" を返す
         AuthInfo::SlowPath { policy_eval, .. } => {
             if let Some(issued) = &policy_eval.issued_ticket {
@@ -675,6 +684,10 @@ fn collect_profile_events(
         // 3. ターゲット別フィルタ
         match target {
             ProfileTarget::AllowDraft => {
+                // A stale authorization is not evidence for a new ALLOW rule.
+                if entry.log_type == LogType::EpochMismatch {
+                    continue;
+                }
                 let result = extract_result(&entry);
                 let rule_id = extract_rule_id(&entry);
 
@@ -1511,4 +1524,31 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod c1c2_epoch_mismatch_logview_tests {
+    use super::*;
+
+    #[test]
+    fn c1c2_epoch_mismatch_logview_parses_actual_denial() {
+        let json = serde_json::json!({
+            "ver":"1.6", "id":"test-rejection", "type":"EPOCH_MISMATCH",
+            "ts":"2026-12-13T07:00:00Z", "host":"test", "epoch":5,
+            "transaction_id":42,
+            "syscall_context":{
+                "uid":1001,"user":"test","pid":100,"action":"READ",
+                "subject":{"path":"/usr/bin/cat","hash":"HASH_NOT_CALCULATED"},
+                "object":{"kind":"unknown","path":"/opt/teal-test/dummy","inode":123,"device_id":10}
+            },
+            "kernel_rejection":{"reason":"EPOCH_MISMATCH","decision_epoch":5,"kernel_epoch":6,"verdict":"deny"}
+        });
+        let mut index = TicketIndex::new();
+        let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+        assert_eq!(extract_log_type(&entry), "EPOCH_MISMATCH");
+        assert_eq!(extract_result(&entry), "DENY");
+        assert_eq!(extract_ticket_id(&entry), "-");
+        assert_eq!(resolve_target_path(&entry, &index).0, "/opt/teal-test/dummy");
+        assert!(index.is_empty());
+    }
 }

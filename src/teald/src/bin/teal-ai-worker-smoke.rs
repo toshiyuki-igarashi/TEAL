@@ -35,6 +35,7 @@ use uuid::Uuid;
 fn audit_entry(id: String, effect: Effect, log_type: LogType) -> AuditLogEntry {
     let denied = matches!(&effect, Effect::Deny);
     AuditLogEntry {
+        transaction_id: None,
         ver: "1.5".into(),
         id,
         ts: Utc::now(),

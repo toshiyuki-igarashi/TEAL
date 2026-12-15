@@ -158,7 +158,7 @@ pub fn is_target_for_ai(log: &AuditLogEntry) -> bool {
 
     match &log.auth_info {
         // Fast Pathは対象外
-        AuthInfo::FastPath { .. } => false,
+        AuthInfo::FastPath { .. } | AuthInfo::KernelRejection { .. } => false,
 
         AuthInfo::SlowPath { policy_eval, .. } => {
             // 管理対象外は除外
@@ -235,6 +235,7 @@ mod tests {
 
     fn make_test_audit_entry(ticket_id: Option<&str>, effect: Effect) -> AuditLogEntry {
         AuditLogEntry {
+            transaction_id: None,
             ver: "1.5".to_string(),
             id: "evt-001".to_string(),
             ts: Utc::now(),

@@ -844,7 +844,7 @@ pub struct PendingEntry {
     // --- 1. Identity & Traceability (Section 6.1) ---
     /// 監査用ID (UUID v7推奨)。ログやSIEMでの検索キー。
     pub audit_id: String,
-    /// カーネル応答用ID (u64)。teald内部でのみ使用し、ログには出さない。
+    /// カーネル応答用ID (u64)。Kernel起源の拒否監査との相関にも使用する。
     pub transport_id: u64,
     /// リクエスト発生時刻
     pub timestamp: DateTime<Utc>,

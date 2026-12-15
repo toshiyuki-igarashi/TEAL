@@ -32,7 +32,7 @@ use teal_policy_engine::util::{ktime_prefix, u32_to_str, uid_to_name};
 
 use self::schema::{
     AuditLogEntry, AuthInfo, IssuedTicketInfo, LogType, ObjectInfo, PolicyEvalResult, SubjectInfo,
-    SyscallContext, TicketRef,
+    SyscallContext, TicketRef, KernelRejectionInfo,
 };
 use crate::ai::collector::{collect_ai_event, run_ai_analysis_worker, AiCollector};
 use crate::ai::types::AiEvent;
@@ -153,6 +153,64 @@ impl EvidenceManager {
     // Fast Path (Ticket Consumed)
     // ==========================================
 
+    /// Queue kernel evidence independently of policy snapshots and tickets.
+    /// Disk persistence is performed by the existing evidence writer.
+    pub async fn log_epoch_mismatch_static(event: crate::netlink::EpochMismatchEvent) -> anyhow::Result<()> {
+        let entry = Self::epoch_mismatch_entry(event)?;
+        Self::instance().send_entry(entry).await;
+        Ok(())
+    }
+
+    fn epoch_mismatch_entry(event: crate::netlink::EpochMismatchEvent) -> anyhow::Result<AuditLogEntry> {
+        let req = event.req;
+        let ts = chrono::DateTime::<Utc>::from_timestamp(
+            (event.event_time_ns / 1_000_000_000) as i64,
+            (event.event_time_ns % 1_000_000_000) as u32,
+        ).ok_or_else(|| anyhow::anyhow!("invalid kernel rejection timestamp"))?;
+        let has_new_target = req.new_target_ino != 0 || req.new_target_dev != 0;
+        Ok(AuditLogEntry {
+            ver: "1.6".to_string(),
+            id: Uuid::new_v4().to_string(),
+            log_type: LogType::EpochMismatch,
+            ts,
+            host: get_hostname(),
+            epoch: event.decision_epoch,
+            transaction_id: Some(req.trans_id),
+            syscall_context: SyscallContext {
+                uid: req.uid,
+                user: uid_to_name(req.uid).unwrap_or_else(|_| req.uid.to_string()),
+                pid: req.pid,
+                action: req.action,
+                subject: SubjectInfo {
+                    path: req.program,
+                    hash: "HASH_NOT_CALCULATED".to_string(),
+                    applet: None,
+                    script_path: None,
+                    args: None,
+                    session_tty: None,
+                },
+                object: ObjectInfo {
+                    kind: "unknown".to_string(),
+                    path: req.target,
+                    inode: req.target_ino,
+                    device_id: u64::from(req.target_dev),
+                    new_path: has_new_target.then_some(req.new_target),
+                    new_inode: has_new_target.then_some(req.new_target_ino),
+                    new_device_id: has_new_target.then_some(u64::from(req.new_target_dev)),
+                },
+            },
+            environment_context: None,
+            auth_info: AuthInfo::KernelRejection {
+                kernel_rejection: KernelRejectionInfo {
+                    reason: "EPOCH_MISMATCH".to_string(),
+                    decision_epoch: event.decision_epoch,
+                    kernel_epoch: event.kernel_epoch,
+                    verdict: Effect::Deny,
+                },
+            },
+        })
+    }
+
     /// 便利関数: static アクセス
     pub fn instance() -> &'static EvidenceManager {
         GLOBAL_MANAGER.get().unwrap_or_else(|| {
@@ -196,6 +254,7 @@ impl EvidenceManager {
             ts: Utc::now(),
             host: get_hostname(),
             epoch: ticket.epoch,
+            transaction_id: None,
             syscall_context: SyscallContext {
                 uid: event_log.uid,
                 user: uid_to_name(event_log.uid).unwrap_or_else(|_| "".to_string()),
@@ -295,6 +354,7 @@ impl EvidenceManager {
             ts: Utc::now(),
             host: get_hostname(),
             epoch: pending.policy_epoch,
+            transaction_id: (pending.transport_id != 0).then_some(pending.transport_id),
             syscall_context: SyscallContext {
                 uid: pending.subject.uid,
                 user: uid_to_name(pending.subject.uid).unwrap_or_else(|_| "".to_string()),
@@ -386,6 +446,7 @@ impl EvidenceManager {
             ts: Utc::now(),
             host: get_hostname(),
             epoch: ticket.epoch,
+            transaction_id: None,
             syscall_context: SyscallContext {
                 uid: draft.uid,
                 user: uid_to_name(ticket.uid).unwrap_or_else(|_| "".to_string()),
@@ -486,6 +547,7 @@ impl EvidenceManager {
             ts: Utc::now(),
             host: get_hostname(),
             epoch: pending_ctl.epoch,
+            transaction_id: None,
             syscall_context: SyscallContext {
                 uid: pending_ctl.initiator_uid,
                 user: pending_ctl.initiator_user.clone(),
@@ -947,5 +1009,46 @@ pub fn invalidate_hash_cache_for_request(req: &Request) {
         }
 
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod c1c2_epoch_mismatch_evidence_tests {
+    use super::*;
+    use crate::netlink::{EpochMismatchEvent, TealReq};
+
+    #[test]
+    fn c1c2_epoch_mismatch_evidence_without_policy_or_ticket() {
+        let event = EpochMismatchEvent {
+            req: TealReq {
+                trans_id: 42,
+                uid: 1001,
+                pid: 100,
+                program: "/usr/bin/cat".into(),
+                action: "READ".into(),
+                target: "/opt/teal-test/dummy".into(),
+                target_dev: 10,
+                target_ino: 123,
+                ..Default::default()
+            },
+            decision_epoch: 5,
+            kernel_epoch: 6,
+            event_time_ns: 1_765_000_000_000_000_000,
+        };
+        let entry = EvidenceManager::epoch_mismatch_entry(event).unwrap();
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["type"], "EPOCH_MISMATCH");
+        assert_eq!(json["transaction_id"], 42);
+        assert_eq!(json["epoch"], 5);
+        assert_eq!(json["kernel_rejection"]["kernel_epoch"], 6);
+        assert_eq!(json["kernel_rejection"]["verdict"], "deny");
+        assert!(json.get("policy_eval").is_none());
+        assert!(json.get("ticket_context").is_none());
+        assert!(crate::ai::collector::collect_ai_event(&entry).is_none());
+        let restored: AuditLogEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.log_type, LogType::EpochMismatch);
+        assert_eq!(restored.transaction_id, Some(42));
+        assert_eq!(restored.syscall_context.object.inode, 123);
+        assert!(matches!(restored.auth_info, AuthInfo::KernelRejection { .. }));
     }
 }

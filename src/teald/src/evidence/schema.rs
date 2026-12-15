@@ -38,6 +38,9 @@ pub enum LogType {
 
     /// 7. Internal: ポリシーの対象外
     NotManaged,
+
+    /// Kernel-confirmed stale APPROVE denial, not a policy DENY.
+    EpochMismatch,
 }
 
 // 共通ヘッダー的なトップレベル構造
@@ -51,6 +54,11 @@ pub struct AuditLogEntry {
     pub host: String,
 
     pub epoch: u32, // 判定に適用されたポリシーのepoch
+
+    /// Kernel transaction ID, scoped to the running kernel instance.
+    /// Slow-path policy evaluation is not confirmation of the kernel verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<u64>,
 
     // 1. Reality (共通)
     pub syscall_context: SyscallContext,
@@ -162,6 +170,9 @@ pub enum AuthInfo {
     FastPath {
         ticket_context: TicketRef,
     },
+    KernelRejection {
+        kernel_rejection: KernelRejectionInfo,
+    },
 }
 
 // untagged の自動導出は内部フィールドのデシリアライズエラーを
@@ -174,7 +185,18 @@ impl<'de> Deserialize<'de> for AuthInfo {
     {
         let value = serde_json::Value::deserialize(deserializer)?;
 
-        if value.get("policy_eval").is_some() || value.get("mpa_proof").is_some() {
+        if value.get("kernel_rejection").is_some() {
+            if value.get("policy_eval").is_some() || value.get("mpa_proof").is_some()
+                || value.get("ticket_context").is_some() {
+                return Err(D::Error::custom("ambiguous kernel rejection record"));
+            }
+            #[derive(Deserialize)]
+            struct KernelRejectionFields {
+                kernel_rejection: KernelRejectionInfo,
+            }
+            let fields: KernelRejectionFields = serde_json::from_value(value).map_err(D::Error::custom)?;
+            Ok(Self::KernelRejection { kernel_rejection: fields.kernel_rejection })
+        } else if value.get("policy_eval").is_some() || value.get("mpa_proof").is_some() {
             #[derive(Deserialize)]
             struct SlowPathFields {
                 policy_eval: PolicyEvalResult,
@@ -198,10 +220,18 @@ impl<'de> Deserialize<'de> for AuthInfo {
             })
         } else {
             Err(D::Error::custom(
-                "AuthInfo: expected policy_eval+mpa_proof or ticket_context",
+                "AuthInfo: expected policy_eval+mpa_proof, ticket_context or kernel_rejection",
             ))
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct KernelRejectionInfo {
+    pub reason: String,
+    pub decision_epoch: u32,
+    pub kernel_epoch: u32,
+    pub verdict: Effect,
 }
 
 /// ポリシー評価結果 (Policy Evaluation Result)
@@ -330,7 +360,7 @@ mod auth_info_compatibility_tests {
                 assert_eq!(policy_eval.issued_ticket.unwrap().ttl_sec, u64::MAX);
                 assert_eq!(mpa_proof.threshold, 0);
             }
-            AuthInfo::FastPath { .. } => panic!("expected SlowPath"),
+            _ => panic!("expected SlowPath"),
         }
     }
 
@@ -363,7 +393,7 @@ mod auth_info_compatibility_tests {
             AuthInfo::FastPath { ticket_context } => {
                 assert_eq!(ticket_context.ticket_id, "T-000000001");
             }
-            AuthInfo::SlowPath { .. } => panic!("expected FastPath"),
+            _ => panic!("expected FastPath"),
         }
     }
 }

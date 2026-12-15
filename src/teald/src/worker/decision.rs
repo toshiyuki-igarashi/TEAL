@@ -502,15 +502,17 @@ async fn reply_to_kernel(
     req: &Request,
     policy_result: &mut PolicyResult,
 ) -> Result<bool> {
+    // Preserve the evaluation Epoch even if the current snapshot changes.
+    let decision_epoch = policy_result.current_epoch;
     match &mut policy_result.decision {
         PolicyDecision::NotManaged => {
             // NotManaged is outside the TEAL policy domain. Preserve its
             // existing unbound, ticket_id=0 behaviour.
             if let Some(ticket) = policy_result.ticket.take() {
-                nl_tx.send_approve(req.id).await?;
+                nl_tx.send_approve(req.id, decision_epoch).await?;
                 queue_ticket(nl_tx, ticket, TicketCacheChoice::Unbound).await
             } else {
-                nl_tx.send_approve(req.id).await?;
+                nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
             }
         }
@@ -525,7 +527,7 @@ async fn reply_to_kernel(
                         ktime_prefix(), req.pid, req.uid,
                         req.audit_session_id, req.loginuid
                     );
-                    nl_tx.send_approve(req.id).await?;
+                    nl_tx.send_approve(req.id, decision_epoch).await?;
                     return Ok(false);
                 }
 
@@ -539,14 +541,14 @@ async fn reply_to_kernel(
                     })?;
 
                 // Preserve the existing low-latency reply ordering.
-                nl_tx.send_approve(req.id).await?;
+                nl_tx.send_approve(req.id, decision_epoch).await?;
                 let queued = queue_ticket(nl_tx, ticket, choice).await?;
                 if queued {
                     ACTIVE_TICKETS.insert(approved.ticket_id.clone(), approved);
                 }
                 Ok(queued)
             } else {
-                nl_tx.send_approve(req.id).await?;
+                nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
             }
         }
@@ -583,21 +585,21 @@ async fn reply_to_kernel(
                         ktime_prefix(), req.pid, req.uid,
                         req.audit_session_id, req.loginuid
                     );
-                    nl_tx.send_approve(req.id).await?;
+                    nl_tx.send_approve(req.id, decision_epoch).await?;
                     return Ok(false);
                 }
 
                 // Preserve the existing ordering and activity tracking.
                 ACTIVE_TICKETS.insert(approved.ticket_id.clone(), (**approved).clone());
-                nl_tx.send_approve(req.id).await?;
+                nl_tx.send_approve(req.id, decision_epoch).await?;
                 queue_ticket(nl_tx, ticket, choice).await
             } else {
-                nl_tx.send_approve(req.id).await?;
+                nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
             }
         }
         PolicyDecision::AuditOnly => {
-            nl_tx.send_approve(req.id).await?;
+            nl_tx.send_approve(req.id, decision_epoch).await?;
             Ok(false)
         }
         // No pre-approved MPA ticket: reject this syscall now, rather than
@@ -878,16 +880,22 @@ mod c5e_boundary_tests {
         allow: bool,
         cache: bool,
     ) -> Option<TicketPayload> {
+        let decision_epoch = result.current_epoch;
         let (writer, mut rx) = ticket_transition_test_writer();
         assert_eq!(reply_to_kernel(&writer, req, result).await.unwrap(), cache);
         match rx.try_recv().unwrap() {
-            NetlinkSendRequest::Approve(id) if allow => assert_eq!(id, req.id),
+            NetlinkSendRequest::Approve(id, epoch) if allow => {
+                assert_eq!((id, epoch), (req.id, decision_epoch));
+            }
             NetlinkSendRequest::Deny(id) if !allow => assert_eq!(id, req.id),
             _ => panic!("unexpected decision for request {}", req.id),
         }
         let payload = if cache {
             match rx.try_recv().unwrap() {
-                NetlinkSendRequest::TicketAdd(t) => Some(t),
+                NetlinkSendRequest::TicketAdd(t) => {
+                    assert_eq!(t.epoch, decision_epoch);
+                    Some(t)
+                }
                 _ => panic!("expected TICKET_ADD"),
             }
         } else {
@@ -898,6 +906,39 @@ mod c5e_boundary_tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         payload
+    }
+
+    #[tokio::test]
+    async fn c1b_reply_preserves_evaluation_epoch_without_snapshot() {
+        let req = request(123, "allow", LIVE, B);
+        for decision in [
+            PolicyDecision::Allow,
+            PolicyDecision::NotManaged,
+            PolicyDecision::AuditOnly,
+            PolicyDecision::Approved(Box::new(ApprovedTicket::default())),
+        ] {
+            let mut result = PolicyResult {
+                decision,
+                rule_id: None,
+                ticket: None,
+                current_epoch: 37,
+            };
+            // This path needs no initialized snapshot and performs no ACK wait.
+            reply(&req, &mut result, true, false).await;
+        }
+        for decision in [
+            PolicyDecision::Deny,
+            PolicyDecision::NeedApproval,
+            PolicyDecision::NoRuleMatched,
+        ] {
+            let mut result = PolicyResult {
+                decision,
+                rule_id: None,
+                ticket: None,
+                current_epoch: 37,
+            };
+            reply(&req, &mut result, false, false).await;
+        }
     }
 
     #[test]

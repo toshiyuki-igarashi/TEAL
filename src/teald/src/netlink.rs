@@ -49,6 +49,9 @@ static KERNEL_GUARD_VERSION: AtomicU32 = AtomicU32::new(0);
 static KERNEL_GUARD_COMMIT_VERSION: AtomicU32 = AtomicU32::new(0);
 // u32::MAX = not yet negotiated. Never assume AUDIT on missing data.
 static KERNEL_RUNTIME_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+// v4 requires decision Epoch on APPROVE and typed INFO rejection evidence.
+// v3 was the superseded draft with a separate rejection command.
+const READY_PROTOCOL_VERSION: u16 = 4;
 static KERNEL_READY_VERSION: AtomicU32 = AtomicU32::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1000);
 
@@ -107,8 +110,8 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
         if attr.nla_type.nla_type == TealAttr::ReadyVersion {
             let version = u16::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
             anyhow::ensure!(
-                version == 1,
-                "unsupported kernel READY handshake version={version}"
+                version == READY_PROTOCOL_VERSION,
+                "unsupported kernel READY handshake version={version}; expected {READY_PROTOCOL_VERSION} (typed INFO rejection evidence required)"
             );
             return Ok(version);
         }
@@ -118,8 +121,8 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
 
 fn ensure_ready_supported() -> Result<()> {
     anyhow::ensure!(
-        KERNEL_READY_VERSION.load(Ordering::Acquire) == 1,
-        "kernel does not advertise DAEMON_READY handshake v1"
+        KERNEL_READY_VERSION.load(Ordering::Acquire) == u32::from(READY_PROTOCOL_VERSION),
+        "kernel does not advertise READY handshake v4 (typed INFO rejection evidence required)"
     );
     Ok(())
 }
@@ -249,6 +252,8 @@ pub enum TealAttr {
     RuntimeMode = 57,
     RecoveryState = 58,
     ReadyVersion = 59,
+    KernelEpoch = 60,
+    EventTimeNs = 61,
 }
 impl NlAttrType for TealAttr {}
 
@@ -425,9 +430,20 @@ pub struct TealReq {
     pub loginuid: Option<u32>,
 }
 
+// INFO is a single kernel-to-daemon lane with subtype-specific payloads.
+const INFO_TICKET_CONSUMED: u8 = 0;
+const INFO_TICKET_EXPIRED: u8 = 1;
+const INFO_EPOCH_MISMATCH: u8 = 2;
+
+#[derive(Debug)]
+pub enum TealInfo {
+    TicketConsumed(TicketInfo),
+    TicketExpired(TicketInfo),
+    EpochMismatch(Box<EpochMismatchEvent>),
+}
+
 #[derive(Debug, Default)]
-pub struct TealInfo {
-    pub is_expired: bool, // INFO_EVT (0: CONSUMED, 1: EXPIRED)
+pub struct TicketInfo {
     pub ticket_id: u64,
     pub uid: u32,
     pub uses_left: u32,
@@ -441,10 +457,20 @@ pub struct TealInfo {
     pub new_target_ino: u64,
 }
 
+/// Actual kernel rejection, not a policy evaluation or a ticket event.
+#[derive(Debug)]
+pub struct EpochMismatchEvent {
+    pub req: TealReq,
+    pub decision_epoch: u32,
+    pub kernel_epoch: u32,
+    pub event_time_ns: u64,
+}
+
 // --- [定義] 送信リクエストの列挙型 ---
 #[derive(Debug)]
 pub enum NetlinkSendRequest {
-    Approve(u64),
+    // Transaction ID and the immutable Epoch of the policy decision.
+    Approve(u64, u32),
     Deny(u64),
     TicketAdd(TicketPayload),
     ModeSwitch(u32, oneshot::Sender<Result<()>>),
@@ -509,9 +535,9 @@ impl NlWriter {
         })
     }
 
-    pub async fn send_approve(&self, trans_id: u64) -> Result<()> {
+    pub async fn send_approve(&self, trans_id: u64, decision_epoch: u32) -> Result<()> {
         self.tx
-            .send(NetlinkSendRequest::Approve(trans_id))
+            .send(NetlinkSendRequest::Approve(trans_id, decision_epoch))
             .await
             .map_err(|_| anyhow::anyhow!("Failed to queue APPROVE"))
     }
@@ -779,6 +805,19 @@ pub async fn init_socket() -> Result<(
     let mut rx_sock = NlSocketHandle::connect(NlFamily::Generic, None, &[])?;
 
     let fd = rx_sock.as_raw_fd();
+    // Bind the RX peer to kernel port 0. Linux Netlink connected sockets
+    // reject unicast from other port IDs; nlmsg_pid is not authentication.
+    let mut kernel_peer: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    kernel_peer.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    if unsafe {
+        libc::connect(
+            fd,
+            (&kernel_peer as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    } != 0 {
+        return Err(std::io::Error::last_os_error()).context("connect RX to kernel peer");
+    }
     let size: i32 = 16 * 1024 * 1024; // ★ 16MB に変更
 
     unsafe {
@@ -1017,7 +1056,9 @@ pub async fn init_socket() -> Result<(
                     };
                 }
                 Incoming::Information(info) => {
-                    let _ = tx_audit.blocking_send(TealNetlinkMessage::Info(info));
+                    if tx_audit.blocking_send(TealNetlinkMessage::Info(info)).is_err() {
+                        eprintln!("{}[ERROR] INFO audit channel closed", ktime_prefix());
+                    }
                 }
                 Incoming::Ignore => {}
                 Incoming::Error(err_str) => {
@@ -1149,14 +1190,74 @@ fn parse_req_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
     Ok(req)
 }
 
+fn parse_epoch_mismatch(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<EpochMismatchEvent> {
+    // Called only after parse_info_msg validated the INFO subtype.
+    let mut decision_epoch = None;
+    let mut kernel_epoch = None;
+    let mut event_time_ns = None;
+    let mut seen = Vec::new();
+    for attr in msg.get_attr_handle().iter() {
+        let ty = attr.nla_type.nla_type;
+        // UNSPEC may occur more than once as 64-bit alignment padding.
+        if ty != TealAttr::Unspec {
+            anyhow::ensure!(!seen.contains(&ty), "duplicate rejection attribute");
+            seen.push(ty);
+        }
+        match ty {
+            TealAttr::Epoch => decision_epoch = Some(u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)),
+            TealAttr::KernelEpoch => kernel_epoch = Some(u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)),
+            TealAttr::EventTimeNs => event_time_ns = Some(u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)),
+            _ => {}
+        }
+    }
+    for required in [TealAttr::TransId, TealAttr::Uid, TealAttr::Pid,
+        TealAttr::Program, TealAttr::Action, TealAttr::Target,
+        TealAttr::TargetDev, TealAttr::TargetIno, TealAttr::NewTarget,
+        TealAttr::NewTargetDev, TealAttr::NewTargetIno] {
+        anyhow::ensure!(seen.contains(&required), "missing rejection attribute {required:?}");
+    }
+    let req = parse_req_msg(msg)?;
+    let decision_epoch = decision_epoch.context("missing decision epoch")?;
+    let kernel_epoch = kernel_epoch.context("missing kernel epoch")?;
+    let event_time_ns = event_time_ns.context("missing event time")?;
+    anyhow::ensure!(decision_epoch != 0 && decision_epoch != kernel_epoch,
+                    "not an epoch mismatch");
+    anyhow::ensure!(req.trans_id != 0 && req.pid != 0
+                    && !req.program.is_empty() && !req.action.is_empty() && !req.target.is_empty(),
+                    "missing rejection request context");
+    Ok(EpochMismatchEvent { req, decision_epoch, kernel_epoch, event_time_ns })
+}
+
 fn parse_info_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealInfo> {
-    let mut info = TealInfo::default();
+    anyhow::ensure!(genl_msg.cmd == TealCmd::Info, "wrong INFO command");
+    // TLVs are unordered. Find the discriminator before interpreting payload.
+    let mut event_type = None;
+    for attr in genl_msg.get_attr_handle().iter() {
+        if attr.nla_type.nla_type == TealAttr::InfoEvt {
+            anyhow::ensure!(event_type.is_none(), "duplicate INFO_EVT");
+            let bytes: &[u8] = attr.nla_payload.as_ref();
+            anyhow::ensure!(bytes.len() == 1, "invalid INFO_EVT length");
+            event_type = Some(bytes[0]);
+        }
+    }
+    match event_type.context("missing INFO_EVT")? {
+        INFO_TICKET_CONSUMED => Ok(TealInfo::TicketConsumed(parse_ticket_info(genl_msg)?)),
+        INFO_TICKET_EXPIRED => Ok(TealInfo::TicketExpired(parse_ticket_info(genl_msg)?)),
+        INFO_EPOCH_MISMATCH => Ok(TealInfo::EpochMismatch(Box::new(parse_epoch_mismatch(genl_msg)?))),
+        other => anyhow::bail!("unsupported INFO_EVT={other}"),
+    }
+}
+
+fn parse_ticket_info(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TicketInfo> {
+    let mut info = TicketInfo::default();
+    let mut has_ticket_id = false;
 
     for attr in genl_msg.get_attr_handle().iter() {
         match attr.nla_type.nla_type {
-            TealAttr::InfoEvt => info.is_expired = attr.nla_payload.as_ref()[0] == 1,
             TealAttr::TicketId => {
-                info.ticket_id = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
+                anyhow::ensure!(!has_ticket_id, "duplicate INFO ticket ID");
+                info.ticket_id = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
+                has_ticket_id = true;
             }
             TealAttr::Uid => info.uid = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?),
             TealAttr::UsesLeft => {
@@ -1184,6 +1285,7 @@ fn parse_info_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealInfo> 
             _ => {}
         }
     }
+    anyhow::ensure!(has_ticket_id, "missing INFO ticket ID");
     Ok(info)
 }
 
@@ -1418,7 +1520,7 @@ pub async fn netlink_send_worker_loop(
                     }
                 }
                 let packet = match other {
-                    NetlinkSendRequest::Approve(id) => build_approve(family_id, id),
+                    NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, id, epoch),
                     NetlinkSendRequest::Deny(id) => build_deny(family_id, id),
                     NetlinkSendRequest::TicketAdd(ref ticket) => {
                         build_ticket_add(family_id, ticket)
@@ -1808,6 +1910,7 @@ fn wait_guard_status(sock: &NlSocketHandle, seq: u32, family_id: u16) -> Result<
 fn build_approve(
     family_id: u16,
     trans_id: u64,
+    decision_epoch: u32,
 ) -> Result<Nlmsghdr<u16, Genlmsghdr<TealCmd, TealAttr>>> {
     let mut attrs = GenlBuffer::new();
     attrs.push(Nlattr::new(
@@ -1815,6 +1918,12 @@ fn build_approve(
         false,
         TealAttr::TransId,
         trans_id.to_ne_bytes().as_ref(),
+    )?);
+    attrs.push(Nlattr::new(
+        false,
+        false,
+        TealAttr::Epoch,
+        decision_epoch.to_ne_bytes().as_ref(),
     )?);
     let genlhdr = Genlmsghdr::new(TealCmd::Approve, 1, attrs);
     Ok(Nlmsghdr::new(
@@ -2105,6 +2214,35 @@ mod ticket_issue_flags_tests {
     }
 
     #[test]
+    fn approve_wire_preserves_decision_epoch_and_deny_has_no_epoch() {
+        let id = 0x0102_0304_0506_0708u64;
+        let epoch = 0x1122_3344u32;
+        for (packet, command, has_epoch) in [
+            (build_approve(32, id, epoch).unwrap(), TealCmd::Approve, true),
+            (build_deny(32, id).unwrap(), TealCmd::Deny, false),
+        ] {
+            let NlPayload::Payload(genl) = packet.nl_payload else {
+                panic!("expected decision packet");
+            };
+            assert_eq!(genl.cmd, command);
+            let attrs = genl.get_attr_handle();
+            assert_eq!(attrs.iter().count(), if has_epoch { 2 } else { 1 });
+            assert!(attrs.iter().any(|attr| {
+                attr.nla_type.nla_type == TealAttr::TransId
+                    && attr.nla_payload.as_ref() == id.to_ne_bytes()
+            }));
+            assert_eq!(
+                attrs.iter().filter(|attr| attr.nla_type.nla_type == TealAttr::Epoch).count(),
+                if has_epoch { 1 } else { 0 }
+            );
+            if has_epoch {
+                assert!(attrs.iter().any(|attr| attr.nla_type.nla_type == TealAttr::Epoch
+                    && attr.nla_payload.as_ref() == epoch.to_ne_bytes()));
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_and_suppression_tickets_have_no_session_binding() {
         for flags in [0, 1, 1 << 2, 1 << 4] {
             assert_eq!(ticket_wire_flags(flags).unwrap(), flags);
@@ -2142,10 +2280,14 @@ mod guard_staging_wire_tests {
         }
         assert!(parse_register_ready_version(&reply(None)).is_err());
         assert_eq!(
-            parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).unwrap(),
-            1
+            parse_register_ready_version(&reply(Some(&4u16.to_ne_bytes()))).unwrap(),
+            4
         );
+        assert!(parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&2u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&3u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&5u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&0u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&[1u8]))).is_err());
     }
 
@@ -3142,5 +3284,124 @@ mod management_login_ticket_transition_tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         assert!(writer.begin_ticket_transition().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod c1c2_epoch_mismatch_wire_tests {
+    use super::*;
+
+    fn packet(decision: Option<u32>, kernel: u32, duplicate: bool) -> Genlmsghdr<TealCmd, TealAttr> {
+        let mut attrs = GenlBuffer::new();
+        let mut add = |attr, bytes: &[u8]| {
+            attrs.push(Nlattr::new(false, false, attr, bytes).unwrap());
+        };
+        add(TealAttr::TransId, &42u64.to_ne_bytes());
+        if let Some(epoch) = decision {
+            add(TealAttr::Epoch, &epoch.to_ne_bytes());
+            if duplicate {
+                add(TealAttr::Epoch, &epoch.to_ne_bytes());
+            }
+        }
+        add(TealAttr::KernelEpoch, &kernel.to_ne_bytes());
+        add(TealAttr::EventTimeNs, &1_765_000_000_000_000_000u64.to_ne_bytes());
+        add(TealAttr::Uid, &1001u32.to_ne_bytes());
+        add(TealAttr::Pid, &100u32.to_ne_bytes());
+        add(TealAttr::Program, b"/usr/bin/cat\0");
+        add(TealAttr::Action, b"READ\0");
+        add(TealAttr::Target, b"/opt/teal-test/dummy\0");
+        add(TealAttr::TargetDev, &10u32.to_ne_bytes());
+        add(TealAttr::TargetIno, &123u64.to_ne_bytes());
+        add(TealAttr::NewTarget, b"-\0");
+        add(TealAttr::NewTargetDev, &0u32.to_ne_bytes());
+        add(TealAttr::NewTargetIno, &0u64.to_ne_bytes());
+        add(TealAttr::InfoEvt, &[INFO_EPOCH_MISMATCH]);
+        Genlmsghdr::new(TealCmd::Info, 1, attrs)
+    }
+
+    fn mismatch(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<Box<EpochMismatchEvent>> {
+        match parse_info_msg(msg)? {
+            TealInfo::EpochMismatch(event) => Ok(event),
+            _ => anyhow::bail!("wrong INFO subtype"),
+        }
+    }
+
+    #[test]
+    fn c1c2_epoch_mismatch_wire_preserves_kernel_evidence() {
+        let event = mismatch(&packet(Some(5), 6, false)).unwrap();
+        assert_eq!((event.decision_epoch, event.kernel_epoch), (5, 6));
+        assert_eq!(event.event_time_ns, 1_765_000_000_000_000_000);
+        assert_eq!(event.req.trans_id, 42);
+        assert_eq!(event.req.uid, 1001);
+        assert_eq!(event.req.target, "/opt/teal-test/dummy");
+        assert_eq!(event.req.target_ino, 123);
+        // Kernel epoch 0 is possible while detached/recovering. The fact
+        // that a nonzero approval was refused remains valid evidence.
+        assert!(mismatch(&packet(Some(5), 0, false)).is_ok());
+    }
+
+    #[test]
+    fn c1c2_epoch_mismatch_wire_rejects_invalid_attributes() {
+        assert!(mismatch(&packet(None, 6, false)).is_err());
+        assert!(mismatch(&packet(Some(0), 6, false)).is_err());
+        assert!(mismatch(&packet(Some(5), 5, false)).is_err());
+        assert!(mismatch(&packet(Some(5), 6, true)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod c1c2_info_subtype_tests {
+    use super::*;
+
+    fn ticket_packet(kinds: &[&[u8]], include_ticket: bool) -> Genlmsghdr<TealCmd, TealAttr> {
+        let mut attrs = GenlBuffer::new();
+        let mut add = |attr, bytes: &[u8]| {
+            attrs.push(Nlattr::new(false, false, attr, bytes).unwrap());
+        };
+        if include_ticket {
+            add(TealAttr::TicketId, &42u64.to_ne_bytes());
+        }
+        add(TealAttr::Uid, &1001u32.to_ne_bytes());
+        add(TealAttr::UsesLeft, &7u32.to_ne_bytes());
+        add(TealAttr::ProgDev, &10u32.to_ne_bytes());
+        add(TealAttr::ProgIno, &11u64.to_ne_bytes());
+        add(TealAttr::TargetDev, &20u32.to_ne_bytes());
+        add(TealAttr::TargetIno, &21u64.to_ne_bytes());
+        add(TealAttr::NewTargetDev, &30u32.to_ne_bytes());
+        add(TealAttr::NewTargetIno, &31u64.to_ne_bytes());
+        for kind in kinds {
+            add(TealAttr::InfoEvt, kind);
+        }
+        Genlmsghdr::new(TealCmd::Info, 1, attrs)
+    }
+
+    fn assert_ticket(info: TicketInfo) {
+        assert_eq!((info.ticket_id, info.uid, info.uses_left), (42, 1001, 7));
+        assert_eq!((info.prog_dev, info.prog_ino), (10, 11));
+        assert_eq!((info.target_dev, info.target_ino), (20, 21));
+        assert_eq!((info.new_target_dev, info.new_target_ino), (30, 31));
+    }
+
+    #[test]
+    fn c1c2_info_existing_ticket_wire_compatible() {
+        match parse_info_msg(&ticket_packet(&[&[0]], true)).unwrap() {
+            TealInfo::TicketConsumed(info) => assert_ticket(info),
+            _ => panic!("expected CONSUMED"),
+        }
+        match parse_info_msg(&ticket_packet(&[&[1]], true)).unwrap() {
+            TealInfo::TicketExpired(info) => assert_ticket(info),
+            _ => panic!("expected EXPIRED"),
+        }
+    }
+
+    #[test]
+    fn c1c2_info_invalid_discriminator_rejected() {
+        let invalid: &[&[&[u8]]] = &[&[], &[&[]], &[&[0, 1]], &[&[0], &[1]], &[&[255]]];
+        for kinds in invalid {
+            assert!(parse_info_msg(&ticket_packet(kinds, true)).is_err());
+        }
+        // Mismatch must carry actual rejection evidence, not a ticket payload.
+        assert!(parse_info_msg(&ticket_packet(&[&[2]], true)).is_err());
+        assert!(parse_info_msg(&ticket_packet(&[&[0]], false)).is_err());
     }
 }

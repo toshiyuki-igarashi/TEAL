@@ -14,7 +14,7 @@ use crate::decide::request_to_ctx;
 use crate::evidence::schema::LogType;
 use crate::evidence::EvidenceManager;
 use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
-use crate::netlink::{self, TealInfo, TealNetlinkMessage, TealReq};
+use crate::netlink::{self, TealInfo, TealNetlinkMessage, TealReq, TicketInfo};
 use crate::state::app_state;
 use crate::types::{is_drain, next_audit_ticket_id, ACTIVE_TICKETS};
 use crate::types::{
@@ -58,7 +58,7 @@ pub async fn audit_worker_loop(
                         });
                     }
                     TealNetlinkMessage::Info(nl_info) => {
-                        // キャッシュヒット（CONSUMED）や期限切れ（EXPIRED）などの事実報告
+                        // カーネルで確定した事実の通知（INFO）
                         tokio::spawn(async move {
                             if let Err(e) = handle_kernel_info(nl_info).await {
                                 eprintln!("[ERROR] Info processing failed: {}", e);
@@ -274,7 +274,7 @@ async fn evaluate_audit_request(req: &mut Request) -> AuditEvalResult {
 }
 
 fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult {
-    let payload = create_not_managed_ticket(req);
+    let payload = create_not_managed_ticket(req, epoch);
 
     AuditEvalResult {
         effect: Effect::Allow,
@@ -439,7 +439,7 @@ async fn process_audit_log(
 }
 
 /// 管理対象外パス用の T-000000000 チケットを生成する
-fn create_not_managed_ticket(req: &Request) -> TicketPayload {
+fn create_not_managed_ticket(req: &Request, epoch: u32) -> TicketPayload {
     TicketPayload {
         ticket_id: "T-000000000".to_string(),
         uid: req.uid,
@@ -456,19 +456,28 @@ fn create_not_managed_ticket(req: &Request) -> TicketPayload {
         expires_in_sec: u64::MAX, // 無期限
         flags: 0,                 // パス単位のパス（T-000000000）には主体特権は不要
         uses_left: 1,
-        epoch: policy_snapshot().epoch,
+        // Use the epoch of the evaluation, never a later snapshot.
+        epoch,
         audit_flags: TEAL_TICKET_FLG_SILENT_IO,
     }
 }
 
-/// Fast Path（カーネルキャッシュ）で消費・期限切れになったチケットの情報を処理する
+/// INFO is evidence of a kernel event; dispatch by its typed payload.
 pub async fn handle_kernel_info(info: TealInfo) -> Result<()> {
+    match info {
+        TealInfo::TicketConsumed(info) => handle_ticket_info(info, false).await,
+        TealInfo::TicketExpired(info) => handle_ticket_info(info, true).await,
+        TealInfo::EpochMismatch(event) => {
+            // No policy re-evaluation, ACTIVE_TICKETS lookup or policy-DENY alert.
+            EvidenceManager::log_epoch_mismatch_static(*event).await
+        }
+    }
+}
+
+/// Fast Path ticket evidence (existing lifecycle semantics).
+async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
     let ticket_id = format!("T-{:09}", info.ticket_id);
-    let event_name = if info.is_expired {
-        "EXPIRED"
-    } else {
-        "CONSUMED"
-    };
+    let event_name = if expired { "EXPIRED" } else { "CONSUMED" };
 
     // 1. チケットをクローンし、必要なら即座に削除（超高速・ブロックなし）
     let target_ticket = {
@@ -723,4 +732,39 @@ pub(super) async fn c5e_audit_evaluation_and_gate(
         rx.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[cfg(test)]
+mod c1c_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn c1c_audit_not_managed_preserves_evaluation_epoch() {
+        // The builder must not depend on the global policy snapshot.
+        let req = Request::from_audit_teal_req(TealReq {
+            trans_id: 42,
+            uid: 1001,
+            prog_dev: 1,
+            prog_ino: 2,
+            target_dev: 3,
+            target_ino: 4,
+            ..TealReq::default()
+        });
+        for epoch in [5_u32, 6, u32::MAX] {
+            let result = build_audit_not_managed_result(&req, epoch);
+            assert_eq!(result.epoch, epoch);
+            assert_eq!(result.effect, Effect::Allow);
+            assert!(result.rule.is_none());
+            assert_eq!(result.issued_ticket_id, "T-000000000");
+            let payload = result.ticket_to_send.expect("NotManaged ticket");
+            assert_eq!(payload.epoch, epoch);
+            assert_eq!(payload.ticket_id, "T-000000000");
+            assert_eq!(payload.uid, req.uid);
+            assert_eq!(payload.prog_dev, req.prog_dev);
+            assert_eq!(payload.prog_ino, req.prog_ino);
+            assert_eq!(payload.target_dev, req.target_dev);
+            assert_eq!(payload.target_ino, req.target_ino);
+            assert_eq!(payload.flags, 0);
+        }
+    }
 }

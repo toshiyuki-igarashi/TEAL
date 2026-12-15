@@ -2045,6 +2045,7 @@ fn publish_approved_draft_locked(
 /// Reserve capacity before revalidating; never await a send under AppState.
 async fn queue_final_entry_approval(
     id: u64,
+    decision_epoch: u32,
     writer: &NlWriter,
     state: &Mutex<AppState>,
     revalidate: impl FnOnce(&AppState) -> Result<(), String>,
@@ -2060,7 +2061,7 @@ async fn queue_final_entry_approval(
     if writer.tx.is_closed() {
         return Err("Failed to queue APPROVE".into());
     }
-    permit.send(crate::netlink::NetlinkSendRequest::Approve(id));
+    permit.send(crate::netlink::NetlinkSendRequest::Approve(id, decision_epoch));
     Ok(())
 }
 
@@ -2100,7 +2101,7 @@ async fn finalize_entry_approval(
     if is_enforce() {
         // Wait for queue capacity BEFORE the final authorization check.
         // Sending through a reserved permit does not await under AppState.
-        queue_final_entry_approval(id_num, nl_tx, app_state(), |state| {
+        queue_final_entry_approval(id_num, entry.policy_epoch, nl_tx, app_state(), |state| {
             revalidate_signed_locked(auth, verified_key, state)
         })
         .await?;
@@ -3505,6 +3506,7 @@ mod management_login_state_invariance_tests {
     const EPOCH: u32 = 7;
     const DRAFT: &str = "T-test";
     const ENTRY: u64 = 42;
+    const ENTRY_EPOCH: u32 = 37;
     const AUDIT: &str = "123e4567-e89b-12d3-a456-426614174000";
     const KEY: &str = "verified-key";
 
@@ -3953,14 +3955,16 @@ mod management_login_state_invariance_tests {
         let capacity = writer.tx.capacity();
         assert!(capacity > 0);
         for _ in 0..capacity {
-            assert!(writer.tx.try_send(NetlinkSendRequest::Approve(99)).is_ok());
+            assert!(writer.tx.try_send(NetlinkSendRequest::Approve(99, 1)).is_ok());
         }
-        let mut future = Box::pin(queue_final_entry_approval(ENTRY, &writer, &state, rejected));
+        let mut future = Box::pin(queue_final_entry_approval(
+            ENTRY, ENTRY_EPOCH, &writer, &state, rejected,
+        ));
         assert_waiting(future.as_mut()).await;
         state.lock().await.slow.registered_keys.remove(&UID);
         assert!(matches!(
             rx.try_recv().unwrap(),
-            NetlinkSendRequest::Approve(99)
+            NetlinkSendRequest::Approve(99, 1)
         ));
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(5), future)
@@ -3971,7 +3975,7 @@ mod management_login_state_invariance_tests {
         for _ in 1..capacity {
             assert!(matches!(
                 rx.try_recv().unwrap(),
-                NetlinkSendRequest::Approve(99)
+                NetlinkSendRequest::Approve(99, 1)
             ));
         }
         assert!(matches!(
@@ -3987,7 +3991,7 @@ mod management_login_state_invariance_tests {
         drop(rx);
         let state = Mutex::new(state());
         assert!(
-            queue_final_entry_approval(ENTRY, &writer, &state, |_| panic!(
+            queue_final_entry_approval(ENTRY, ENTRY_EPOCH, &writer, &state, |_| panic!(
                 "closed queue must fail before validation"
             ))
             .await
@@ -4000,12 +4004,12 @@ mod management_login_state_invariance_tests {
         use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
         let (writer, mut rx) = ticket_transition_test_writer();
         let state = Mutex::new(state());
-        queue_final_entry_approval(ENTRY, &writer, &state, |_| Ok(()))
+        queue_final_entry_approval(ENTRY, ENTRY_EPOCH, &writer, &state, |_| Ok(()))
             .await
             .unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
-            NetlinkSendRequest::Approve(ENTRY)
+            NetlinkSendRequest::Approve(ENTRY, ENTRY_EPOCH)
         ));
         assert!(matches!(
             rx.try_recv(),
