@@ -550,6 +550,8 @@ impl NlWriter {
     }
 
     pub async fn send_ticket_add(&self, ticket: TicketPayload) -> Result<()> {
+        anyhow::ensure!(ticket.epoch != 0, "TICKET_ADD requires a nonzero epoch");
+        anyhow::ensure!(ticket.uses_left != 0, "TICKET_ADD requires nonzero uses");
         anyhow::ensure!(
             !self.ticket_transition_active(),
             "TICKET_ADD suspended during epoch transition"

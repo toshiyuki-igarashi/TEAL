@@ -186,21 +186,25 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
     let mut issued_ticket_id = eval_result.issued_ticket_id;
     let mut is_cache_issued = false;
     if let Some(payload) = eval_result.ticket_to_send {
-        let result = if payload.ticket_id == "T-000000000" {
+        let result = if !payload.is_cacheable_for_epoch(eval_result.epoch) {
+            Ok(false)
+        } else if payload.ticket_id == "T-000000000" {
             nl_tx.send_ticket_add(payload).await.map(|_| true)
         } else {
             queue_ticket_for_login_context(&nl_tx, payload, req.audit_session_id, req.loginuid)
                 .await
         };
         match result {
-            Ok(true) => is_cache_issued = true,
+            Ok(true) => {
+                is_cache_issued = true;
+                if let Some(metadata) = eval_result.ticket_metadata {
+                    ACTIVE_TICKETS.insert(metadata.ticket_id.clone(), metadata);
+                }
+            }
             Ok(false) => {
-                // build_audit_matched_result previously inserted the log record.
-                ACTIVE_TICKETS.remove(&issued_ticket_id);
                 issued_ticket_id = "0".to_string();
             }
             Err(e) => {
-                ACTIVE_TICKETS.remove(&issued_ticket_id);
                 issued_ticket_id = "0".to_string();
                 eprintln!(
                     "{}[WARN] Audit TICKET_ADD not queued: {}",
@@ -227,6 +231,7 @@ pub struct AuditEvalResult {
     pub effect: Effect,
     pub rule: Option<CompiledRule>,
     pub ticket_to_send: Option<TicketPayload>,
+    ticket_metadata: Option<ApprovedTicket>,
     pub issued_ticket_id: String,
     pub epoch: u32,
 }
@@ -281,6 +286,7 @@ fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult 
         rule: None,
         issued_ticket_id: payload.ticket_id.clone(),
         ticket_to_send: Some(payload),
+        ticket_metadata: None,
         epoch,
     }
 }
@@ -290,6 +296,7 @@ fn build_audit_no_match_result(epoch: u32) -> AuditEvalResult {
         effect: Effect::Deny,
         rule: None,
         ticket_to_send: None,
+        ticket_metadata: None,
         issued_ticket_id: "0".to_string(),
         epoch,
     }
@@ -297,6 +304,7 @@ fn build_audit_no_match_result(epoch: u32) -> AuditEvalResult {
 
 fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> AuditEvalResult {
     let mut ticket_to_send = None;
+    let mut ticket_metadata = None;
     let mut issued_ticket_id = "0".to_string();
 
     let effect = match r.effect.as_str() {
@@ -310,6 +318,8 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
     if (effect == Effect::Allow || effect == Effect::AuditOnly)
         && r.ticket_profile.flags != 0
         && r.pre_approval.ttl_sec > 0
+        && r.max_uses > 0
+        && epoch != 0
     {
         let ticket_id = next_audit_ticket_id();
         issued_ticket_id = ticket_id.clone();
@@ -384,13 +394,14 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
             max_uses: r.max_uses,
         };
 
-        ACTIVE_TICKETS.insert(ticket_id, approved_ticket);
+        ticket_metadata = Some(approved_ticket);
     }
 
     AuditEvalResult {
         effect,
         rule: Some(r),
         ticket_to_send,
+        ticket_metadata,
         issued_ticket_id,
         epoch,
     }
@@ -767,4 +778,24 @@ mod c1c_epoch_tests {
             assert_eq!(payload.flags, 0);
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn c2c_check_audit_cache(req: &Request, rule: &mut CompiledRule) {
+    rule.max_uses = 0;
+    let result = build_audit_matched_result(req, rule.clone(), 37);
+    assert_eq!(result.effect, Effect::Allow);
+    assert!(result.ticket_to_send.is_none());
+    assert!(result.ticket_metadata.is_none());
+    rule.max_uses = 1;
+    let invalid = build_audit_matched_result(req, rule.clone(), 0);
+    assert!(invalid.ticket_to_send.is_none());
+    assert!(invalid.ticket_metadata.is_none());
+    let result = build_audit_matched_result(req, rule.clone(), 37);
+    let payload = result.ticket_to_send.unwrap();
+    let metadata = result.ticket_metadata.unwrap();
+    assert_eq!(payload.epoch, 37);
+    assert_eq!(metadata.epoch, 37);
+    assert_eq!(metadata.ticket_id, payload.ticket_id);
+    assert!(!ACTIVE_TICKETS.contains_key(&metadata.ticket_id));
 }

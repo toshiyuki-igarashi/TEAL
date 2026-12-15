@@ -82,6 +82,8 @@ pub async fn decision_worker_loop(
                     req.id,
                     e
                 );
+                // reply_to_kernel returns Err only before a successful
+                // decision enqueue, never for an optional cache failure.
                 let _ = nl_tx.send_deny(req.id).await;
                 false
             }
@@ -203,7 +205,10 @@ async fn apply_matched_rule(r: &CompiledRule, req: &Request, current_epoch: u32)
     };
 
     match decision_kind {
-        PolicyDecision::Allow if r.pre_approval.ttl_sec > 0 => {
+        PolicyDecision::Allow
+            if r.pre_approval.ttl_sec > 0
+                && (r.max_uses > 0 || r.ticket_profile.is_silent_io()) =>
+        {
             // チケット発行に必要な「次のシーケンス番号」だけを、一瞬のロックで取得
             let ticket_id = next_audit_ticket_id();
 
@@ -213,7 +218,9 @@ async fn apply_matched_rule(r: &CompiledRule, req: &Request, current_epoch: u32)
             PolicyResult {
                 decision: decision_kind,
                 rule_id: Some(r.id.clone()),
-                ticket: Some(ticket),
+                // Preserve explicit silent-directory suppression, but do not
+                // enqueue a zero-use payload that the kernel cannot cache.
+                ticket: (ticket.uses_left != 0).then_some(ticket),
                 current_epoch,
             }
         }
@@ -306,23 +313,10 @@ async fn process_need_approval(
     // Approved drafts still follow JIT Hydration on their first matching REQ.
     let approved_ticket_opt = {
         let mut state = app_state().lock().await;
-        let target_ticket_id = state
+        let snapshot_epoch = policy_snapshot().epoch;
+        state
             .fast
-            .approved
-            .values()
-            .find(|t| t.rule_id == r.id)
-            .map(|t| t.ticket_id.clone());
-
-        if let Some(ticket_id) = target_ticket_id {
-            if let Some(approved) = state.fast.approved.remove(&ticket_id) {
-                ACTIVE_TICKETS.insert(approved.ticket_id.clone(), approved.clone());
-                Some(approved)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+            .take_approved_for_epoch(&r.id, current_epoch, snapshot_epoch)
     };
 
     // 【フェーズ3: 結果の構築】
@@ -344,7 +338,8 @@ async fn process_need_approval(
             expires_in_sec: approved.ttl_sec,
             flags: r.ticket_profile.flags,
             uses_left: approved.max_uses,
-            epoch: current_epoch,
+            // The MPA approval owns the generation; never relabel it.
+            epoch: approved.epoch,
             audit_flags: r.audit_level.to_u32(),
         };
 
@@ -432,6 +427,10 @@ async fn queue_ticket(
     ticket: TicketPayload,
     choice: TicketCacheChoice,
 ) -> Result<bool> {
+    // Zero-use payloads represent no reusable cache, including MPA.
+    if ticket.uses_left == 0 {
+        return Ok(false);
+    }
     match choice {
         TicketCacheChoice::Unbound => {
             nl_tx.send_ticket_add(ticket).await?;
@@ -494,8 +493,31 @@ pub(crate) async fn queue_ticket_for_mpa_entry(
     queue_ticket(nl_tx, ticket, choice).await
 }
 
+/// Optional cache dispatch after APPROVE has been queued. Never propagate a
+/// cache error as a decision error: the caller must not send a fallback DENY
+/// for an already queued APPROVE. Neither queue operation is a kernel ACK.
+async fn queue_ticket_after_approve(
+    nl_tx: &NlWriter,
+    req_id: u64,
+    ticket: TicketPayload,
+    choice: TicketCacheChoice,
+) -> bool {
+    let epoch = ticket.epoch;
+    match queue_ticket(nl_tx, ticket, choice).await {
+        Ok(queued) => queued,
+        Err(e) => {
+            eprintln!(
+                "{}[WARN] TICKET_ADD not queued after APPROVE: req={} epoch={}: {}",
+                ktime_prefix(), req_id, epoch, e
+            );
+            false
+        }
+    }
+}
+
 // --- カーネルへの応答 ---
 /// Return true only when TICKET_ADD was successfully queued for sending.
+/// Errors are returned only before a decision has been successfully queued.
 /// This is not a kernel ACK; the existing Netlink writer is asynchronous.
 async fn reply_to_kernel(
     nl_tx: &NlWriter,
@@ -504,13 +526,36 @@ async fn reply_to_kernel(
 ) -> Result<bool> {
     // Preserve the evaluation Epoch even if the current snapshot changes.
     let decision_epoch = policy_result.current_epoch;
+    // MPA approval is authorization, not optional cache metadata. Even if
+    // no reusable ticket is requested, a stale/zero approval cannot authorize.
+    if matches!(&policy_result.decision, PolicyDecision::Approved(approved)
+        if approved.epoch == 0 || approved.epoch != decision_epoch)
+    {
+        policy_result.decision = PolicyDecision::Deny;
+        policy_result.ticket = None;
+        nl_tx.send_deny(req.id).await?;
+        return Ok(false);
+    }
+    // A cache is optional. Drop invalid payloads, never relabel them to the
+    // evaluation epoch. APPROVE itself still carries the original epoch.
+    if policy_result.ticket.as_ref().is_some_and(|ticket| {
+        !ticket.is_cacheable_for_epoch(decision_epoch)
+    }) {
+        policy_result.ticket = None;
+    }
     match &mut policy_result.decision {
         PolicyDecision::NotManaged => {
             // NotManaged is outside the TEAL policy domain. Preserve its
             // existing unbound, ticket_id=0 behaviour.
             if let Some(ticket) = policy_result.ticket.take() {
                 nl_tx.send_approve(req.id, decision_epoch).await?;
-                queue_ticket(nl_tx, ticket, TicketCacheChoice::Unbound).await
+                Ok(queue_ticket_after_approve(
+                    nl_tx,
+                    req.id,
+                    ticket,
+                    TicketCacheChoice::Unbound,
+                )
+                .await)
             } else {
                 nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
@@ -531,18 +576,19 @@ async fn reply_to_kernel(
                     return Ok(false);
                 }
 
-                let approved = ApprovedTicket::from_result_with_req(policy_result, &ticket, req)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Failed to create ApprovedTicket: rule_id={:?}, ticket_epoch={}",
-                            policy_result.rule_id,
-                            ticket.epoch
-                        )
-                    })?;
+                let approved = ApprovedTicket::from_result_with_req(policy_result, &ticket, req);
 
-                // Preserve the existing low-latency reply ordering.
+                // Missing/stale cache metadata is not a decision error. The
+                // kernel still decides whether the original APPROVE is valid.
                 nl_tx.send_approve(req.id, decision_epoch).await?;
-                let queued = queue_ticket(nl_tx, ticket, choice).await?;
+                let Some(approved) = approved else {
+                    eprintln!(
+                        "{}[WARN] TICKET_ADD skipped (metadata unavailable): req={} epoch={}",
+                        ktime_prefix(), req.id, decision_epoch
+                    );
+                    return Ok(false);
+                };
+                let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
                 if queued {
                     ACTIVE_TICKETS.insert(approved.ticket_id.clone(), approved);
                 }
@@ -578,8 +624,6 @@ async fn reply_to_kernel(
                 if choice == TicketCacheChoice::NoCache {
                     // The MPA-approved operation can proceed once, but no
                     // cross-session reusable kernel ticket is installed.
-                    // Remove the entry inserted by process_need_approval.
-                    ACTIVE_TICKETS.remove(&approved.ticket_id);
                     eprintln!(
                         "{}[WARN] MPA TICKET_ADD skipped (unverified login context): pid={} uid={} audit_sid={:?} loginuid={:?}",
                         ktime_prefix(), req.pid, req.uid,
@@ -589,10 +633,14 @@ async fn reply_to_kernel(
                     return Ok(false);
                 }
 
-                // Preserve the existing ordering and activity tracking.
-                ACTIVE_TICKETS.insert(approved.ticket_id.clone(), (**approved).clone());
+                // Like ordinary ALLOW, publish correlation metadata only
+                // after the cache request has been queued successfully.
                 nl_tx.send_approve(req.id, decision_epoch).await?;
-                queue_ticket(nl_tx, ticket, choice).await
+                let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
+                if queued {
+                    ACTIVE_TICKETS.insert(approved.ticket_id.clone(), (**approved).clone());
+                }
+                Ok(queued)
             } else {
                 nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
@@ -915,7 +963,10 @@ mod c5e_boundary_tests {
             PolicyDecision::Allow,
             PolicyDecision::NotManaged,
             PolicyDecision::AuditOnly,
-            PolicyDecision::Approved(Box::new(ApprovedTicket::default())),
+            PolicyDecision::Approved(Box::new(ApprovedTicket {
+                epoch: 37,
+                ..ApprovedTicket::default()
+            })),
         ] {
             let mut result = PolicyResult {
                 decision,
@@ -939,6 +990,43 @@ mod c5e_boundary_tests {
             };
             reply(&req, &mut result, false, false).await;
         }
+    }
+
+    #[tokio::test]
+    async fn c2c_zero_use_allow_does_not_generate_ticket() {
+        let mut r = rule("no-cache", Effect::Allow, None, false, 0);
+        r.max_uses = 0;
+        let req = request(201, "no-cache", LIVE, B);
+        let mut result = apply_matched_rule(&r, &req, 37).await;
+        assert_eq!(result.decision, PolicyDecision::Allow);
+        assert!(result.ticket.is_none());
+        reply(&req, &mut result, true, false).await;
+    }
+
+    #[test]
+    fn c2c_audit_metadata_is_only_prepared_for_reusable_payload() {
+        let mut r = rule("audit-cache", Effect::Allow, None, false, TEAL_TICKET_FLG_SILENT_IO);
+        let req = request(202, "audit-cache", LIVE, B);
+        super::super::audit::c2c_check_audit_cache(&req, &mut r);
+    }
+
+    #[test]
+    fn c2d_entry_cache_preparation_preserves_generation_without_publication() {
+        let mut r = rule("entry-cache", Effect::NeedApproval, None, false, 0);
+        r.subject.origin_program = Some(PathMatcher::Exact(PathBuf::from("/c5e/program")));
+        let req = request(301, "entry-cache", LIVE, B);
+        let epoch = 37;
+        let entry = crate::types::PendingEntry::from_rule(&r, &req, epoch);
+        assert!(entry.prepare_cache_for_epoch(&r, epoch, epoch + 1, false).is_err());
+        assert!(entry.prepare_cache_for_epoch(&r, epoch - 1, epoch, false).is_err());
+        assert!(entry.prepare_cache_for_epoch(&r, epoch, epoch, true).is_err());
+        let (payload, metadata) = entry.prepare_cache_for_epoch(&r, epoch, epoch, false).unwrap().unwrap();
+        assert_eq!(payload.epoch, epoch);
+        assert_eq!(metadata.epoch, epoch);
+        assert_eq!(payload.ticket_id, metadata.ticket_id);
+        assert!(!ACTIVE_TICKETS.contains_key(&metadata.ticket_id));
+        r.max_uses = 0;
+        assert!(entry.prepare_cache_for_epoch(&r, epoch, epoch, false).unwrap().is_none());
     }
 
     #[test]
@@ -979,6 +1067,22 @@ mod c5e_boundary_tests {
         assert_eq!(issued.uid, B);
         assert_eq!(issued.flags, 0);
         assert!(ACTIVE_TICKETS.contains_key(&issued.ticket_id));
+
+        // C2b: exercise the real ordinary ALLOW path with initialized
+        // policy and a verified login, but a suspended ticket transition gate.
+        let mut req = request(101, "allow", LIVE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::Allow);
+        let epoch = result.current_epoch;
+        let rejected_id = result.ticket.as_ref().unwrap().ticket_id.clone();
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let transition = writer.begin_ticket_transition().unwrap();
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(),
+            NetlinkSendRequest::Approve(id, e) if id == req.id && e == epoch));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(!ACTIVE_TICKETS.contains_key(&rejected_id));
+        drop(transition);
 
         // E3/E4: a completed ALLOW remains valid, but no new cache is issued.
         let mut req = request(2, "allow", LATE, B);
@@ -1124,11 +1228,220 @@ mod c5e_boundary_tests {
         )
         .await;
 
+        // C2c: keep a real evaluated ALLOW, then change the snapshot.
+        // Metadata construction must not relabel the payload or send DENY.
+        let mut req = request(102, "allow", LIVE, B);
+        let mut result = process_policy_decision(&mut req).await;
+        assert_eq!(result.decision, PolicyDecision::Allow);
+        let old_epoch = result.current_epoch;
+        let rejected_id = result.ticket.as_ref().unwrap().ticket_id.clone();
+        crate::bundle::advance_epoch(old_epoch).unwrap();
+        reply(&req, &mut result, true, false).await;
+        assert!(!ACTIVE_TICKETS.contains_key(&rejected_id));
+
         // E12: local evidence survives logout; actual kernel reuse is a VM test.
         live.finish();
         requester.finish();
         assert_dead_but_registered(LIVE).await;
         assert!(ACTIVE_TICKETS.contains_key(&issued.ticket_id));
         assert!(ACTIVE_TICKETS.contains_key(&ticket_id));
+    }
+}
+
+#[cfg(test)]
+mod c2b_reply_cache_tests {
+    use super::*;
+    use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest, TealReq};
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    const EPOCH: u32 = 37;
+
+    fn request() -> Request {
+        Request::from_enforce_teal_req(TealReq {
+            trans_id: 123,
+            uid: 1001,
+            audit_session_id: Some(u32::MAX),
+            loginuid: Some(u32::MAX),
+            action: "READ".into(),
+            ..TealReq::default()
+        })
+    }
+
+    fn mpa_result(req: &Request, id: &str) -> PolicyResult {
+        let mut result = build_not_managed_result(req, EPOCH);
+        let payload = result.ticket.as_mut().unwrap();
+        payload.ticket_id = id.into();
+        payload.expires_in_sec = 60;
+        result.decision = PolicyDecision::Approved(Box::new(ApprovedTicket {
+            ticket_id: id.into(),
+            epoch: EPOCH,
+            ttl_sec: 60,
+            max_uses: 1,
+            ..ApprovedTicket::default()
+        }));
+        result
+    }
+
+    fn assert_only_approve(rx: &mut mpsc::Receiver<NetlinkSendRequest>, req: &Request) {
+        assert!(matches!(rx.try_recv().unwrap(),
+            NetlinkSendRequest::Approve(id, epoch) if id == req.id && epoch == EPOCH));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn not_managed_transition_rejects_cache_not_approval() {
+        let req = request();
+        let mut result = build_not_managed_result(&req, EPOCH);
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let _transition = writer.begin_ticket_transition().unwrap();
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert_only_approve(&mut rx, &req);
+    }
+
+    #[tokio::test]
+    async fn invalid_ticket_flags_do_not_turn_approval_into_error() {
+        let req = request();
+        let mut result = build_not_managed_result(&req, EPOCH);
+        // Deprecated SESSION_BOUND flag is rejected by the real wire gate.
+        result.ticket.as_mut().unwrap().flags = 1 << 5;
+        let (writer, mut rx) = ticket_transition_test_writer();
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert_only_approve(&mut rx, &req);
+    }
+
+    #[tokio::test]
+    async fn mpa_transition_failure_does_not_publish_metadata() {
+        let req = request();
+        let id = "T-999999991";
+        let mut result = mpa_result(&req, id);
+        let (writer, mut rx) = ticket_transition_test_writer();
+        let _transition = writer.begin_ticket_transition().unwrap();
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert_only_approve(&mut rx, &req);
+        assert!(!ACTIVE_TICKETS.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn mpa_success_preserves_order_epoch_and_metadata() {
+        let req = request();
+        let id = "T-999999992";
+        let mut result = mpa_result(&req, id);
+        let (writer, mut rx) = ticket_transition_test_writer();
+        assert!(reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(),
+            NetlinkSendRequest::Approve(i, epoch) if i == req.id && epoch == EPOCH));
+        assert!(matches!(rx.try_recv().unwrap(),
+            NetlinkSendRequest::TicketAdd(t) if t.ticket_id == id && t.epoch == EPOCH));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let (_, metadata) = ACTIVE_TICKETS.remove(id).unwrap();
+        assert_eq!(metadata.epoch, EPOCH);
+        assert_eq!(metadata.uid, req.uid);
+    }
+
+    #[tokio::test]
+    async fn closed_receiver_before_approve_is_decision_error() {
+        let req = request();
+        let id = "T-999999993";
+        let mut result = mpa_result(&req, id);
+        let (writer, rx) = ticket_transition_test_writer();
+        drop(rx);
+        assert!(reply_to_kernel(&writer, &req, &mut result).await.is_err());
+        assert!(!ACTIVE_TICKETS.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn closed_receiver_after_approve_is_only_cache_failure() {
+        let req = request();
+        let mut result = build_not_managed_result(&req, EPOCH);
+        let (writer, mut rx) = ticket_transition_test_writer();
+        // Leave exactly one slot for APPROVE. TICKET_ADD must wait for space.
+        let capacity = writer.tx.capacity();
+        for _ in 1..capacity {
+            writer.send_deny(999).await.unwrap();
+        }
+        let mut reply = Box::pin(reply_to_kernel(&writer, &req, &mut result));
+        poll_fn(|cx| {
+            assert!(reply.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        for _ in 1..capacity {
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(999)));
+        }
+        assert_only_approve(&mut rx, &req);
+        // The pending send cannot complete: no receiver remains.
+        drop(rx);
+        assert!(!reply.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn c2c_mismatched_payload_is_not_relabelled() {
+        let req = request();
+        for epoch in [0, EPOCH - 1, EPOCH + 1] {
+            let mut result = build_not_managed_result(&req, EPOCH);
+            result.ticket.as_mut().unwrap().epoch = epoch;
+            let (writer, mut rx) = ticket_transition_test_writer();
+            assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+            assert_only_approve(&mut rx, &req);
+        }
+    }
+
+    #[tokio::test]
+    async fn c2c_stale_mpa_source_is_denied_even_without_cache() {
+        let req = request();
+        for epoch in [0, EPOCH - 1, EPOCH + 1] {
+            for with_cache in [false, true] {
+                let mut result = mpa_result(&req, "T-999999994");
+                if let PolicyDecision::Approved(approved) = &mut result.decision {
+                    approved.epoch = epoch;
+                }
+                if !with_cache {
+                    result.ticket = None;
+                }
+                let (writer, mut rx) = ticket_transition_test_writer();
+                assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+                assert_eq!(result.decision, PolicyDecision::Deny);
+                assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(id) if id == req.id));
+                assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                assert!(!ACTIVE_TICKETS.contains_key("T-999999994"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn c2c_zero_use_mpa_allows_once_without_metadata() {
+        let req = request();
+        let id = "T-999999995";
+        let mut result = mpa_result(&req, id);
+        result.ticket.as_mut().unwrap().uses_left = 0;
+        let (writer, mut rx) = ticket_transition_test_writer();
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert_only_approve(&mut rx, &req);
+        assert!(!ACTIVE_TICKETS.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn c2c_missing_allow_metadata_is_only_cache_failure() {
+        let req = request();
+        let mut result = build_not_managed_result(&req, EPOCH);
+        result.decision = PolicyDecision::Allow;
+        result.ticket.as_mut().unwrap().ticket_id = "T-999999996".into();
+        // No rule ID: metadata construction returns None without a snapshot.
+        let (writer, mut rx) = ticket_transition_test_writer();
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert_only_approve(&mut rx, &req);
+        assert!(!ACTIVE_TICKETS.contains_key("T-999999996"));
+    }
+
+    #[tokio::test]
+    async fn c2c_wire_enqueue_rejects_zero_epoch_or_uses() {
+        let req = request();
+        let (writer, mut rx) = ticket_transition_test_writer();
+        for (epoch, uses) in [(0, 1), (EPOCH, 0)] {
+            let mut payload = build_not_managed_result(&req, epoch).ticket.unwrap();
+            payload.uses_left = uses;
+            assert!(writer.send_ticket_add(payload).await.is_err());
+            assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
     }
 }

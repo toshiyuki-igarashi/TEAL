@@ -34,7 +34,8 @@ use crate::state::app_state;
 use crate::ticket::{draft_from_rule, is_ticketable, preload_silent_directory_tickets};
 use crate::types::{is_enforce, set_daemon_mode, DaemonMode, ACTIVE_TICKETS};
 use crate::types::{
-    AppState, ApprovedTicket, InternalEvent, MgmtCtlKind, MgmtPendingCtl, MpaState, SignedCmdArgs,
+    AppState, ApprovedTicket, InternalEvent, MgmtCtlKind, MgmtPendingCtl, MpaState, PendingEntry,
+    SignedCmdArgs, TicketPayload,
 };
 
 use teal_policy_engine::ir::CompiledBundle;
@@ -1965,7 +1966,7 @@ async fn finalize_ctl_approval(
 
     // BLS署名集約（AppState Mutex外）
     pending_ctl = tokio::task::spawn_blocking(move || {
-        pending_ctl.mpa_state.try_aggregate()?;
+        pending_ctl.mpa_state.try_aggregate_for_epoch(pending_ctl.epoch)?;
         Ok::<_, String>(pending_ctl)
     })
     .await
@@ -2009,14 +2010,14 @@ async fn finalize_draft_approval(
     }
 
     // Aggregate signatures and construct the ticket outside the AppState lock.
-    draft.mpa_state.try_aggregate()?;
+    draft.mpa_state.try_aggregate_for_epoch(draft.epoch)?;
     let ticket = ApprovedTicket::from_draft(&draft)
         .ok_or_else(|| format!("can't generate ticket for draft={}", draft.draft_id))?;
 
     // Revalidate the final approver under the same lock as publication.
     {
         let mut st = app_state().lock().await;
-        publish_approved_draft_locked(&draft.draft_id, ticket.clone(), &mut st, |state| {
+        publish_approved_draft_locked(&draft.draft_id, draft.epoch, ticket.clone(), &mut st, |state| {
             revalidate_signed_locked(auth, verified_key, state)
         })?;
     }
@@ -2033,11 +2034,15 @@ async fn finalize_draft_approval(
 /// Caller holds the lifecycle lock and AppState mutex.
 fn publish_approved_draft_locked(
     id: &str,
+    expected_epoch: u32,
     ticket: ApprovedTicket,
     state: &mut AppState,
     revalidate: impl FnOnce(&AppState) -> Result<(), String>,
 ) -> Result<(), String> {
     revalidate(state)?;
+    if expected_epoch == 0 || ticket.epoch != expected_epoch || ticket.ticket_id != id {
+        return Err("MPA draft identity or epoch mismatch".into());
+    }
     state.fast.approved.insert(id.to_owned(), ticket);
     Ok(())
 }
@@ -2050,6 +2055,9 @@ async fn queue_final_entry_approval(
     state: &Mutex<AppState>,
     revalidate: impl FnOnce(&AppState) -> Result<(), String>,
 ) -> Result<(), String> {
+    if decision_epoch == 0 {
+        return Err("MPA approval requires a nonzero epoch".into());
+    }
     let permit = writer
         .tx
         .reserve()
@@ -2063,6 +2071,36 @@ async fn queue_final_entry_approval(
     }
     permit.send(crate::netlink::NetlinkSendRequest::Approve(id, decision_epoch));
     Ok(())
+}
+
+/// Called only after APPROVE was queued. The original requester identity and
+/// generation remain authoritative. Queue success is not a kernel ACK.
+async fn queue_prepared_entry_cache(
+    writer: &NlWriter,
+    entry: &PendingEntry,
+    payload: TicketPayload,
+    metadata: ApprovedTicket,
+) -> Result<bool, String> {
+    if !payload.is_cacheable_for_epoch(entry.policy_epoch)
+        || metadata.epoch != entry.policy_epoch
+        || metadata.ticket_id != payload.ticket_id
+        || entry.rule_id.as_deref() != Some(metadata.rule_id.as_str())
+    {
+        return Err("MPA cache identity or epoch mismatch".into());
+    }
+    let queued = crate::worker::decision::queue_ticket_for_mpa_entry(
+        writer,
+        payload,
+        entry.subject.audit_session_id,
+        entry.subject.loginuid,
+        entry.subject.verified_loginuid_at_request,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if queued {
+        ACTIVE_TICKETS.insert(metadata.ticket_id.clone(), metadata);
+    }
+    Ok(queued)
 }
 
 async fn finalize_entry_approval(
@@ -2094,7 +2132,7 @@ async fn finalize_entry_approval(
     };
 
     // Fail closed before any APPROVE or cache creation.
-    entry.mpa_state.try_aggregate()?;
+    entry.mpa_state.try_aggregate_for_epoch(entry.policy_epoch)?;
 
     let mut cache_queued = false;
     let mut ticket_id = "0".to_string();
@@ -2110,36 +2148,25 @@ async fn finalize_entry_approval(
         // Cache creation is optional and must not precede the final check.
         let rule_id = entry.rule_id.as_deref().unwrap_or("");
         match find_rule(Some(rule_id)) {
-            Ok((Some(rule), epoch)) => match entry.is_cacheable(&rule, epoch).await {
-                Ok((cacheable, payload, candidate_id)) => {
-                    if cacheable {
-                        if let Some(ticket) = payload {
-                            // Preserve the original requester's attested login identity.
-                            match crate::worker::decision::queue_ticket_for_mpa_entry(
-                                nl_tx,
-                                ticket,
-                                entry.subject.audit_session_id,
-                                entry.subject.loginuid,
-                                entry.subject.verified_loginuid_at_request,
-                            ).await {
-                                Ok(true) => cache_queued = true,
-                                Ok(false) => eprintln!(
-                                    "{}[WARN] MPA TICKET_ADD skipped: requester login context was not attested (sid={:?}, loginuid={:?})",
-                                    ktime_prefix(), entry.subject.audit_session_id, entry.subject.loginuid,
-                                ),
-                                Err(e) => eprintln!(
-                                    "{}[WARN] MPA TICKET_ADD not queued: {}",
-                                    ktime_prefix(), e,
-                                ),
-                            }
-                        }
-                        if cache_queued {
+            Ok((Some(rule), epoch)) => match entry.prepare_cache(&rule, epoch).await {
+                Ok(Some((payload, metadata))) => {
+                    let candidate_id = metadata.ticket_id.clone();
+                    match queue_prepared_entry_cache(nl_tx, &entry, payload, metadata).await {
+                        Ok(true) => {
+                            cache_queued = true;
                             ticket_id = candidate_id;
-                        } else {
-                            ACTIVE_TICKETS.remove(&candidate_id);
                         }
+                        Ok(false) => eprintln!(
+                            "{}[WARN] MPA TICKET_ADD skipped: requester login context was not attested (sid={:?}, loginuid={:?})",
+                            ktime_prefix(), entry.subject.audit_session_id, entry.subject.loginuid,
+                        ),
+                        Err(e) => eprintln!(
+                            "{}[WARN] MPA TICKET_ADD not queued: {}",
+                            ktime_prefix(), e,
+                        ),
                     }
                 }
+                Ok(None) => (),
                 Err(msg) => eprintln!("{}[WARN] Cannot create MPA cache: {}", ktime_prefix(), msg),
             },
             Ok((None, epoch)) => eprintln!(
@@ -2466,6 +2493,9 @@ fn register_draft_locked(
     epoch_ready: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     revalidate(state)?;
+    if draft.epoch == 0 || draft.rule_id != rule_id {
+        return Err("MPA draft identity or epoch mismatch".into());
+    }
     if state.fast.has_draft_for_rule(rule_id) {
         return Err("ticket is already in waiting list for approval".into());
     }
@@ -3931,7 +3961,7 @@ mod management_login_state_invariance_tests {
         let mut st = state();
         let before = st.fast.approved.clone();
         assert_eq!(
-            publish_approved_draft_locked(DRAFT, ApprovedTicket::default(), &mut st, rejected),
+            publish_approved_draft_locked(DRAFT, EPOCH, ApprovedTicket::default(), &mut st, rejected),
             Err(ERROR.into())
         );
         assert_eq!(st.fast.approved, before);
@@ -3940,9 +3970,135 @@ mod management_login_state_invariance_tests {
     #[test]
     fn mpa_final_draft_authorized_publishes() {
         let mut st = state();
-        publish_approved_draft_locked(DRAFT, ApprovedTicket::default(), &mut st, |_| Ok(()))
+        let ticket = ApprovedTicket {
+            ticket_id: DRAFT.into(),
+            epoch: EPOCH,
+            ..ApprovedTicket::default()
+        };
+        publish_approved_draft_locked(DRAFT, EPOCH, ticket, &mut st, |_| Ok(()))
             .unwrap();
         assert!(st.fast.approved.contains_key(DRAFT));
+    }
+
+    #[test]
+    fn c2d_mixed_epoch_quorum_is_rejected_without_aggregation() {
+        let mut mpa = fulfilled_mpa();
+        mpa.approvals.get_mut(&UID).unwrap().epoch = EPOCH - 1;
+        assert!(mpa.is_fulfilled());
+        assert!(mpa.try_aggregate_for_epoch(EPOCH).is_err());
+        assert!(mpa.aggregated_signature.is_none());
+        // The stale quorum must also be rejected before a new signature is recorded.
+        let before = format!("{mpa:?}");
+        assert!(mpa.insert_approver(&args(DRAFT), EPOCH).is_err());
+        assert_eq!(format!("{mpa:?}"), before);
+    }
+
+    #[test]
+    fn c2d_current_epoch_quorum_aggregates_but_zero_does_not() {
+        let mut mpa = fulfilled_mpa();
+        assert!(mpa.try_aggregate_for_epoch(0).is_err());
+        assert!(mpa.aggregated_signature.is_none());
+        mpa.try_aggregate_for_epoch(EPOCH).unwrap();
+        assert_eq!(mpa.aggregated_signature.as_ref().unwrap().len(), 96);
+    }
+
+    #[test]
+    fn c2d_draft_registration_rejects_zero_epoch_or_wrong_rule() {
+        let mut st = state();
+        let before = format!("{st:?}");
+        let mut draft = candidate_draft(&st);
+        draft.epoch = 0;
+        assert!(register_draft_locked("new-rule", draft, &mut st, |_| Ok(()), || true).is_err());
+        let draft = candidate_draft(&st);
+        assert!(register_draft_locked("wrong-rule", draft, &mut st, |_| Ok(()), || true).is_err());
+        assert_eq!(format!("{st:?}"), before);
+    }
+
+    #[test]
+    fn c2d_draft_publication_rejects_wrong_epoch_or_id() {
+        let mut st = state();
+        let before = st.fast.approved.clone();
+        for (expected, epoch, id) in [
+            (EPOCH, EPOCH - 1, DRAFT), (EPOCH, EPOCH + 1, DRAFT),
+            (0, 0, DRAFT), (EPOCH, EPOCH, "T-other"),
+        ] {
+            let ticket = ApprovedTicket {
+                ticket_id: id.into(), epoch, ..ApprovedTicket::default()
+            };
+            assert!(publish_approved_draft_locked(DRAFT, expected, ticket, &mut st, |_| Ok(())).is_err());
+            assert_eq!(st.fast.approved, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn c2d_zero_epoch_entry_never_queues_approve() {
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let state = Mutex::new(state());
+        assert!(queue_final_entry_approval(ENTRY, 0, &writer, &state, |_| Ok(())).await.is_err());
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    fn c2d_cache_fixture() -> (PendingEntry, TicketPayload, ApprovedTicket) {
+        let mut entry = state().slow.pending_requests.remove(&ENTRY).unwrap();
+        // Keep the original requester's attestation, not the final approver's.
+        entry.subject.verified_loginuid_at_request = Some(UID);
+        let ticket_id = crate::types::next_audit_ticket_id();
+        let payload = TicketPayload {
+            uid: UID, op: 1, prog_dev: 1, prog_ino: 2,
+            script_dev: 0, script_ino: 0, applet_hash: 0,
+            target_dev: 1, target_ino: 3, new_target_dev: 0, new_target_ino: 0,
+            expires_in_sec: 60, flags: 0, uses_left: 1,
+            ticket_id: ticket_id.clone(), epoch: entry.policy_epoch, audit_flags: 0,
+        };
+        let metadata = ApprovedTicket {
+            ticket_id, epoch: entry.policy_epoch,
+            rule_id: entry.rule_id.clone().unwrap(), ..ApprovedTicket::default()
+        };
+        (entry, payload, metadata)
+    }
+
+    #[tokio::test]
+    async fn c2d_entry_cache_failure_does_not_publish_metadata() {
+        let (mut entry, payload, metadata) = c2d_cache_fixture();
+        let id = metadata.ticket_id.clone();
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let state = Mutex::new(state());
+        queue_final_entry_approval(ENTRY, entry.policy_epoch, &writer, &state, |_| Ok(())).await.unwrap();
+        let mut stale = payload.clone();
+        stale.epoch -= 1;
+        assert!(queue_prepared_entry_cache(&writer, &entry, stale, metadata.clone()).await.is_err());
+        let guard = writer.begin_ticket_transition().unwrap();
+        assert!(queue_prepared_entry_cache(&writer, &entry, payload.clone(), metadata.clone()).await.is_err());
+        drop(guard);
+        let mut wrong_metadata = metadata.clone();
+        wrong_metadata.epoch += 1;
+        assert!(queue_prepared_entry_cache(&writer, &entry, payload.clone(), wrong_metadata).await.is_err());
+        entry.subject.verified_loginuid_at_request = None;
+        assert!(!queue_prepared_entry_cache(&writer, &entry, payload.clone(), metadata.clone()).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), crate::netlink::NetlinkSendRequest::Approve(ENTRY, e) if e == entry.policy_epoch));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        drop(rx);
+        entry.subject.verified_loginuid_at_request = Some(UID);
+        assert!(queue_prepared_entry_cache(&writer, &entry, payload, metadata).await.is_err());
+        assert!(!ACTIVE_TICKETS.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn c2d_entry_cache_success_preserves_epoch_and_order() {
+        use crate::netlink::NetlinkSendRequest;
+        let (entry, payload, metadata) = c2d_cache_fixture();
+        let id = metadata.ticket_id.clone();
+        let epoch = entry.policy_epoch;
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let state = Mutex::new(state());
+        queue_final_entry_approval(ENTRY, epoch, &writer, &state, |_| Ok(())).await.unwrap();
+        assert!(!ACTIVE_TICKETS.contains_key(&id));
+        assert!(queue_prepared_entry_cache(&writer, &entry, payload, metadata.clone()).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Approve(ENTRY, e) if e == epoch));
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == epoch && t.ticket_id == id));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let (_, actual) = ACTIVE_TICKETS.remove(&id).unwrap();
+        assert_eq!(actual, metadata);
     }
 
     #[tokio::test]

@@ -247,6 +247,99 @@ impl FastState {
         // memberのrule_id が rule_id と一致するものが1つでもあれば true を返す
         self.drafts.values().any(|draft| &draft.rule_id == rule_id)
     }
+
+    /// Consume an approval only for the rule and the generation being evaluated.
+    /// The caller holds AppState and supplies the current snapshot epoch.
+    /// A stale evaluation must not consume a newer approval.
+    pub fn take_approved_for_epoch(
+        &mut self,
+        rule_id: &str,
+        evaluation_epoch: u32,
+        snapshot_epoch: u32,
+    ) -> Option<ApprovedTicket> {
+        if evaluation_epoch == 0 || evaluation_epoch != snapshot_epoch {
+            return None;
+        }
+
+        let id = self
+            .approved
+            .iter()
+            .find(|(_, ticket)| ticket.rule_id == rule_id && ticket.epoch == evaluation_epoch)
+            .map(|(id, _)| id.clone())?;
+        self.approved.remove(&id)
+    }
+}
+
+#[cfg(test)]
+mod c2a_approved_epoch_tests {
+    use super::*;
+
+    fn state(entries: &[(&str, &str, u32)]) -> FastState {
+        FastState {
+            drafts: HashMap::new(),
+            approved: entries
+                .iter()
+                .map(|&(id, rule_id, epoch)| {
+                    (
+                        id.to_owned(),
+                        ApprovedTicket {
+                            ticket_id: id.to_owned(),
+                            rule_id: rule_id.to_owned(),
+                            epoch,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn current_approval_is_consumed_once() {
+        let mut st = state(&[("current", "r", 7)]);
+        let ticket = st.take_approved_for_epoch("r", 7, 7).unwrap();
+        assert_eq!(ticket.epoch, 7);
+        assert_eq!(ticket.ticket_id, "current");
+        assert!(st.take_approved_for_epoch("r", 7, 7).is_none());
+    }
+
+    #[test]
+    fn old_approval_is_not_relabelled() {
+        let mut st = state(&[("old", "r", 6)]);
+        let before = st.approved.clone();
+        assert!(st.take_approved_for_epoch("r", 7, 7).is_none());
+        assert_eq!(st.approved, before);
+    }
+
+    #[test]
+    fn stale_evaluation_does_not_consume_any_approval() {
+        let mut st = state(&[("old", "r", 6), ("new", "r", 7)]);
+        let before = st.approved.clone();
+        assert!(st.take_approved_for_epoch("r", 6, 7).is_none());
+        assert_eq!(st.approved, before);
+    }
+
+    #[test]
+    fn selection_requires_matching_rule_and_epoch() {
+        let mut st = state(&[("old", "r", 6), ("other", "s", 7), ("new", "r", 7)]);
+        assert_eq!(
+            st.take_approved_for_epoch("r", 7, 7).unwrap().ticket_id,
+            "new"
+        );
+        assert!(st.take_approved_for_epoch("r", 7, 7).is_none());
+        assert_eq!(st.approved.len(), 2);
+        assert!(st.approved.contains_key("old"));
+        assert!(st.approved.contains_key("other"));
+    }
+
+    #[test]
+    fn zero_epoch_is_never_usable() {
+        let mut st = state(&[("zero", "r", 0)]);
+        let before = st.approved.clone();
+        assert!(st.take_approved_for_epoch("r", 0, 0).is_none());
+        assert!(st.take_approved_for_epoch("r", 7, 7).is_none());
+        assert_eq!(st.approved, before);
+    }
 }
 
 // 1. ライフサイクル操作の種類を定義する Enum を新設
@@ -630,6 +723,10 @@ impl ApprovedTicket {
         ticket: &TicketPayload,
         req: &Request,
     ) -> Option<Self> {
+        // Metadata must describe the original evaluation, not a relabelled payload.
+        if !ticket.is_cacheable_for_epoch(result.current_epoch) {
+            return None;
+        }
         let rule_id = result.rule_id.as_deref()?;
         let (Some(rule), rule_epoch) = find_rule(Some(rule_id)).ok()? else {
             return None;
@@ -713,6 +810,9 @@ impl ApprovedTicket {
     }
 
     pub fn from_draft(draft: &PreApprovalDraft) -> Option<Self> {
+        if draft.epoch == 0 {
+            return None;
+        }
         let (Some(rule), rule_epoch) = find_rule(Some(&draft.rule_id)).ok()? else {
             return None;
         };
@@ -1015,22 +1115,39 @@ impl PendingEntry {
         entry
     }
 
-    /// is_cacheable は Rule を受け取り、draft, ticketを作成、TicketPayloadを返す (Lazy Binding)
-    pub async fn is_cacheable(
+    /// Prepare optional cache data without publishing any audit metadata.
+    /// The lifecycle executor owns MGMT_EXEC_LOCK.
+    pub async fn prepare_cache(
         &self,
         rule: &CompiledRule,
         epoch: u32,
-    ) -> Result<(bool, Option<TicketPayload>, String), String> {
-        let current_epoch = policy_snapshot().epoch;
+    ) -> Result<Option<(TicketPayload, ApprovedTicket)>, String> {
+        let (current_epoch, has_draft) = {
+            let state = app_state().lock().await;
+            (policy_snapshot().epoch, state.fast.has_draft_for_rule(&rule.id))
+        };
+        self.prepare_cache_for_epoch(rule, epoch, current_epoch, has_draft)
+    }
 
-        if self.policy_epoch != epoch || epoch != current_epoch {
+    pub(crate) fn prepare_cache_for_epoch(
+        &self,
+        rule: &CompiledRule,
+        epoch: u32,
+        current_epoch: u32,
+        has_draft: bool,
+    ) -> Result<Option<(TicketPayload, ApprovedTicket)>, String> {
+        if epoch == 0 || self.policy_epoch != epoch || epoch != current_epoch {
             return Err(format!(
                 "Policy epoch mismatch: entry={}, rule={}, current={}",
                 self.policy_epoch, epoch, current_epoch
             ));
         }
 
-        if rule.pre_approval.ttl_sec > 0 {
+        if self.rule_id.as_deref() != Some(rule.id.as_str()) {
+            return Err("MPA cache rule mismatch".into());
+        }
+
+        if rule.pre_approval.ttl_sec > 0 && rule.max_uses > 0 {
             match is_ticketable(rule) {
                 Ok(_) => (),
                 Err(err) => {
@@ -1038,19 +1155,13 @@ impl PendingEntry {
                 }
             }
 
-            let ticket = ticket_from_entry(rule, self).await;
-
-            {
-                let state = app_state().lock().await;
-                if state.fast.has_draft_for_rule(&rule.id) {
-                    return Err(format!(
-                        "ticket is already in waiting list for approval (id= {})",
-                        rule.id
-                    ));
-                }
+            if has_draft {
+                return Err(format!(
+                    "ticket is already in waiting list for approval (id= {})",
+                    rule.id
+                ));
             }
-
-            ACTIVE_TICKETS.insert(ticket.ticket_id.clone(), ticket.clone());
+            let ticket = ticket_from_entry(rule, self);
 
             // スクリプトパスが無い場合は dev/ino を 0 にする
             let (script_dev, script_ino) = if self.subject.script_path.is_some() {
@@ -1093,13 +1204,13 @@ impl PendingEntry {
                 flags: rule.ticket_profile.flags,
                 uses_left: rule.max_uses,
                 ticket_id: ticket.ticket_id.clone(),
-                epoch: self.policy_epoch, // Alpha版暫定: 0
+                epoch: self.policy_epoch,
                 audit_flags: rule.audit_level.to_u32(),
             };
 
-            Ok((true, Some(payload), ticket.ticket_id))
+            Ok(Some((payload, ticket)))
         } else {
-            Ok((false, None, "".to_string()))
+            Ok(None)
         }
     }
 }
@@ -1208,11 +1319,25 @@ impl MpaState {
             .all(|role| provided_roles.contains(role))
     }
 
+    /// A quorum must never mix approvals from different generations.
+    fn validate_approval_epochs(&self, expected_epoch: u32) -> Result<(), String> {
+        if expected_epoch == 0 || self.approvals.values().any(|a| a.epoch != expected_epoch) {
+            return Err("MPA approval epoch mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub fn try_aggregate_for_epoch(&mut self, expected_epoch: u32) -> Result<(), String> {
+        self.validate_approval_epochs(expected_epoch)?;
+        self.try_aggregate()
+    }
+
     pub fn insert_approver(
         &mut self,
         args: &SignedCmdArgs,
         expected_epoch: u32,
     ) -> Result<(), String> {
+        self.validate_approval_epochs(expected_epoch)?;
         let snapshot = policy_snapshot();
         if snapshot.epoch != expected_epoch {
             return Err(format!(
@@ -1480,6 +1605,13 @@ pub struct TicketPayload {
     pub ticket_id: String, // "0" (予約値) または "T-xxxxxx"
     pub epoch: u32, // 発行時点のポリシー世代
     pub audit_flags: u32, // logの制御フラグ
+}
+
+impl TicketPayload {
+    /// Eligibility of a reusable payload; does not imply a kernel ACK.
+    pub(crate) fn is_cacheable_for_epoch(&self, evaluation_epoch: u32) -> bool {
+        self.epoch != 0 && self.epoch == evaluation_epoch && self.uses_left != 0
+    }
 }
 
 #[cfg(test)]

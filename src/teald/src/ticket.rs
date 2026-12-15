@@ -151,7 +151,7 @@ pub async fn draft_from_rule(
 }
 
 /// PendingEntry を起点に Draft を作る。
-pub async fn ticket_from_entry(rule: &CompiledRule, entry: &PendingEntry) -> ApprovedTicket {
+pub fn ticket_from_entry(rule: &CompiledRule, entry: &PendingEntry) -> ApprovedTicket {
     let op_mask = rule.action_match.to_u32();
 
     let origin_program = entry.subject.program_path.clone();
