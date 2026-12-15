@@ -94,7 +94,9 @@ AUDITモードは通常のポリシー判定対象の操作を許可するが、
 
 **実証済みの未解決事項:** Epoch 5で発行したMPAチケット T-000000121 がSTOP→START後、約54秒以内（TTL 120秒）に再承認なしで利用された。同時にtealdは `Received kernel event for unknown ticket id` を記録し、消費の監査ログを生成できなかった。現行のモード切替をチケット失効の保証として使用してはならない。
 
-**修正候補（未決定・未実装）:** START／STOPを承認状態の境界とし、既存FLUSHのEpoch更新機構・Guard再同期を再利用する。旧チケット・Self-Baking・承認済み未実体化状態を無効化する方針を設計し、in-flight判定、送信待ちTICKET_ADD、遅延INFO、READYおよび失敗時の状態を含めて検証する。監査相関情報の保持・回収と実行権限の無効化は分離する。既存B03/B04/B07と関連する独立課題として管理する。モード遷移でEpochを更新する仕様はまだ確定していない。
+**C1実装・検証時点（2026-12-15）:** Slow PathのAPPROVEを評価時Epochに束縛し、カーネルで認可確定時に検証する（第3.1.1節）。既存のMPA FLUSHによるEpoch更新・Guard再同期と、TTL内の旧MPA承認の無効化を実環境で確認した。ただしSTART／STOP自体は依然としてEpochを更新しない。第2.2節のB05.4で実証したSTOP→START時の問題が解消されたとは扱わない。
+
+**後続工程:** START／STOPを承認状態の境界とする設計は `mode-transition-ticket-lifecycle-spec.md` に従う。C2でMPA・Ticketの世代管理、C3でモード切替・旧権限の無効化、C4で監査相関情報の保持・回収、C5で回帰・負荷評価を進める。既存B03/B04/B07との責務を区別する。
 
 ---
 
@@ -181,13 +183,33 @@ AUDITモードは通常のポリシー判定対象の操作を許可するが、
 
 5. **RESPONSE (teald → teal_lsm)**
    
-   * 判定結果をカーネルへ書き込む。
-   * *※承認(Allow)の場合は、今後のためにカーネル内の「AllowList」にチケットを登録する。*
+   * ポリシー評価結果のAPPROVEには評価時Epochを付与し、DENYには従来どおりTransaction IDを付与する。
+   * カーネルは第3.1.1節に従い認可結果を確定する。APPROVEとTicket登録は独立したコマンドであり、キュー投入を認可確定またはキャッシュ登録成功と同一視しない。
 
 6. **UNBLOCK (teal_lsm)**
    
    * スリープしていたプロセスを起床（Wake up）させる。
-   * 判定結果に基づきリターンコードを返す（0 または -EACCES）。
+   * 確定済み判定を優先し、許可は0、拒否は-EACCES、未決の待機中断は-EINTR等を返す。未決TIMEOUT・送信失敗時は既存Guard障害時方針に従う。
+
+#### 3.1.1 C1：APPROVEのEpoch整合性保証（2026-12-15）
+
+- `PolicySnapshot` による評価時Epochを `PolicyResult.current_epoch` に保持する。通常認可の全APPROVE経路はこれを、個別MPA承認は `entry.policy_epoch` を送信する。送信時の現在Epochで再ラベルしない。古い結果の自動再評価・再送を行わない。
+- 正規送信元の検証、現在EpochとREADYの照合および未決REQの認可確定は、`teal_daemon_state_lock` → `teal_ctl_lock` の順序で行う。`req->decision` の書込みを認可確定点とする。Epoch/READY/ownerの公開は同一state lock規約に従う。
+- 待機リストへの追加もREADY確認と直列化する。待機終了時はctl lock下でdecisionを取り出し、REQをリストから切り離す。後着応答は終了済みREQの判定を変更できない。
+
+| 正規送信元のAPPROVE | 未決REQの結果 | handler戻り値 |
+|---|---|---|
+| 非ゼロEpoch一致・READY | ALLOW | 0 |
+| Epoch不一致 | DENY（-EACCES） | -ESTALE |
+| Epoch欠損または0 | DENY（-EACCES） | -EINVAL |
+| Epoch一致・READYなし | DENY（-EACCES） | -EAGAIN |
+| ID不存在・既決 | 変更なし | -ENOENT |
+
+不正送信元は認可結果を変更せず拒否する。不正形式のTLVがGeneric Netlink層で拒否されhandlerに到達しない場合は既存待機処理に委ねる。DENYにはEpoch照合を追加しないが、正規送信元・未決IDの条件は必要。
+
+待機終了・送信失敗・FLUSHは既決のALLOW/DENYを上書きしない。未決TIMEOUT（3秒）は既存Guard判定、未決Signalは-EINTR、未決送信失敗は既存障害時方針に従う。FLUSHは未決REQのみDENYに確定してwakeする。既決認可の後追い取消しは行わない。
+
+C1はREQへの世代属性追加、通常APPROVEの同期ACK待機、Fast Pathの追加通信を行わない。全モード遷移の原子性、全Fast Path競合、同一Epoch内でのAPPROVE不成立とTicket発行の整合性はC1の保証範囲外である。
 
 ### 3.2 AUDITモード（監視時）
 
@@ -209,6 +231,8 @@ AUDITモードは通常のポリシー判定対象の操作を許可するが、
 ### 3.3 Fail-Safe モード（teald 停止・応答不能時）
 
 **目的:** 攻撃による `teald` の無効化（DoSや強制終了）を防ぎ、制御不能な状態での操作を許さない（Fail-Safe）。
+
+**現行C1の障害時動作（下記目標仕様と区別）:** ENFORCEで通常認可不能となった未決要求については、最後に確定したGuardによる分類を使用する。UNPROTECTEDはALLOW、PROTECTED/UNKNOWNはDENY。今回TIMEOUTおよびRECOVERINGにおけるUNPROTECTEDのALLOWを確認した。確定済み認可は障害時判定で上書きしない（第3.1.1節）。切断・再登録ではREADY等を無効化し、既存FLUSHでキャッシュ・未決要求を処理する。C1で既存Guard方針そのものは変更しない。
 
 **目標仕様：** カーネルモジュール（teal_lsm）は、`teald` との通信途絶（UDS切断または応答タイムアウト）を検知した際、システムを **Fail-Safe モード** へ移行させる。本モード下の要求挙動は以下の通り定義する。実際の通信断検出・状態遷移が本仕様に一致することは、実装と障害試験で確認する（第12.1節参照）。
 
@@ -509,6 +533,11 @@ Slow Path で同一操作が短時間に再発するケース（I/Oリトライ�
    * **緊急停止:** `teal-cli flush` 等で Epoch を更新し、全ての自動許可を停止する（Global Kill Switch）。
    * **定期再審査:** 1日1回などの定期更新で、権限の永続化（メモリリーク）を防ぐ。
 
+3. **C1の世代整合性（実装済み）:**
+   * APPROVE、評価結果に基づくTicketは同じ評価時Epochを保持する。AUDIT NotManagedのTicket生成にも評価時Epochを明示して渡す。
+   * カーネルの既存TICKET_ADD処理は有効回数を持つ登録対象について、READY・非ゼロEpoch・現在Epochとの一致を検証する。旧EpochのTICKET_ADDは登録されない。`uses_left=0` のTicketは登録せずに処理する。
+   * 認可確定は第3.1.1節に従う。同一Epoch内のAPPROVE不成立とTicket生成の関係、MPA承認済みDraftの世代管理、START／STOPによる更新は後続工程。世代更新は論理的な失効と物理的な回収を区別し、全処理が瞬時またはO(1)で終了することを保証しない。
+
 ### 4.11 スクリプト実行主体のキャッシュ最適化 (Script Identity Optimization)**
 
 スクリプト（例: `python app.py`）実行時の Fast Path 判定において、毎回パス文字列から Inode を解決することは、I/O負荷および TOCTOU (Time-of-Check Time-of-Use) 脆弱性の観点から推奨されない。
@@ -599,8 +628,8 @@ pub const O_CONNECT: u32 = 1 << 5; // 0x0020
 | コマンド名                 | 方向            | 役割                     | 従来の文字列コマンド       |
 |:--------------------- |:------------- |:---------------------- |:---------------- |
 | `TEAL_CMD_REQ`        | Kernel → User | Slow Path における承認要求     | `REQ:...`        |
-| `TEAL_CMD_INFO`       | Kernel → User | Fast Path の状態通知（消費/失効） | `INFO:...`       |
-| `TEAL_CMD_APPROVE`    | User → Kernel | 判定結果（許可）とWake up       | `APPROVE <id>`   |
+| `TEAL_CMD_INFO`       | Kernel → User | Fast Path の消費/失効・Epoch不一致拒否通知 | `INFO:...`       |
+| `TEAL_CMD_APPROVE`    | User → Kernel | 評価Epoch付き許可要求・カーネル側確定       | `APPROVE <id>`   |
 | `TEAL_CMD_DENY`       | User → Kernel | 判定結果（拒否）とWake up       | `DENY <id>`      |
 | `TEAL_CMD_TICKET_ADD` | User → Kernel | Fast Path キャッシュの登録     | `TICKET_ADD ...` |
 
@@ -610,7 +639,7 @@ pub const O_CONNECT: u32 = 1 << 5; // 0x0020
 
 メッセージに付与される個々のデータフィールド（TLVのType/インデックス定義）を以下に定める。
 これにより、**可変長文字列にコロンやNUL文字以外の任意のバイナリが含まれても安全に伝送可能**となる。
-（※本一覧の並び順は、カーネルモジュール内の Enum 定義 `teal_nl_attrs` およびバリデーションポリシー `teal_nl_policy` の定義順に完全準拠する）
+（※下表は既存の主要属性一覧であり、全属性の完全な列挙ではない。wire番号・型の正本はカーネル内 `teal_nl_attrs` / `teal_nl_policy` と対応するteald定義とする。C1関連属性を追記する。）
 
 | 属性 (Attribute)             | データ型     | 格納されるデータ・用途                                                |
 | -------------------------- | -------- | ---------------------------------------------------------- |
@@ -637,12 +666,23 @@ pub const O_CONNECT: u32 = 1 << 5; // 0x0020
 | `TEAL_ATTR_LSM_LABEL`      | `String` | SELinux等のラベル ※バイナリ化に伴い16進数エンコードは不要とし、生文字列を送信               |
 | `TEAL_ATTR_ARGS_HEAD`      | `String` | 引数の先頭部分 （最大128 bytes, Optional） ※正規化文字列の先頭のみを格納する軽量要約フィールド |
 | `TEAL_ATTR_FLAGS`          | `u32`    | リクエスト属性ビットマスク                                              |
-| `TEAL_ATTR_INFO_EVT`       | `u8`     | INFOイベント種別 (`0`: CONSUMED, `1`: EXPIRED)                   |
+| `TEAL_ATTR_INFO_EVT`       | `u8`     | INFOイベント種別 (`0`: CONSUMED, `1`: EXPIRED, `2`: EPOCH_MISMATCH)                   |
 | `TEAL_ATTR_USES_LEFT`      | `u32`    | 残り使用回数                                                     |
 | `TEAL_ATTR_TICKET_ID`      | `u64`    | 監査・失効指定用のユニークID                                            |
 | `TEAL_ATTR_EPOCH`          | `u32`    | ポリシー世代番号                                                   |
 | `TEAL_ATTR_AUDIT_FLG`      | `u32`    | 監査挙動フラグ (`0x0`: Std, `0x1`: Silent, `0x2`: Strict)         |
 | `TEAL_ATTR_APPLET_HASH`    | `u64`    | Multi-call Binary用識別ハッシュ                                   |
+
+C1関連の属性番号（既存番号は変更しない）:
+
+| 属性 | 番号 | 型 | 用途 |
+|---|---:|---|---|
+| `TEAL_ATTR_EPOCH` | 26 | u32 | APPROVEの評価Epoch、EPOCH_MISMATCH INFOの評価Epoch |
+| `TEAL_ATTR_READY_VERSION` | 59 | u16 | REGISTER応答で要求するREADY protocol version=4 |
+| `TEAL_ATTR_KERNEL_EPOCH` | 60 | u32 | EPOCH_MISMATCH確定時のKernel Epoch |
+| `TEAL_ATTR_EVENT_TIME_NS` | 61 | u64 | EPOCH_MISMATCH確定時のCLOCK_REALTIME ns |
+
+新旧kernel/tealdの混在をサポートしない。REGISTER応答の版を厳密に検証し、不一致で通常稼働へ進まない。対応版を対で配備する。
 
 #### 6.2.1 破壊的変更（DELETEアクション）時における客体コンテキスト抽出仕様
 
@@ -665,13 +705,22 @@ pub const O_CONNECT: u32 = 1 << 5; // 0x0020
 
 #### 6.3.2. INFO（状態通知: `TEAL_CMD_INFO`）
 
-Fast Pathでの消費を通知する。パス文字列は含めず、識別子のみをパッキングする。
+`INFO_EVT` によりpayloadを区別する。従来のTicket消費・失効は0/1。C1の実際のEpoch不一致拒否は2。識別子欠損・重複・不正種別は受信側で拒否する。
 
-* **必須属性:** `INFO_EVT`, `TICKET_ID`, `UID`, `USES_LEFT`, `PROG_DEV`, `PROG_INO`, `TARGET_DEV`, `TARGET_INO`.
+- 0/1: 既存Ticket INFO（`TICKET_ID`, `UID`, `USES_LEFT`, `PROG_DEV`, `PROG_INO`, `TARGET_DEV`, `TARGET_INO` 等）。
+- 2: `TRANS_ID`, `EPOCH`, `KERNEL_EPOCH`, `EVENT_TIME_NS`、確定時に採取したUID/PID/PROGRAM/ACTION/TARGET/NEW_TARGETと対応するdevice/inode。Ticket INFOとして解釈しない。
+
+EPOCH_MISMATCHは正規送信元の未決REQが実際にEpoch不一致でDENYに確定した場合のみ通知する。既決・終了済みIDは対象外。送信は既存RX経路を使用するbest effortとし、通知失敗は確定結果を覆さない。カウンタとrate-limited診断を保持する。欠損/0・READYなしは別の運用診断とする。
+
+#### 6.3.2a APPROVE / DENY（C1）
+
+- APPROVE: `TRANS_ID` (u64) + `EPOCH` (u32、非ゼロの評価Epoch)。
+- DENY: `TRANS_ID` (u64)。Epoch照合は追加しない。
+- 判定・errno・ロック順序は第3.1.1節を参照。tealdは通常応答の同期ACK待機を追加しない。
 
 #### 6.3.3. TICKET_ISSUE (許可応答とキャッシュ発行: `TEAL_CMD_TICKET_ADD`）
 
-`teald` からカーネルへ、操作の許可とFast Path用キャッシュ（チケット）の発行を指示する。
+`teald` からカーネルへFast Path用キャッシュ（チケット）の登録を指示する。待機REQの認可確定はAPPROVE/DENYの責務であり、TICKET_ADDはそれと別の処理である。評価Epochを保持し、カーネルで登録条件を検証する（第4.10節）。
 
 * **属性の必須要件:**
   * **客体バインディング型**チケットを発行する場合: `TARGET_DEV`, `TARGET_INO` を必須とする。
@@ -821,6 +870,8 @@ Fast Path ログは、カーネルキャッシュ（チケット）に基づい�
 Slow Path（同期承認時）のログは、`teald` が下した判定結果およびキャッシュ戦略に応じて、以下の3種類の `type` を使用する。
 特に **`ACCESS_DENIED` は攻撃検知における最重要イベント** として扱われる。
 
+**C1の監査上の区別:** 以下の従来ログの「許可」「発行」はポリシー評価・承認完了・発行処理を表す。通常のAPPROVE送信はカーネル認可確定の同期証明ではない。`ACCESS_ALLOWED` はTicketを伴う場合もある。`TICKET_ISSUED` はLazy Bindingの事前承認完了時にも記録される。実際のEpoch不一致拒否は独立した `EPOCH_MISMATCH` で記録する（第7.11節）。
+
 1. **`TICKET_ISSUED` (許可・キャッシュ登録):**
    
    * 承認を行い、かつカーネル内にチケット（キャッシュ）を生成した状態。
@@ -937,6 +988,8 @@ Slow Path（同期承認時）のログは、`teald` が下した判定結果お
 |                            |           | ※ カーネルからの `INFO` 通知に基づき非同期で記録される。                                                   |
 | **`TICKET_EXPIRED`**       | Internal  | **チケット期限切れ**                                                                        |
 |                            |           | 発行されたチケットが一度も使用されないまま TTL (Time To Live) を経過し、ガベージコレクション（Sweeper）によって破棄された時点で記録される。 |
+
+`EPOCH_MISMATCH` はカーネルが確定した世代不一致DENYの独立種別であり、通常のポリシーDENYとは区別する。
 
 ### 7.6 監査チェーン (Audit Chain) と正規化モデル
 
@@ -1072,6 +1125,28 @@ TEALシステムの監査ログは、ストレージ効率と検証可能性を�
 - 現行MPAの `TICKET_ISSUED` は事前承認の完了時にも出力される。カーネルキャッシュの実体化・登録成功を単独では証明しない。`TICKET_CONSUMED`、アクセス結果、発行抑止ログと照合する。
 - `ACTIVE_TICKETS` 消去後の遅延INFOはunknown ticket WARNとなり、相関情報が欠落する事象を実証した（第2.2節）。B04およびモード遷移課題にて是正する。WARNを単に抑制して完了とはしない。
 - 通常運用では保護された監査ログを正規の `teal-logview` 経由で調査する。DENYは攻撃確定ではない。誤拒否・攻撃疑い・侵害を区別し、必要に応じて証拠保全、隔離、代替システムへの切替を組織のインシデント対応方針に従って実施する。調査のための安易なENFORCE解除は避ける。
+
+### 7.11 C1のカーネル認可結果と評価証跡（2026-12-15）
+
+`EPOCH_MISMATCH` のJSONは `ver: "1.6"`、`type: "EPOCH_MISMATCH"`、`epoch`（評価時Epoch）、`transaction_id`（稼働カーネル内のTransaction ID）、`ts`（カーネル確定時刻）、`syscall_context` および次の認可情報を持つ。
+
+```json
+{
+  "kernel_rejection": {
+    "reason": "EPOCH_MISMATCH",
+    "decision_epoch": 1,
+    "kernel_epoch": 2,
+    "verdict": "deny"
+  }
+}
+```
+
+上記は認可情報部分の例。実際に取得した主体・対象・操作を使用し、ポリシー評価やTicket情報を捏造しない。`teal-logview` のdeny-only対象とする。通常のポリシーDENYメールやAI判定対象に混入させない。通常のポリシー評価記録とカーネル拒否証跡は別の事実であり、矛盾ではない。通知の遅延・欠落があっても認可は確定済みであり、通知成功は永続化完了を保証しない。
+
+検証で確認した継続課題:
+- STOP/FLUSH後のunknown ticket INFOと監査相関情報の欠落、Ticket発行時コンテキストと実アクセスの区別（C2〜C4）。
+- Guardフォールバック認可は通常のポリシー評価ログを経由しない場合がある。RECOVERING中の20件の監査件数差はGuard ALLOWとの整合性を確認したが個別追跡は未証明。認可をブロックしない証跡取得・欠落計数をC4関連で検討する。
+- 実INFO通知欠落・遅延の故障注入試験は未実施。C1の試験範囲・性能評価・残存条件は `C1-verification-report.md` を参照。
 
 ---
 
