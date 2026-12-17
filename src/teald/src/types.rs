@@ -800,64 +800,40 @@ impl TicketAuditMetadata {
         if !ticket.is_cacheable_for_epoch(result.current_epoch) {
             return None;
         }
-        let rule_id = result.rule_id.as_deref()?;
-        let (Some(rule), rule_epoch) = find_rule(Some(rule_id)).ok()? else {
+        result.rule_id.as_deref()?;
+        let snapshot = policy_snapshot();
+        Self::from_result_in_snapshot(result, ticket, req, &snapshot)
+    }
+
+    /// The snapshot is used only to verify rule membership and generation.
+    /// Paths and subject attributes describe the REQ, not policy matchers.
+    pub(crate) fn from_result_in_snapshot(
+        result: &PolicyResult,
+        ticket: &TicketPayload,
+        req: &Request,
+        snapshot: &crate::bundle::PolicySnapshot,
+    ) -> Option<Self> {
+        if !ticket.is_cacheable_for_epoch(result.current_epoch)
+            || snapshot.epoch != ticket.epoch
+        {
             return None;
-        };
-        if rule_epoch != ticket.epoch {
+        }
+        let rule_id = result.rule_id.as_deref()?;
+        if !snapshot.bundle.policy.rules.iter().any(|rule| rule.id == rule_id) {
             return None;
         }
 
-        // Preserve C4b path-selection semantics for now; C4c2 will use
-        // concrete REQ paths instead of policy matcher expressions.
-        let (
-            epoch,
-            rule_id,
-            origin_program,
-            origin_script,
-            object,
-            new_object,
-            origin_applet,
-        ) = (
-            rule_epoch,
-            rule.id.clone(),
-            rule.subject
-                .origin_program
-                .as_ref()
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| req.raw_program.clone()),
-            rule.subject
-                .origin_script
-                .as_ref()
-                .map(|p| p.to_string())
-                .or_else(|| req.raw_script.clone()),
-            rule.object
-                .as_ref()
-                .and_then(|o| o.path.as_ref())
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| req.raw_target.clone()),
-            rule.object
-                .as_ref()
-                .and_then(|o| o.new_path.as_ref())
-                .map(|p| p.to_string())
-                .or_else(|| req.raw_new_target.clone()),
-            rule.subject
-                .origin_applet
-                .clone()
-                .or_else(|| req.raw_applet.clone()),
-        );
-
         Some(Self {
             ticket_id: ticket.ticket_id.clone(),
-            epoch,
-            rule_id,
-            origin_program,
-            origin_script,
-            object,
-            new_object,
+            epoch: ticket.epoch,
+            rule_id: rule_id.to_owned(),
+            origin_program: req.raw_program.clone(),
+            origin_script: req.raw_script.clone(),
+            object: req.raw_target.clone(),
+            new_object: req.raw_new_target.clone(),
             uid: ticket.uid,
             origin_program_sha256: req.prog_sha256.clone(),
-            origin_applet,
+            origin_applet: req.raw_applet.clone(),
             new_object_id: if ticket.new_target_dev != 0 || ticket.new_target_ino != 0 {
                 Some(EntityId::new((
                     ticket.new_target_dev,

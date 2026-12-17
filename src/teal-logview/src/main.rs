@@ -1253,23 +1253,51 @@ enum Commands {
     },
 }
 
+/// Only a recorded concrete path may be used as a Fast Path target.
+/// Legacy matcher expressions and placeholder strings are not access paths.
+/// Do not require an absolute filesystem path: CONNECT targets also use this field.
+fn is_concrete_ticket_path(path: &str) -> bool {
+    !path.is_empty()
+        && !matches!(path, "-" | "ANY" | "UNKNOWN" | "UNKNOWN (Expired or Lost)")
+        && !path.starts_with("prefix:")
+        && !path.starts_with("glob:")
+}
+
 fn resolve_target_path(entry: &AuditLogEntry, index: &TicketIndex) -> (String, Option<String>) {
-    if entry.log_type == LogType::TicketConsumed {
+    let object = &entry.syscall_context.object;
+    if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired) {
         if let AuthInfo::FastPath { ref ticket_context } = entry.auth_info {
-            index
-                .get(&(entry.epoch, ticket_context.ticket_id.clone()))
-                // 前回追加した m.new_path も一緒に clone して返す
-                .map(|m| (m.original_path.clone(), m.new_path.clone()))
-                .unwrap_or_else(|| ("UNKNOWN (Expired or Lost)".to_string(), None))
+            let parent = index.get(&(entry.epoch, ticket_context.ticket_id.clone()));
+            // Prefer the issuance REQ saved in this record. The parent is
+            // only a compatibility fallback for incomplete older records.
+            let source = Some(object.path.as_str())
+                .filter(|p| is_concrete_ticket_path(p))
+                .or_else(|| parent.map(|m| m.original_path.as_str())
+                    .filter(|p| is_concrete_ticket_path(p)))
+                .unwrap_or("UNKNOWN (Expired or Lost)");
+            let destination = object.new_path.as_deref()
+                .filter(|p| is_concrete_ticket_path(p))
+                .or_else(|| {
+                    // A concrete source with no destination is a complete
+                    // record for non-RENAME operations. Do not invent a
+                    // destination from a parent approval in that case.
+                    let incomplete = !is_concrete_ticket_path(&object.path)
+                        || object.new_path.as_deref().is_some_and(|p|
+                            p.starts_with("prefix:") || p.starts_with("glob:"));
+                    if incomplete && object.new_path.as_deref() != Some("-") {
+                        parent.and_then(|m| m.new_path.as_deref())
+                            .filter(|p| is_concrete_ticket_path(p))
+                    } else {
+                        None
+                    }
+                });
+            (source.to_owned(), destination.map(str::to_owned))
         } else {
             ("ERROR".to_string(), None)
         }
     } else {
-        // 通常ログの場合は syscall_context から両方取得
-        (
-            entry.syscall_context.object.path.clone(),
-            entry.syscall_context.object.new_path.clone(),
-        )
+        // Slow Path, including unbound draft approvals, is unchanged.
+        (object.path.clone(), object.new_path.clone())
     }
 }
 
@@ -1573,7 +1601,7 @@ mod c4b_ticket_index_tests {
             "syscall_context":{
                 "uid":1001,"user":"test","pid":0,"action":"-",
                 "subject":{"path":"/usr/bin/cat","hash":"HASH_NOT_CALCULATED"},
-                "object":{"kind":"unknown","path":"/metadata","inode":123,"device_id":10}
+                "object":{"kind":"unknown","path":"-","inode":123,"device_id":10}
             },
             "ticket_context":{"ticket_id":id,"uses_left":3,"policy_rule":"cached"}
         });
@@ -1587,5 +1615,85 @@ mod c4b_ticket_index_tests {
         json["epoch"] = serde_json::json!(16);
         let entry = process_log_line(&json.to_string(), &mut index).unwrap();
         assert_eq!(resolve_target_path(&entry, &index).0, "/epoch-16");
+    }
+}
+
+#[cfg(test)]
+mod c4c2_actual_path_tests {
+    use super::*;
+
+    fn info(path: &str, new_path: Option<&str>, log_type: &str) -> String {
+        serde_json::json!({
+            "ver":"1.5", "id":"test-fast", "type":log_type,
+            "ts":"2026-12-17T07:00:00Z", "host":"test", "epoch":15,
+            "syscall_context":{
+                "uid":1001,"user":"test","pid":0,"action":"-",
+                "subject":{"path":"/usr/bin/mv","hash":"HASH_NOT_CALCULATED"},
+                "object":{"kind":"RENAME","path":path,"new_path":new_path,"inode":123,"device_id":10}
+            },
+            "ticket_context":{"ticket_id":"T-000000042","uses_left":3,"policy_rule":"cached"}
+        }).to_string()
+    }
+
+    #[test]
+    fn c4c2_fast_path_owns_concrete_paths_even_without_parent() {
+        let mut index = TicketIndex::new();
+        index.insert((15, "T-000000042".into()), TicketMetadata {
+            original_path: "prefix:/rule/".into(),
+            new_path: Some("glob:/rule/dst/*".into()),
+        });
+        let line = info("/actual/from", Some("/actual/to"), "TICKET_CONSUMED");
+        let entry = process_log_line(&line, &mut index).unwrap();
+        let expected = ("/actual/from".to_string(), Some("/actual/to".to_string()));
+        assert_eq!(resolve_target_path(&entry, &index), expected);
+        index.insert((15, "T-000000042".into()), TicketMetadata {
+            original_path: "/parent/from".into(),
+            new_path: Some("/parent/to".into()),
+        });
+        assert_eq!(resolve_target_path(&entry, &index), expected);
+        let expired = process_log_line(
+            &info("/actual/from", Some("/actual/to"), "TICKET_EXPIRED"),
+            &mut index).unwrap();
+        assert_eq!(resolve_target_path(&expired, &index), expected);
+        assert!(index.is_empty());
+        // Even if the parent is read later or has already expired, the
+        // concrete paths in the self-contained consumed record are usable.
+        assert_eq!(resolve_target_path(&entry, &index), expected);
+    }
+
+    #[test]
+    fn c4c2_legacy_fallback_requires_concrete_paths_in_same_epoch() {
+        let mut index = TicketIndex::new();
+        let line = info("prefix:/rule/", Some("glob:/rule/dst/*"), "TICKET_CONSUMED");
+        let entry = process_log_line(&line, &mut index).unwrap();
+        let unknown = ("UNKNOWN (Expired or Lost)".to_string(), None);
+        index.insert((16, "T-000000042".into()), TicketMetadata {
+            original_path: "/other/from".into(), new_path: Some("/other/to".into()),
+        });
+        assert_eq!(resolve_target_path(&entry, &index), unknown);
+        index.insert((15, "T-000000042".into()), TicketMetadata {
+            original_path: "prefix:/rule/".into(), new_path: Some("glob:/rule/dst/*".into()),
+        });
+        assert_eq!(resolve_target_path(&entry, &index), unknown);
+        index.insert((15, "T-000000042".into()), TicketMetadata {
+            original_path: "/parent/from".into(), new_path: Some("/parent/to".into()),
+        });
+        assert_eq!(resolve_target_path(&entry, &index),
+            ("/parent/from".into(), Some("/parent/to".into())));
+    }
+
+    #[test]
+    fn c4c2_connect_and_absent_destination_are_not_overwritten() {
+        let mut index = TicketIndex::new();
+        index.insert((15, "T-000000042".into()), TicketMetadata {
+            original_path: "/parent/from".into(), new_path: Some("/parent/to".into()),
+        });
+        for new_path in [None, Some("-")] {
+            let entry = process_log_line(
+                &info("tcp://192.0.2.1:443", new_path, "TICKET_CONSUMED"),
+                &mut index).unwrap();
+            assert_eq!(resolve_target_path(&entry, &index),
+                ("tcp://192.0.2.1:443".into(), None));
+        }
     }
 }

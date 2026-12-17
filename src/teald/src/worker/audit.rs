@@ -802,6 +802,12 @@ pub(super) fn c2c_check_audit_cache(req: &Request, rule: &mut CompiledRule) {
     assert_eq!(payload.epoch, 37);
     assert_eq!(metadata.epoch, 37);
     assert_eq!(metadata.ticket_id, payload.ticket_id);
+    assert_eq!(metadata.object, req.raw_target);
+    assert_eq!(metadata.new_object, req.raw_new_target);
+    assert_eq!(metadata.origin_program, req.raw_program);
+    assert_eq!(metadata.origin_script, req.raw_script);
+    assert_eq!(metadata.origin_applet, req.raw_applet);
+    assert_eq!(metadata.origin_program_sha256, req.prog_sha256);
     assert!(!crate::types::active_ticket_metadata_contains_id(&metadata.ticket_id));
 }
 

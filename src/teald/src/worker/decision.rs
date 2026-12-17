@@ -1058,6 +1058,107 @@ mod c5e_boundary_tests {
     }
 
     #[test]
+    fn c4c2_allow_metadata_uses_request_paths_not_matchers() {
+        let mut req = request(302, "from.txt", LIVE, B);
+        req.raw_action = "RENAME".into();
+        req.raw_script = Some("/c5e/scripts/actual.sh".into());
+        req.raw_applet = Some("mv".into());
+        req.raw_new_target = Some("/c5e/dst/to.txt".into());
+        req.new_target_dev = 8;
+        req.new_target_ino = 9;
+
+        for path in ["prefix:/c5e/", "glob:/c5e/*.txt", "/c5e/from.txt"] {
+            let mut r = rule("c4c2", Effect::Allow, None, false, 0);
+            r.subject.origin_program = Some(PathMatcher::parse("prefix:/c5e/").unwrap());
+            r.subject.origin_script = Some(PathMatcher::parse("glob:/c5e/scripts/*.sh").unwrap());
+            r.subject.origin_applet = Some("mv".into());
+            let object = r.object.as_mut().unwrap();
+            object.path = Some(PathMatcher::parse(path).unwrap());
+            object.new_path = Some(PathMatcher::parse("glob:/c5e/dst/*.txt").unwrap());
+            r.action_match = ActionMatcher::OneOf(HashSet::from([Action::FileRename]));
+
+            let payload = generate_allow_ticket(&r, &req, "T-000000042".into(), 37);
+            let mut result = PolicyResult {
+                decision: PolicyDecision::Allow, rule_id: Some(r.id.clone()),
+                ticket: None, current_epoch: 37,
+            };
+            let mut bundle = fixture();
+            bundle.policy.rules.push(r);
+            let mut snapshot = PolicySnapshot { epoch: 37, bundle: Arc::new(bundle) };
+            let metadata = TicketAuditMetadata::from_result_in_snapshot(
+                &result, &payload, &req, &snapshot).unwrap();
+            assert_eq!(metadata.object, req.raw_target);
+            assert_eq!(metadata.new_object, req.raw_new_target);
+            assert_eq!(metadata.origin_program, req.raw_program);
+            assert_eq!(metadata.origin_script, req.raw_script);
+            assert_eq!(metadata.origin_applet, req.raw_applet);
+            assert_eq!(metadata.origin_program_sha256, req.prog_sha256);
+            assert_eq!(metadata.rule_id, "c4c2");
+            assert_eq!(metadata.new_object_id, Some(EntityId::new((8, 9))));
+            assert_eq!((payload.target_dev, payload.target_ino), (req.target_dev, req.target_ino));
+            assert_eq!((payload.new_target_dev, payload.new_target_ino), (8, 9));
+            assert_eq!(payload.flags, 0);
+
+            // Missing optional REQ fields must not be filled from a matcher.
+            let mut missing = req.clone();
+            missing.raw_script = None;
+            missing.raw_applet = None;
+            missing.raw_new_target = None;
+            let meta = TicketAuditMetadata::from_result_in_snapshot(
+                &result, &payload, &missing, &snapshot).unwrap();
+            assert!(meta.origin_script.is_none());
+            assert!(meta.origin_applet.is_none());
+            assert!(meta.new_object.is_none());
+
+            snapshot.epoch = 38;
+            assert!(TicketAuditMetadata::from_result_in_snapshot(
+                &result, &payload, &req, &snapshot).is_none());
+            snapshot.epoch = 37;
+            result.rule_id = Some("absent".into());
+            assert!(TicketAuditMetadata::from_result_in_snapshot(
+                &result, &payload, &req, &snapshot).is_none());
+        }
+    }
+
+    #[test]
+    fn c4c2_pending_metadata_uses_original_request() {
+        let mut r = rule("entry-cache", Effect::NeedApproval, None, false, 0);
+        r.subject.origin_program = Some(PathMatcher::Exact(PathBuf::from("/c5e/program")));
+        let mut req = request(303, "entry-cache", LIVE, B);
+        req.raw_script = Some("/c5e/actual.sh".into());
+        req.raw_applet = Some("actual-applet".into());
+        let entry = crate::types::PendingEntry::from_rule(&r, &req, 37);
+        let (payload, meta) = entry.prepare_cache_for_epoch(&r, 37, 37, false).unwrap().unwrap();
+        assert_eq!(meta.ticket_id, payload.ticket_id);
+        assert_eq!(meta.origin_program, req.raw_program);
+        assert_eq!(meta.origin_script, req.raw_script);
+        assert_eq!(meta.origin_applet, req.raw_applet);
+        assert_eq!(meta.origin_program_sha256, req.prog_sha256);
+        assert_eq!(meta.object, req.raw_target);
+    }
+
+    #[test]
+    fn c4c2_silent_prefix_keeps_parent_ticket_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("file.txt");
+        fs::write(&child, "test").unwrap();
+        let parent = fs::metadata(dir.path()).unwrap();
+        let child_metadata = fs::metadata(&child).unwrap();
+        let mut r = rule("silent-prefix", Effect::Allow, None, false, TEAL_TICKET_FLG_SILENT_IO);
+        r.object.as_mut().unwrap().path = Some(PathMatcher::Prefix(dir.path().to_path_buf()));
+        let mut req = request(304, "file.txt", LIVE, B);
+        req.raw_target = child.to_string_lossy().into_owned();
+        req.target_dev = to_kernel_dev(child_metadata.dev()) as u64;
+        req.target_ino = child_metadata.ino();
+        let payload = generate_allow_ticket(&r, &req, "T-000000043".into(), 37);
+        assert_eq!(payload.flags, TEAL_TICKET_FLG_SILENT_IO | TEAL_TICKET_FLG_PARENT_MATCH);
+        assert_eq!(payload.target_dev, to_kernel_dev(parent.dev()) as u64);
+        assert_eq!(payload.target_ino, parent.ino());
+        assert_eq!(payload.uses_left, u32::MAX);
+        assert_eq!(payload.expires_in_sec, r.pre_approval.ttl_sec);
+    }
+
+    #[test]
     fn c5e_rule_scope_not_requester_uid() {
         let bundle = fixture();
         let mut req = request(1, "mpa", LIVE, B);
@@ -1398,7 +1499,13 @@ mod c2b_reply_cache_tests {
 
     #[tokio::test]
     async fn mpa_success_preserves_order_epoch_and_metadata() {
-        let req = request();
+        let mut req = request();
+        req.raw_program = "/usr/bin/mv".into();
+        req.raw_target = "/actual/source".into();
+        req.raw_new_target = Some("/actual/destination".into());
+        req.raw_script = Some("/actual/script".into());
+        req.raw_applet = Some("mv".into());
+        req.prog_sha256 = Some("original-hash".into());
         let id = "T-999999992";
         let mut result = mpa_result(&req, id);
         let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
@@ -1411,6 +1518,12 @@ mod c2b_reply_cache_tests {
         let (_, metadata) = ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(EPOCH, id)).unwrap();
         assert_eq!(metadata.epoch, EPOCH);
         assert_eq!(metadata.uid, req.uid);
+        assert_eq!(metadata.origin_program, req.raw_program);
+        assert_eq!(metadata.origin_script, req.raw_script);
+        assert_eq!(metadata.origin_applet, req.raw_applet);
+        assert_eq!(metadata.origin_program_sha256, req.prog_sha256);
+        assert_eq!(metadata.object, req.raw_target);
+        assert_eq!(metadata.new_object, req.raw_new_target);
     }
 
     #[tokio::test]
