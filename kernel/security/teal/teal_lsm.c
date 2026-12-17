@@ -175,10 +175,10 @@ enum teal_nl_attrs {
     TEAL_ATTR_GUARD_COMMIT_VERSION = 56, // u16 REGISTER capability
     TEAL_ATTR_RUNTIME_MODE = 57,        // u32 REGISTER/STATUS mode; MODE_SWITCH expected old mode
     TEAL_ATTR_RECOVERY_STATE = 58,      // u8 STATUS: 0=RECOVERING, 1=READY
-    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: v6 requires REQ admission epoch
+    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: v7 requires ticket INFO epoch/time
 
     TEAL_ATTR_KERNEL_EPOCH = 60, /* u32: epoch at decision commit */
-    TEAL_ATTR_EVENT_TIME_NS = 61, /* u64: CLOCK_REALTIME at commit */
+    TEAL_ATTR_EVENT_TIME_NS = 61, /* u64: CLOCK_REALTIME at evidence point */
     TEAL_ATTR_REQ_EPOCH = 62, /* u32: READY epoch at REQ admission, 0 if unavailable */
     __TEAL_ATTR_MAX,
 };
@@ -634,7 +634,8 @@ struct teal_log_entry {
     u64 ticket_id;              // どのチケットか
     u32 uid;                    // 誰が使ったか
     u32 uses_left_snapshot;     // その時点での残り回数
-    u64 timestamp;              // 実行時刻
+    u32 epoch;                  // immutable ticket generation
+    u64 event_time_ns;          // CLOCK_REALTIME at authorization/GC observation
 
     unsigned long org_ino;      // Origin (実行プロセス)
     dev_t org_dev;
@@ -1341,6 +1342,36 @@ static int teal_ticket_commit_use(struct teal_ticket_add_payload *ticket,
 
     rc = atomic_dec_if_positive(&ticket->uses_left);
     return rc < 0 ? -ENOENT : rc;
+}
+
+/* Preserve the existing audit-level contract. ID zero never emits INFO. */
+static bool teal_ticket_consumption_logged(const struct teal_ticket_add_payload *ticket,
+                                           int uses)
+{
+    return uses >= 0 && ticket->ticket_id != 0 &&
+           (ticket->audit_flags == 2 ||
+            (ticket->audit_flags == 0 && uses == 0));
+}
+
+/* ticket is immutable apart from uses_left and kept alive by RCU or the
+ * update mutex. Never source the generation from send-time daemon state. */
+static void teal_fill_ticket_info(struct teal_log_entry *log,
+                                 const struct teal_ticket_add_payload *ticket,
+                                 enum ticket_event_type type, u32 uses,
+                                 u64 event_time_ns)
+{
+    log->type = type;
+    log->ticket_id = ticket->ticket_id;
+    log->epoch = ticket->epoch;
+    log->uid = ticket->uid;
+    log->uses_left_snapshot = uses;
+    log->event_time_ns = event_time_ns;
+    log->org_dev = ticket->org.dev;
+    log->org_ino = ticket->org.ino;
+    log->obj_dev = ticket->obj.dev;
+    log->obj_ino = ticket->obj.ino;
+    log->new_obj_dev = ticket->new_obj.dev;
+    log->new_obj_ino = ticket->new_obj.ino;
 }
 
 /* Count every actual pending-request DENY caused by an epoch mismatch,
@@ -2227,7 +2258,39 @@ static void teal_c3f_req_ready_epoch_kunit(struct kunit *test)
     KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(0, 0, true, false), 0U);
 }
 
+static void teal_c4b_ticket_info_snapshot_kunit(struct kunit *test)
+{
+    struct teal_ticket_add_payload ticket = {
+        .ticket_id = 42, .epoch = 15, .uid = 1001, .audit_flags = 2,
+    };
+    struct teal_log_entry log = { };
+
+    KUNIT_EXPECT_TRUE(test, teal_ticket_consumption_logged(&ticket, 7));
+    KUNIT_EXPECT_FALSE(test, teal_ticket_consumption_logged(&ticket, -ENOENT));
+    teal_fill_ticket_info(&log, &ticket, TICKET_CONSUMED, 7, 123456789ULL);
+    KUNIT_EXPECT_EQ(test, log.epoch, 15U);
+    KUNIT_EXPECT_EQ(test, log.ticket_id, 42ULL);
+    KUNIT_EXPECT_EQ(test, log.event_time_ns, 123456789ULL);
+    KUNIT_EXPECT_EQ(test, log.uses_left_snapshot, 7U);
+
+    ticket.audit_flags = 0;
+    KUNIT_EXPECT_FALSE(test, teal_ticket_consumption_logged(&ticket, 7));
+    KUNIT_EXPECT_TRUE(test, teal_ticket_consumption_logged(&ticket, 0));
+    ticket.audit_flags = 1;
+    KUNIT_EXPECT_FALSE(test, teal_ticket_consumption_logged(&ticket, 0));
+    ticket.audit_flags = 2;
+    ticket.ticket_id = 0;
+    KUNIT_EXPECT_FALSE(test, teal_ticket_consumption_logged(&ticket, 0));
+
+    ticket.ticket_id = 42;
+    teal_fill_ticket_info(&log, &ticket, TICKET_EXPIRED, 6, 987654321ULL);
+    KUNIT_EXPECT_EQ(test, log.epoch, 15U);
+    KUNIT_EXPECT_EQ(test, log.event_time_ns, 987654321ULL);
+    KUNIT_EXPECT_EQ(test, log.uses_left_snapshot, 6U);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c4b_ticket_info_snapshot_kunit),
     KUNIT_CASE(teal_approve_epoch_status_kunit),
     KUNIT_CASE(teal_c3f_req_ready_epoch_kunit),
     KUNIT_CASE(teal_c3b1_req_admission_kunit),
@@ -2763,7 +2826,7 @@ static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch)
         ret = nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE,
                           (u32)atomic_read(&teal_runtime_mode));
     if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 6);
+        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 7);
     if (ret) {
         genlmsg_cancel(reply, hdr);
         nlmsg_free(reply);
@@ -3587,20 +3650,25 @@ static int teal_genl_send_info(struct teal_log_entry *log)
         return -EMSGSIZE;
     }
 
-    /* 文字列（パス）を含めず、IDと数値のみで構成された軽量なパッキング */
-    nla_put_u8(skb, TEAL_ATTR_INFO_EVT,
-               log->type == TICKET_CONSUMED ? TEAL_INFO_TICKET_CONSUMED :
-                                              TEAL_INFO_TICKET_EXPIRED);
-    nla_put_u64_64bit(skb, TEAL_ATTR_TICKET_ID, log->ticket_id, TEAL_ATTR_UNSPEC);
-    nla_put_u32(skb, TEAL_ATTR_UID, log->uid);
-    nla_put_u32(skb, TEAL_ATTR_USES_LEFT, log->uses_left_snapshot);
-    
-    nla_put_u32(skb, TEAL_ATTR_PROG_DEV, log->org_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_PROG_INO, log->org_ino, TEAL_ATTR_UNSPEC);
-    nla_put_u32(skb, TEAL_ATTR_TARGET_DEV, log->obj_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_TARGET_INO, log->obj_ino, TEAL_ATTR_UNSPEC);
-    nla_put_u32(skb, TEAL_ATTR_NEW_TARGET_DEV, log->new_obj_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, log->new_obj_ino, TEAL_ATTR_UNSPEC);
+    /* v7 INFO: all fields are mandatory; never send a partial observation. */
+    if (nla_put_u8(skb, TEAL_ATTR_INFO_EVT,
+                   log->type == TICKET_CONSUMED ? TEAL_INFO_TICKET_CONSUMED :
+                                                  TEAL_INFO_TICKET_EXPIRED) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_TICKET_ID, log->ticket_id, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_EPOCH, log->epoch) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_EVENT_TIME_NS, log->event_time_ns, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_UID, log->uid) ||
+        nla_put_u32(skb, TEAL_ATTR_USES_LEFT, log->uses_left_snapshot) ||
+        nla_put_u32(skb, TEAL_ATTR_PROG_DEV, log->org_dev) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_PROG_INO, log->org_ino, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_TARGET_DEV, log->obj_dev) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_TARGET_INO, log->obj_ino, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_NEW_TARGET_DEV, log->new_obj_dev) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, log->new_obj_ino, TEAL_ATTR_UNSPEC)) {
+        genlmsg_cancel(skb, hdr);
+        nlmsg_free(skb);
+        return -EMSGSIZE;
+    }
 
     genlmsg_end(skb, hdr);
 
@@ -3682,7 +3750,7 @@ static bool teal_ticket_uid_matches(
  * committed after publication must satisfy the new epoch and READY.
  */
 static int teal_commit_matched_ticket(struct teal_ticket_add_payload *ticket,
-                                      enum teal_event_type ev)
+                                      enum teal_event_type ev, u64 *event_time_ns)
 {
     unsigned long flags;
     int uses;
@@ -3695,6 +3763,10 @@ static int teal_commit_matched_ticket(struct teal_ticket_add_payload *ticket,
                    ktime_get_real_seconds());
     if (uses >= 0 && ev != TEAL_EVENT_EXECUTE)
         teal_bake_ticket_flags_locked(ticket);
+    /* Record commit time only for an observation we would already emit.
+     * No clock read on silent/non-terminal standard or reserved ID0 hits. */
+    if (teal_ticket_consumption_logged(ticket, uses))
+        *event_time_ns = ktime_get_real_ns();
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
     return uses;
 }
@@ -3803,28 +3875,19 @@ static bool __check_ticket_for_inode(struct inode *target_inode, enum teal_event
                                org_id, ev, new_id))
             continue;
 
-        int current_uses = teal_commit_matched_ticket(ticket, ev);
+        u64 event_time_ns = 0;
+        int current_uses = teal_commit_matched_ticket(ticket, ev, &event_time_ns);
 
         if (current_uses >= 0) {
             match = true;
             if (ticket->ticket_id == 0)
                 break;
 
-            if (entry->ticket->audit_flags == 2 || 
-               (entry->ticket->audit_flags == 0 && current_uses == 0)) {
+            if (teal_ticket_consumption_logged(ticket, current_uses)) {
                 struct teal_log_entry *log = kmalloc(sizeof(*log), GFP_ATOMIC);
                 if (log) {
-                    log->type = TICKET_CONSUMED;
-                    log->ticket_id = entry->ticket->ticket_id;
-                    log->uid = entry->ticket->uid;
-                    log->uses_left_snapshot = (u32)current_uses;
-                    log->timestamp = now;
-                    log->org_ino = entry->ticket->org.ino;
-                    log->org_dev = entry->ticket->org.dev;
-                    log->obj_ino = entry->ticket->obj.ino;
-                    log->obj_dev = entry->ticket->obj.dev;
-                    log->new_obj_ino = entry->ticket->new_obj.ino;
-                    log->new_obj_dev = entry->ticket->new_obj.dev;
+                    teal_fill_ticket_info(log, ticket, TICKET_CONSUMED,
+                                          (u32)current_uses, event_time_ns);
 
                     teal_genl_send_info(log);
                     kfree(log);
@@ -3932,22 +3995,9 @@ static void teal_gc_worker(struct work_struct *work)
             if (log) {
                 memset(log, 0, sizeof(*log));
 
-                log->type = TICKET_EXPIRED;
-                log->ticket_id = ticket->ticket_id;
-                log->uid = ticket->uid;
-                log->uses_left_snapshot =
-                    (u32)atomic_read(&ticket->uses_left);
-
-                log->timestamp = now;
-
-                log->org_ino = ticket->org.ino;
-                log->org_dev = ticket->org.dev;
-
-                log->obj_ino = ticket->obj.ino;
-                log->obj_dev = ticket->obj.dev;
-
-                log->new_obj_ino = ticket->new_obj.ino;
-                log->new_obj_dev = ticket->new_obj.dev;
+                teal_fill_ticket_info(log, ticket, TICKET_EXPIRED,
+                                      (u32)atomic_read(&ticket->uses_left),
+                                      ktime_get_real_ns());
 
                 list_add_tail(&log->list, &log_list);
             }
@@ -4477,6 +4527,7 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
 
         struct teal_ticket_add_payload *ticket = entry->ticket;
         int current_uses;
+        u64 event_time_ns = 0;
         struct teal_log_entry *log;
         u32 current_epoch =
             (u32)atomic_read(&teal_current_epoch);
@@ -4506,32 +4557,18 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
         // ==========================================================
         // 以降は消費(Consume)ロジック
         // ==========================================================
-        current_uses = teal_commit_matched_ticket(ticket, ev);
+        current_uses = teal_commit_matched_ticket(ticket, ev, &event_time_ns);
 
         if (current_uses >= 0) {
             match = true;
             if (ticket->ticket_id == 0)
                 break;
 
-            if (entry->ticket->audit_flags == 2 || (entry->ticket->audit_flags == 0 && current_uses == 0)) {
+            if (teal_ticket_consumption_logged(ticket, current_uses)) {
                 log = kmalloc(sizeof(*log), GFP_ATOMIC);
                 if (log) {
-                    log->type = TICKET_CONSUMED;
-                    log->ticket_id = entry->ticket->ticket_id;
-                    log->uid = entry->ticket->uid;
-                    log->uses_left_snapshot = (u32)current_uses;
-                    log->timestamp = now;
-                    log->org_ino = entry->ticket->org.ino;
-                    log->org_dev = entry->ticket->org.dev;
-                    
-                    log->obj_ino = entry->ticket->obj.ino; 
-                    log->obj_dev = entry->ticket->obj.dev;
-
-                    // RENAME対応: ネットワーク(CONNECT)用チケットであっても、
-                    // 拡張したログ構造体のメンバー(new_obj_*)を安全に初期化する。
-                    // ネットワーク系のチケットでは当然 0 (None) になります。
-                    log->new_obj_ino = entry->ticket->new_obj.ino;
-                    log->new_obj_dev = entry->ticket->new_obj.dev;
+                    teal_fill_ticket_info(log, ticket, TICKET_CONSUMED,
+                                          (u32)current_uses, event_time_ns);
 
                     teal_genl_send_info(log);
                     kfree(log);

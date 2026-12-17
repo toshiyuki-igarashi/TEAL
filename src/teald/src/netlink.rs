@@ -49,11 +49,12 @@ static KERNEL_GUARD_VERSION: AtomicU32 = AtomicU32::new(0);
 static KERNEL_GUARD_COMMIT_VERSION: AtomicU32 = AtomicU32::new(0);
 // u32::MAX = not yet negotiated. Never assume AUDIT on missing data.
 static KERNEL_RUNTIME_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
-// v6 also requires the immutable READY epoch on each REQ.
+// v7 requires immutable ticket epoch and event time in CONSUMED/EXPIRED INFO.
+// v6 requires the immutable READY epoch on each REQ.
 // v5 requires the epoch-bound MODE_SWITCH compare-and-commit contract.
 // v4 requires decision Epoch on APPROVE and typed INFO rejection evidence.
 // v3 was the superseded draft with a separate rejection command.
-const READY_PROTOCOL_VERSION: u16 = 6;
+const READY_PROTOCOL_VERSION: u16 = 7;
 static KERNEL_READY_VERSION: AtomicU32 = AtomicU32::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1000);
 
@@ -115,7 +116,7 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
             let value = u16::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
             anyhow::ensure!(
                 value == READY_PROTOCOL_VERSION,
-                "unsupported kernel READY handshake version={value}; expected {READY_PROTOCOL_VERSION} (REQ admission epoch, epoch-bound MODE_SWITCH and typed INFO required)"
+                "unsupported kernel READY handshake version={value}; expected {READY_PROTOCOL_VERSION} (ticket INFO epoch/time, REQ admission epoch, epoch-bound MODE_SWITCH required)"
             );
             version = Some(value);
         }
@@ -126,7 +127,7 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
 fn ensure_ready_supported() -> Result<()> {
     anyhow::ensure!(
         KERNEL_READY_VERSION.load(Ordering::Acquire) == u32::from(READY_PROTOCOL_VERSION),
-        "kernel does not advertise READY handshake v6 (REQ admission epoch, epoch-bound MODE_SWITCH and typed INFO required)"
+        "kernel does not advertise READY handshake v7 (ticket INFO epoch/time, REQ admission epoch, epoch-bound MODE_SWITCH required)"
     );
     Ok(())
 }
@@ -549,6 +550,8 @@ pub enum TealInfo {
 #[derive(Debug, Default)]
 pub struct TicketInfo {
     pub ticket_id: u64,
+    pub epoch: u32,
+    pub event_time_ns: u64,
     pub uid: u32,
     pub uses_left: u32,
     pub prog_dev: u32,
@@ -687,7 +690,8 @@ impl NlWriter {
     /// insertion during/after the transition cannot revive old metadata.
     pub(crate) fn publish_active_ticket(&self, metadata: crate::types::ApprovedTicket) -> bool {
         self.with_current_ticket_epoch(metadata.epoch, || {
-            crate::types::ACTIVE_TICKETS.insert(metadata.ticket_id.clone(), metadata);
+            crate::types::ACTIVE_TICKETS.insert(
+                crate::types::ticket_audit_key(metadata.epoch, &metadata.ticket_id), metadata);
         }).is_some()
     }
 
@@ -1447,42 +1451,44 @@ fn parse_info_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealInfo> 
 
 fn parse_ticket_info(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TicketInfo> {
     let mut info = TicketInfo::default();
-    let mut has_ticket_id = false;
-
+    // All ticket fields emitted by v7 are mandatory, including zero-valued
+    // optional-identity slots. Ignore UNSPEC alignment padding.
+    let required = [
+        TealAttr::TicketId, TealAttr::Epoch, TealAttr::EventTimeNs,
+        TealAttr::Uid, TealAttr::UsesLeft, TealAttr::ProgDev, TealAttr::ProgIno,
+        TealAttr::TargetDev, TealAttr::TargetIno,
+        TealAttr::NewTargetDev, TealAttr::NewTargetIno,
+    ];
+    let mut seen = 0u16;
     for attr in genl_msg.get_attr_handle().iter() {
-        match attr.nla_type.nla_type {
-            TealAttr::TicketId => {
-                anyhow::ensure!(!has_ticket_id, "duplicate INFO ticket ID");
-                info.ticket_id = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
-                has_ticket_id = true;
-            }
-            TealAttr::Uid => info.uid = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?),
-            TealAttr::UsesLeft => {
-                info.uses_left = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-            TealAttr::ProgDev => {
-                info.prog_dev = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-            TealAttr::ProgIno => {
-                info.prog_ino = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-            TealAttr::TargetDev => {
-                info.target_dev = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-            TealAttr::TargetIno => {
-                info.target_ino = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-            TealAttr::NewTargetDev => {
-                info.new_target_dev = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-            TealAttr::NewTargetIno => {
-                info.new_target_ino = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
-            }
-
-            _ => {}
+        let ty = attr.nla_type.nla_type;
+        let Some(index) = required.iter().position(|field| *field == ty) else {
+            continue;
+        };
+        let bit = 1u16 << index;
+        anyhow::ensure!(seen & bit == 0, "duplicate ticket INFO attribute {ty:?}");
+        seen |= bit;
+        let bytes: &[u8] = attr.nla_payload.as_ref();
+        match ty {
+            TealAttr::TicketId => info.ticket_id = u64::from_ne_bytes(bytes.try_into()?),
+            TealAttr::Epoch => info.epoch = u32::from_ne_bytes(bytes.try_into()?),
+            TealAttr::EventTimeNs => info.event_time_ns = u64::from_ne_bytes(bytes.try_into()?),
+            TealAttr::Uid => info.uid = u32::from_ne_bytes(bytes.try_into()?),
+            TealAttr::UsesLeft => info.uses_left = u32::from_ne_bytes(bytes.try_into()?),
+            TealAttr::ProgDev => info.prog_dev = u32::from_ne_bytes(bytes.try_into()?),
+            TealAttr::ProgIno => info.prog_ino = u64::from_ne_bytes(bytes.try_into()?),
+            TealAttr::TargetDev => info.target_dev = u32::from_ne_bytes(bytes.try_into()?),
+            TealAttr::TargetIno => info.target_ino = u64::from_ne_bytes(bytes.try_into()?),
+            TealAttr::NewTargetDev => info.new_target_dev = u32::from_ne_bytes(bytes.try_into()?),
+            TealAttr::NewTargetIno => info.new_target_ino = u64::from_ne_bytes(bytes.try_into()?),
+            _ => unreachable!(),
         }
     }
-    anyhow::ensure!(has_ticket_id, "missing INFO ticket ID");
+    for (index, attr) in required.iter().enumerate() {
+        anyhow::ensure!(seen & (1u16 << index) != 0, "missing ticket INFO attribute {attr:?}");
+    }
+    anyhow::ensure!(info.epoch != 0, "zero ticket INFO epoch");
+    anyhow::ensure!(info.ticket_id != 0, "reserved ticket ID in INFO");
     Ok(info)
 }
 
@@ -2474,20 +2480,22 @@ mod guard_staging_wire_tests {
         }
         assert!(parse_register_ready_version(&reply(None)).is_err());
         assert_eq!(
-            parse_register_ready_version(&reply(Some(&6u16.to_ne_bytes()))).unwrap(),
-            6
+            parse_register_ready_version(&reply(Some(&7u16.to_ne_bytes()))).unwrap(),
+            7
         );
         assert!(parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&2u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&3u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&4u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&5u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&6u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&8u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&0u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&[1u8]))).is_err());
         let mut attrs = GenlBuffer::new();
         for _ in 0..2 {
             attrs.push(Nlattr::new(false, false, TealAttr::ReadyVersion,
-                                  6u16.to_ne_bytes().as_ref()).unwrap());
+                                  7u16.to_ne_bytes().as_ref()).unwrap());
         }
         let duplicate = Genlmsghdr::new(TealCmd::Register, 1, attrs);
         assert!(parse_register_ready_version(&duplicate).is_err());
@@ -3772,15 +3780,15 @@ mod c3e_approval_transition_tests {
         assert!(writer.publish_active_ticket(old.clone()));
         let guard = writer.begin_ticket_transition().unwrap();
         // Simulate the actual lifecycle invalidation for this isolated ID.
-        ACTIVE_TICKETS.remove(id);
+        ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(OLD, id));
         assert!(!writer.publish_active_ticket(old.clone()));
         writer.test_epoch.as_ref().unwrap().store(NEW, Ordering::Release);
         assert!(!writer.publish_active_ticket(ApprovedTicket { epoch: NEW, ..old.clone() }));
         drop(guard);
         assert!(!writer.publish_active_ticket(old.clone()));
-        assert!(!ACTIVE_TICKETS.contains_key(id));
+        assert!(!crate::types::active_ticket_metadata_contains_id(id));
         assert!(writer.publish_active_ticket(ApprovedTicket { epoch: NEW, ..old }));
-        assert_eq!(ACTIVE_TICKETS.remove(id).unwrap().1.epoch, NEW);
+        assert_eq!(ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(NEW, id)).unwrap().1.epoch, NEW);
     }
 
     #[tokio::test]
@@ -3863,12 +3871,24 @@ mod c1c2_info_subtype_tests {
     use super::*;
 
     fn ticket_packet(kinds: &[&[u8]], include_ticket: bool) -> Genlmsghdr<TealCmd, TealAttr> {
+        ticket_packet_fields(kinds, include_ticket, &[&15u32.to_ne_bytes()],
+                             &[&1_765_000_000_123_456_789u64.to_ne_bytes()])
+    }
+
+    fn ticket_packet_fields(kinds: &[&[u8]], include_ticket: bool,
+                            epochs: &[&[u8]], times: &[&[u8]]) -> Genlmsghdr<TealCmd, TealAttr> {
         let mut attrs = GenlBuffer::new();
         let mut add = |attr, bytes: &[u8]| {
             attrs.push(Nlattr::new(false, false, attr, bytes).unwrap());
         };
         if include_ticket {
             add(TealAttr::TicketId, &42u64.to_ne_bytes());
+        }
+        for epoch in epochs {
+            add(TealAttr::Epoch, epoch);
+        }
+        for time in times {
+            add(TealAttr::EventTimeNs, time);
         }
         add(TealAttr::Uid, &1001u32.to_ne_bytes());
         add(TealAttr::UsesLeft, &7u32.to_ne_bytes());
@@ -3886,13 +3906,15 @@ mod c1c2_info_subtype_tests {
 
     fn assert_ticket(info: TicketInfo) {
         assert_eq!((info.ticket_id, info.uid, info.uses_left), (42, 1001, 7));
+        assert_eq!(info.epoch, 15);
+        assert_eq!(info.event_time_ns, 1_765_000_000_123_456_789);
         assert_eq!((info.prog_dev, info.prog_ino), (10, 11));
         assert_eq!((info.target_dev, info.target_ino), (20, 21));
         assert_eq!((info.new_target_dev, info.new_target_ino), (30, 31));
     }
 
     #[test]
-    fn c1c2_info_existing_ticket_wire_compatible() {
+    fn c4b_info_ticket_wire_preserves_generation_and_time() {
         match parse_info_msg(&ticket_packet(&[&[0]], true)).unwrap() {
             TealInfo::TicketConsumed(info) => assert_ticket(info),
             _ => panic!("expected CONSUMED"),
@@ -3900,6 +3922,28 @@ mod c1c2_info_subtype_tests {
         match parse_info_msg(&ticket_packet(&[&[1]], true)).unwrap() {
             TealInfo::TicketExpired(info) => assert_ticket(info),
             _ => panic!("expected EXPIRED"),
+        }
+    }
+
+    #[test]
+    fn c4b_info_rejects_invalid_epoch_and_time() {
+        let epoch = 15u32.to_ne_bytes();
+        let zero = 0u32.to_ne_bytes();
+        let time = 123456789u64.to_ne_bytes();
+        let invalid_epochs: &[&[&[u8]]] = &[
+            &[], &[&zero], &[&epoch, &epoch], &[&[1, 2, 3]], &[&[1, 2, 3, 4, 5]],
+        ];
+        let invalid_times: &[&[&[u8]]] = &[
+            &[], &[&time, &time], &[&time[..7]], &[&[0u8; 9]],
+        ];
+        for kind in [0u8, 1] {
+            let kinds: &[&[u8]] = &[&[kind]];
+            for epochs in invalid_epochs {
+                assert!(parse_info_msg(&ticket_packet_fields(kinds, true, epochs, &[&time])).is_err());
+            }
+            for times in invalid_times {
+                assert!(parse_info_msg(&ticket_packet_fields(kinds, true, &[&epoch], times)).is_err());
+            }
         }
     }
 

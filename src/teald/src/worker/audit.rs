@@ -508,37 +508,34 @@ pub async fn handle_kernel_info(info: TealInfo) -> Result<()> {
     }
 }
 
+/// Look up only the generation actually observed by the kernel. Terminal
+/// events remove that exact key, not a newer ticket with the same numeric ID.
+/// C4c will retain terminal/retired correlation rather than removing it here.
+fn ticket_info_metadata(
+    store: &dashmap::DashMap<crate::types::TicketAuditKey, ApprovedTicket>,
+    info: &TicketInfo,
+    expired: bool,
+) -> Option<ApprovedTicket> {
+    let key = crate::types::ticket_audit_key(info.epoch, &format!("T-{:09}", info.ticket_id));
+    if expired || info.uses_left == 0 {
+        store.remove(&key).map(|(_, metadata)| metadata)
+    } else {
+        store.get(&key).map(|metadata| metadata.clone())
+    }
+}
+
 /// Fast Path ticket evidence (existing lifecycle semantics).
 async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
     let ticket_id = format!("T-{:09}", info.ticket_id);
     let event_name = if expired { "EXPIRED" } else { "CONSUMED" };
-
-    // 1. チケットをクローンし、必要なら即座に削除（超高速・ブロックなし）
-    let target_ticket = {
-        if let Some(ticket) = ACTIVE_TICKETS.get(&ticket_id) {
-            let t_clone = ticket.clone();
-
-            // 削除条件の判定: 期限切れ、または使用回数が0になったら削除
-            let should_remove = match event_name {
-                "EXPIRED" => true,
-                "CONSUMED" => info.uses_left == 0,
-                _ => false,
-            };
-            drop(ticket);
-            if should_remove {
-                ACTIVE_TICKETS.remove(&ticket_id);
-            }
-
-            Some(t_clone)
-        } else {
-            None
-        }
-    };
+    let target_ticket = ticket_info_metadata(&ACTIVE_TICKETS, &info, expired);
 
     // 2. ロックを持たない安全な状態で、重い非同期ログ出力を実行
     if let Some(ticket) = target_ticket {
         // EvidenceManager に渡すための互換構造体 (KernelEventLog) に詰め替える
         let event_log = KernelEventLog {
+            epoch: info.epoch,
+            event_time_ns: info.event_time_ns,
             ticket_id: info.ticket_id,
             uid: info.uid,
             uses_left: info.uses_left,
@@ -559,19 +556,19 @@ async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
         match event_name {
             "EXPIRED" => {
                 EvidenceManager::log_fast_path_static(LogType::TicketExpired, &event_log, &ticket)
-                    .await;
+                    .await?;
             }
             "CONSUMED" => {
                 EvidenceManager::log_fast_path_static(LogType::TicketConsumed, &event_log, &ticket)
-                    .await;
+                    .await?;
             }
             _ => {}
         }
     } else {
         eprintln!(
-            "{}[WARN] Received kernel event for unknown ticket id: {}",
+            "{}[WARN] Received kernel event for unknown ticket id: {} epoch={} event={}",
             ktime_prefix(),
-            ticket_id
+            ticket_id, info.epoch, event_name
         );
     }
 
@@ -823,7 +820,7 @@ pub(super) fn c2c_check_audit_cache(req: &Request, rule: &mut CompiledRule) {
     assert_eq!(payload.epoch, 37);
     assert_eq!(metadata.epoch, 37);
     assert_eq!(metadata.ticket_id, payload.ticket_id);
-    assert!(!ACTIVE_TICKETS.contains_key(&metadata.ticket_id));
+    assert!(!crate::types::active_ticket_metadata_contains_id(&metadata.ticket_id));
 }
 
 #[cfg(test)]
@@ -904,5 +901,33 @@ mod c3f_audit_req_epoch_tests {
         writer.send_ticket_add(payload).await.unwrap();
         assert!(matches!(rx.try_recv().unwrap(),
             netlink::NetlinkSendRequest::TicketAdd(t) if t.epoch == 38));
+    }
+}
+
+#[cfg(test)]
+mod c4b_ticket_info_generation_tests {
+    use super::*;
+
+    #[test]
+    fn c4b_same_id_different_epoch_never_cross_correlates() {
+        let store = dashmap::DashMap::new();
+        let id = "T-000000042";
+        for epoch in [15, 16] {
+            store.insert(crate::types::ticket_audit_key(epoch, id), ApprovedTicket {
+                epoch, ticket_id: id.into(), object: format!("/epoch-{epoch}"),
+                ..ApprovedTicket::default()
+            });
+        }
+        let mut info = TicketInfo { ticket_id: 42, epoch: 15, uses_left: 7, ..Default::default() };
+        assert_eq!(ticket_info_metadata(&store, &info, false).unwrap().object, "/epoch-15");
+        info.uses_left = 0;
+        assert_eq!(ticket_info_metadata(&store, &info, false).unwrap().epoch, 15);
+        assert!(ticket_info_metadata(&store, &info, true).is_none());
+        info.epoch = 16;
+        info.uses_left = 7;
+        assert_eq!(ticket_info_metadata(&store, &info, false).unwrap().object, "/epoch-16");
+        info.epoch = 14;
+        assert!(ticket_info_metadata(&store, &info, true).is_none());
+        assert!(store.contains_key(&crate::types::ticket_audit_key(16, id)));
     }
 }

@@ -74,8 +74,8 @@ impl LogReader {
 }
 
 /// チケットインデックスの定義
-/// チケットIDをキーに、発行時のコンテキストを保持する
-type TicketIndex = HashMap<String, TicketMetadata>;
+/// 同一OS稼働期間内でEpochとIDをキーに発行時のコンテキストを保持する。
+type TicketIndex = HashMap<(u32, String), TicketMetadata>;
 
 #[derive(Debug, Clone)]
 pub struct TicketMetadata {
@@ -118,13 +118,13 @@ pub fn process_log_line(line: &str, index: &mut TicketIndex) -> anyhow::Result<A
                         original_path: entry.syscall_context.object.path.clone(),
                         new_path: entry.syscall_context.object.new_path.clone(),
                     };
-                    index.insert(ticket_info.ticket_id.clone(), meta);
+                    index.insert((entry.epoch, ticket_info.ticket_id.clone()), meta);
                 }
             }
         }
         LogType::TicketExpired => {
             if let AuthInfo::FastPath { ref ticket_context } = entry.auth_info {
-                index.remove(&ticket_context.ticket_id); // メモリ解放
+                index.remove(&(entry.epoch, ticket_context.ticket_id.clone())); // メモリ解放
             }
         }
         _ => {}
@@ -1257,7 +1257,7 @@ fn resolve_target_path(entry: &AuditLogEntry, index: &TicketIndex) -> (String, O
     if entry.log_type == LogType::TicketConsumed {
         if let AuthInfo::FastPath { ref ticket_context } = entry.auth_info {
             index
-                .get(&ticket_context.ticket_id)
+                .get(&(entry.epoch, ticket_context.ticket_id.clone()))
                 // 前回追加した m.new_path も一緒に clone して返す
                 .map(|m| (m.original_path.clone(), m.new_path.clone()))
                 .unwrap_or_else(|| ("UNKNOWN (Expired or Lost)".to_string(), None))
@@ -1550,5 +1550,42 @@ mod c1c2_epoch_mismatch_logview_tests {
         assert_eq!(extract_ticket_id(&entry), "-");
         assert_eq!(resolve_target_path(&entry, &index).0, "/opt/teal-test/dummy");
         assert!(index.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod c4b_ticket_index_tests {
+    use super::*;
+
+    #[test]
+    fn c4b_logview_never_uses_same_id_from_another_epoch() {
+        let mut index = TicketIndex::new();
+        let id = "T-000000042".to_string();
+        index.insert((15, id.clone()), TicketMetadata {
+            original_path: "/epoch-15".into(), new_path: None,
+        });
+        index.insert((16, id.clone()), TicketMetadata {
+            original_path: "/epoch-16".into(), new_path: None,
+        });
+        let mut json = serde_json::json!({
+            "ver":"1.5", "id":"test-fast", "type":"TICKET_CONSUMED",
+            "ts":"2026-12-17T07:00:00Z", "host":"test", "epoch":15,
+            "syscall_context":{
+                "uid":1001,"user":"test","pid":0,"action":"-",
+                "subject":{"path":"/usr/bin/cat","hash":"HASH_NOT_CALCULATED"},
+                "object":{"kind":"unknown","path":"/metadata","inode":123,"device_id":10}
+            },
+            "ticket_context":{"ticket_id":id,"uses_left":3,"policy_rule":"cached"}
+        });
+        let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+        assert_eq!(resolve_target_path(&entry, &index).0, "/epoch-15");
+        json["type"] = serde_json::json!("TICKET_EXPIRED");
+        process_log_line(&json.to_string(), &mut index).unwrap();
+        json["type"] = serde_json::json!("TICKET_CONSUMED");
+        let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+        assert_eq!(resolve_target_path(&entry, &index).0, "UNKNOWN (Expired or Lost)");
+        json["epoch"] = serde_json::json!(16);
+        let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+        assert_eq!(resolve_target_path(&entry, &index).0, "/epoch-16");
     }
 }

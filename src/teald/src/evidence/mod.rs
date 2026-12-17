@@ -226,11 +226,11 @@ impl EvidenceManager {
         log_type: LogType,
         event_log: &KernelEventLog,
         ticket: &ApprovedTicket,
-    ) {
+    ) -> anyhow::Result<()> {
         // グローバルインスタンス経由で送信
         Self::instance()
             .enqueue_fast_path(log_type, event_log, ticket)
-            .await;
+            .await
     }
 
     /// Fast Path (チケット消費時) のログ記録
@@ -240,20 +240,41 @@ impl EvidenceManager {
         log_type: LogType,
         event_log: &KernelEventLog,
         ticket: &ApprovedTicket,
-    ) {
+    ) -> anyhow::Result<()> {
+        let entry = Self::fast_path_entry(log_type, event_log, ticket)?;
+        self.send_entry(entry).await;
+        Ok(())
+    }
+
+    fn fast_path_entry(
+        log_type: LogType,
+        event_log: &KernelEventLog,
+        ticket: &ApprovedTicket,
+    ) -> anyhow::Result<AuditLogEntry> {
+        anyhow::ensure!(
+            event_log.epoch != 0 && ticket.epoch == event_log.epoch &&
+            event_log.ticket_id != 0 &&
+            ticket.ticket_id == format!("T-{:09}", event_log.ticket_id),
+            "ticket INFO correlation identity mismatch"
+        );
+        let ts = chrono::DateTime::<Utc>::from_timestamp(
+            (event_log.event_time_ns / 1_000_000_000) as i64,
+            (event_log.event_time_ns % 1_000_000_000) as u32,
+        ).ok_or_else(|| anyhow::anyhow!("invalid ticket INFO event timestamp"))?;
+
         // Hash取得
         let hash = ticket
             .origin_program_sha256
             .clone()
             .unwrap_or_else(|| "HASH_NOT_CALCULATED".to_string());
 
-        let entry = AuditLogEntry {
+        Ok(AuditLogEntry {
             ver: "1.5".to_string(),
             id: Uuid::new_v4().to_string(),
             log_type,
-            ts: Utc::now(),
+            ts,
             host: get_hostname(),
-            epoch: ticket.epoch,
+            epoch: event_log.epoch,
             transaction_id: None,
             syscall_context: SyscallContext {
                 uid: event_log.uid,
@@ -295,11 +316,7 @@ impl EvidenceManager {
                     policy_rule: "cached".to_string(),
                 },
             },
-        };
-
-        // チャネルに送信 (バッファがいっぱいの場合は待つ or エラーにする)
-        // ここでは send().await で非同期に待つ設計
-        self.send_entry(entry).await;
+        })
     }
 
     // ==========================================
@@ -1050,5 +1067,35 @@ mod c1c2_epoch_mismatch_evidence_tests {
         assert_eq!(restored.transaction_id, Some(42));
         assert_eq!(restored.syscall_context.object.inode, 123);
         assert!(matches!(restored.auth_info, AuthInfo::KernelRejection { .. }));
+    }
+}
+
+#[cfg(test)]
+mod c4b_fast_path_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn c4b_fast_path_log_uses_kernel_epoch_and_time_not_processing_time() {
+        let ticket = ApprovedTicket {
+            ticket_id: "T-000000042".into(), epoch: 15,
+            origin_program: "/usr/bin/cat".into(), object: "/tmp/test".into(),
+            ..ApprovedTicket::default()
+        };
+        let mut info = KernelEventLog {
+            ticket_id: 42, epoch: 15, event_time_ns: 1_765_000_000_123_456_789,
+            uid: 1001, uses_left: 1, obj_dev: 10, obj_ino: 123,
+            new_obj_dev: None, new_obj_ino: None,
+        };
+        for kind in [LogType::TicketConsumed, LogType::TicketExpired] {
+            let entry = EvidenceManager::fast_path_entry(kind, &info, &ticket).unwrap();
+            assert_eq!(entry.epoch, 15);
+            assert_eq!(entry.ts.timestamp_nanos_opt(), Some(1_765_000_000_123_456_789));
+            assert_eq!(entry.syscall_context.object.path, "/tmp/test");
+        }
+        info.epoch = 16;
+        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &ticket).is_err());
+        info.epoch = 15;
+        info.ticket_id = 43;
+        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &ticket).is_err());
     }
 }

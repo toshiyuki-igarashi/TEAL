@@ -2422,7 +2422,7 @@ fn deny_draft_locked(
         .remove(id)
         .expect("draft checked under lock");
     let ticket = ACTIVE_TICKETS
-        .remove(id)
+        .remove(&crate::types::ticket_audit_key(draft.epoch, id))
         .map(|(_, ticket)| ticket)
         .unwrap_or_default();
     (
@@ -4214,7 +4214,7 @@ mod management_login_state_invariance_tests {
         drop(rx);
         entry.subject.verified_loginuid_at_request = Some(UID);
         assert!(queue_prepared_entry_cache(&writer, &entry, payload, metadata).await.is_err());
-        assert!(!ACTIVE_TICKETS.contains_key(&id));
+        assert!(!crate::types::active_ticket_metadata_contains_id(&id));
     }
 
     #[tokio::test]
@@ -4226,12 +4226,12 @@ mod management_login_state_invariance_tests {
         let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(entry.policy_epoch);
         let state = Mutex::new(state());
         queue_final_entry_approval(ENTRY, epoch, &writer, &state, |_| Ok(())).await.unwrap();
-        assert!(!ACTIVE_TICKETS.contains_key(&id));
+        assert!(!crate::types::active_ticket_metadata_contains_id(&id));
         assert!(queue_prepared_entry_cache(&writer, &entry, payload, metadata.clone()).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Approve(ENTRY, e) if e == epoch));
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == epoch && t.ticket_id == id));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        let (_, actual) = ACTIVE_TICKETS.remove(&id).unwrap();
+        let (_, actual) = ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(epoch, &id)).unwrap();
         assert_eq!(actual, metadata);
     }
 

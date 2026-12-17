@@ -44,7 +44,21 @@ pub fn next_audit_ticket_id() -> String {
 // ==============================================================
 // 2. 全体ロックから完全に分離された、特急レーン専用のチケット台帳
 // ==============================================================
-pub static ACTIVE_TICKETS: Lazy<DashMap<String, ApprovedTicket>> = Lazy::new(DashMap::new);
+pub type TicketAuditKey = (u32, String);
+
+pub fn ticket_audit_key(epoch: u32, ticket_id: &str) -> TicketAuditKey {
+    (epoch, ticket_id.to_owned())
+}
+
+pub static ACTIVE_TICKETS: Lazy<DashMap<TicketAuditKey, ApprovedTicket>> =
+    Lazy::new(DashMap::new);
+
+// Preserve the earlier regression assertions that check absence across ALL
+// generations. Production lookup/removal always uses an exact generation.
+#[cfg(test)]
+pub(crate) fn active_ticket_metadata_contains_id(id: &str) -> bool {
+    ACTIVE_TICKETS.iter().any(|entry| entry.key().1.as_str() == id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1505,6 +1519,8 @@ mod option_hex {
 
 #[derive(Debug, Clone)]
 pub struct KernelEventLog {
+    pub epoch: u32,
+    pub event_time_ns: u64,
     //    pub event: String,          // <EVENT>
     pub ticket_id: u64, // <TICKET_ID>
     pub uid: u32,       // <UID>
