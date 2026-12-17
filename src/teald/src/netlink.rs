@@ -49,9 +49,11 @@ static KERNEL_GUARD_VERSION: AtomicU32 = AtomicU32::new(0);
 static KERNEL_GUARD_COMMIT_VERSION: AtomicU32 = AtomicU32::new(0);
 // u32::MAX = not yet negotiated. Never assume AUDIT on missing data.
 static KERNEL_RUNTIME_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+// v6 also requires the immutable READY epoch on each REQ.
+// v5 requires the epoch-bound MODE_SWITCH compare-and-commit contract.
 // v4 requires decision Epoch on APPROVE and typed INFO rejection evidence.
 // v3 was the superseded draft with a separate rejection command.
-const READY_PROTOCOL_VERSION: u16 = 4;
+const READY_PROTOCOL_VERSION: u16 = 6;
 static KERNEL_READY_VERSION: AtomicU32 = AtomicU32::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1000);
 
@@ -106,23 +108,25 @@ fn parse_guard_capability(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u16> {
 }
 
 fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u16> {
+    let mut version = None;
     for attr in msg.get_attr_handle().iter() {
         if attr.nla_type.nla_type == TealAttr::ReadyVersion {
-            let version = u16::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
+            anyhow::ensure!(version.is_none(), "duplicate REGISTER READY version");
+            let value = u16::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
             anyhow::ensure!(
-                version == READY_PROTOCOL_VERSION,
-                "unsupported kernel READY handshake version={version}; expected {READY_PROTOCOL_VERSION} (typed INFO rejection evidence required)"
+                value == READY_PROTOCOL_VERSION,
+                "unsupported kernel READY handshake version={value}; expected {READY_PROTOCOL_VERSION} (REQ admission epoch, epoch-bound MODE_SWITCH and typed INFO required)"
             );
-            return Ok(version);
+            version = Some(value);
         }
     }
-    anyhow::bail!("kernel REGISTER missing READY handshake capability (update kernel first)")
+    version.context("kernel REGISTER missing READY handshake capability (update kernel first)")
 }
 
 fn ensure_ready_supported() -> Result<()> {
     anyhow::ensure!(
         KERNEL_READY_VERSION.load(Ordering::Acquire) == u32::from(READY_PROTOCOL_VERSION),
-        "kernel does not advertise READY handshake v4 (typed INFO rejection evidence required)"
+        "kernel does not advertise READY handshake v6 (REQ admission epoch, epoch-bound MODE_SWITCH and typed INFO required)"
     );
     Ok(())
 }
@@ -254,6 +258,7 @@ pub enum TealAttr {
     ReadyVersion = 59,
     KernelEpoch = 60,
     EventTimeNs = 61,
+    ReqEpoch = 62,
 }
 impl NlAttrType for TealAttr {}
 
@@ -305,6 +310,7 @@ pub struct GuardStatus {
     pub guard_epoch: u32,
     pub guard_state: u8,    // 0=UNINITIALIZED, 1=READY, 2=INVALID
     pub daemon_ready: bool, // kernel RECOVERING=0, READY=1
+    pub runtime_mode: Option<u32>, // STATUS: 0=AUDIT, 1=ENFORCE; None on C1 kernel
     pub active_sha256: Option<[u8; 32]>,
     pub staged: bool,
     pub staged_tx_id: Option<u64>,
@@ -314,6 +320,101 @@ pub struct GuardStatus {
     pub received_count: Option<u32>,
     pub total_bytes: Option<u32>,
     pub sha256: Option<[u8; 32]>,
+}
+
+/// READY v5 MODE_SWITCH compare-and-commit contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeSwitchRequest {
+    old_mode: u32,
+    new_mode: u32,
+    old_epoch: u32,
+    pub new_epoch: u32,
+    sha256: [u8; 32],
+}
+
+impl ModeSwitchRequest {
+    pub fn new(old_mode: u32, new_mode: u32, old_epoch: u32, sha256: [u8; 32]) -> Result<Self> {
+        let new_epoch = if old_mode == new_mode {
+            old_epoch
+        } else {
+            old_epoch.checked_add(1).context("MODE_SWITCH epoch overflow")?
+        };
+        let request = Self {
+            old_mode,
+            new_mode,
+            old_epoch,
+            new_epoch,
+            sha256,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.old_mode <= 1 && self.new_mode <= 1,
+            "invalid runtime mode"
+        );
+        anyhow::ensure!(self.old_epoch != 0, "MODE_SWITCH requires nonzero epoch");
+        let expected = if self.is_noop() {
+            self.old_epoch
+        } else {
+            self.old_epoch.checked_add(1).context("MODE_SWITCH epoch overflow")?
+        };
+        anyhow::ensure!(self.new_epoch == expected, "invalid MODE_SWITCH target epoch");
+        Ok(())
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.old_mode == self.new_mode
+    }
+
+    pub fn matches_before(&self, status: &GuardStatus) -> bool {
+        status.daemon_ready
+            && status.matches_generation(self.old_epoch, self.old_mode, self.sha256)
+    }
+
+    fn matches_commit(&self, status: &GuardStatus) -> bool {
+        status.daemon_ready == self.is_noop()
+            && status.matches_generation(self.new_epoch, self.new_mode, self.sha256)
+    }
+}
+
+impl GuardStatus {
+    fn matches_generation(&self, epoch: u32, mode: u32, digest: [u8; 32]) -> bool {
+        epoch != 0
+            && mode <= 1
+            && self.current_epoch == epoch
+            && self.last_epoch == epoch
+            && self.guard_epoch == epoch
+            && self.guard_state == 1
+            && self.runtime_mode == Some(mode)
+            && self.active_sha256 == Some(digest)
+            && !self.staged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSwitchOutcome {
+    Committed,
+    Unchanged,
+}
+
+fn reconcile_mode_switch(
+    request: &ModeSwitchRequest,
+    acked: bool,
+    status: &GuardStatus,
+) -> Result<ModeSwitchOutcome> {
+    // A no-op has identical before/after state and never closes READY.
+    if request.matches_commit(status) {
+        return Ok(ModeSwitchOutcome::Committed);
+    }
+    // The STATUS is ordered after MODE_SWITCH on the same TX worker.
+    // Without an ACK, an exact old state proves no change was published.
+    if !acked && request.matches_before(status) {
+        return Ok(ModeSwitchOutcome::Unchanged);
+    }
+    anyhow::bail!("MODE_SWITCH outcome uncertain: request={request:?}, status={status:?}")
 }
 
 fn guard_path_valid(path: &[u8]) -> bool {
@@ -398,6 +499,9 @@ pub enum TealNetlinkMessage {
 #[derive(Debug, Default)]
 pub struct TealReq {
     pub trans_id: u64,
+    // Captured at kernel admission. Zero means not READY; None is not a REQ
+    // (or a synthetic fixture). Never replace it with a later snapshot.
+    pub request_epoch: Option<u32>,
     pub pid: u32,
     pub ppid: u32,
     pub session_id: u32,
@@ -473,7 +577,7 @@ pub enum NetlinkSendRequest {
     Approve(u64, u32),
     Deny(u64),
     TicketAdd(TicketPayload),
-    ModeSwitch(u32, oneshot::Sender<Result<()>>),
+    ModeSwitch(ModeSwitchRequest, oneshot::Sender<Result<()>>),
     SyncEpoch(u32, oneshot::Sender<Result<()>>),
     CommitGuard {
         epoch: u32,
@@ -508,6 +612,11 @@ pub struct NlWriter {
     pub tx: mpsc::Sender<NetlinkSendRequest>,
     pub family_id: u16,
     ticket_transition: Arc<AtomicBool>,
+    // Serialize final admission/publication with the start of a transition.
+    // Never hold this synchronous lock across an await.
+    ticket_publication: Arc<StdMutex<()>>,
+    #[cfg(test)]
+    test_epoch: Option<Arc<AtomicU32>>,
 }
 
 /// RAII: all cloned NlWriter instances share this transition gate.
@@ -527,12 +636,59 @@ impl NlWriter {
     }
 
     pub fn begin_ticket_transition(&self) -> Result<TicketTransitionGuard> {
+        let _publication = self.ticket_publication.lock()
+            .map_err(|_| anyhow::anyhow!("ticket publication lock poisoned"))?;
         self.ticket_transition
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| anyhow::anyhow!("ticket transition already active"))?;
         Ok(TicketTransitionGuard {
             gate: Arc::clone(&self.ticket_transition),
         })
+    }
+
+    fn current_ticket_epoch(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(epoch) = &self.test_epoch {
+            return epoch.load(Ordering::Acquire);
+        }
+        crate::bundle::policy_snapshot().epoch
+    }
+
+    /// Commit only if the evaluation generation is still active. A transition
+    /// starts under the same lock and keeps its gate closed until READY.
+    pub(crate) fn with_current_ticket_epoch<T>(
+        &self, epoch: u32, commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _publication = self.ticket_publication.lock().ok()?;
+        if epoch == 0 || self.ticket_transition_active() || self.current_ticket_epoch() != epoch {
+            return None;
+        }
+        Some(commit())
+    }
+
+    /// Unlike an ordinary policy ALLOW, an MPA grant is revocable ephemeral
+    /// authorization. Recheck after waiting for queue capacity.
+    pub(crate) async fn send_mpa_approve(&self, trans_id: u64, epoch: u32) -> Result<bool> {
+        let mut permit = Some(self.tx.reserve().await
+            .map_err(|_| anyhow::anyhow!("Failed to queue MPA APPROVE"))?);
+        if self.with_current_ticket_epoch(epoch, || {
+            permit.take().expect("reserved permit").send(NetlinkSendRequest::Approve(trans_id, epoch));
+        }).is_some() {
+            return Ok(true);
+        }
+        // Reuse the reservation for DENY; do not wait for queue space again.
+        permit.take().expect("reserved permit").send(NetlinkSendRequest::Deny(trans_id));
+        eprintln!("{}[WARN] MPA APPROVE rejected: req={} epoch={} (stale epoch or active transition)",
+            ktime_prefix(), trans_id, epoch);
+        Ok(false)
+    }
+
+    /// Insertion before transition start is covered by the subsequent clear;
+    /// insertion during/after the transition cannot revive old metadata.
+    pub(crate) fn publish_active_ticket(&self, metadata: crate::types::ApprovedTicket) -> bool {
+        self.with_current_ticket_epoch(metadata.epoch, || {
+            crate::types::ACTIVE_TICKETS.insert(metadata.ticket_id.clone(), metadata);
+        }).is_some()
     }
 
     pub async fn send_approve(&self, trans_id: u64, decision_epoch: u32) -> Result<()> {
@@ -557,23 +713,52 @@ impl NlWriter {
             "TICKET_ADD suspended during epoch transition"
         );
         ticket_wire_flags(ticket.flags)?;
-        self.tx
-            .send(NetlinkSendRequest::TicketAdd(ticket))
-            .await
-            .map_err(|_| anyhow::anyhow!("Failed to queue TICKET_ADD"))
+        let permit = self.tx.reserve().await
+            .map_err(|_| anyhow::anyhow!("Failed to queue TICKET_ADD"))?;
+        self.with_current_ticket_epoch(ticket.epoch, || {
+            permit.send(NetlinkSendRequest::TicketAdd(ticket));
+        }).ok_or_else(|| anyhow::anyhow!("TICKET_ADD rejected: stale epoch or active transition"))
     }
 
-    pub async fn send_mode_switch(&self, mode: u32) -> Result<()> {
-        anyhow::ensure!(mode <= 1, "invalid mode");
+    async fn send_mode_switch(&self, request: ModeSwitchRequest) -> Result<()> {
+        request.validate()?;
+        ensure_ready_supported()?;
         let (ack, rx) = oneshot::channel();
         self.tx
-            .send(NetlinkSendRequest::ModeSwitch(mode, ack))
+            .send(NetlinkSendRequest::ModeSwitch(request, ack))
             .await
             .map_err(|_| anyhow::anyhow!("Failed to queue MODE_SWITCH"))?;
         tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .map_err(|_| anyhow::anyhow!("MODE_SWITCH ACK timed out"))?
             .map_err(|_| anyhow::anyhow!("Netlink sender stopped before MODE_SWITCH ACK"))?
+    }
+
+    /// Never replay an uncertain MODE_SWITCH. STATUS is queued on the same
+    /// TX worker after the command, even when its ACK was lost.
+    pub async fn mode_switch_verified(
+        &self,
+        request: ModeSwitchRequest,
+    ) -> Result<ModeSwitchOutcome> {
+        request.validate()?;
+        ensure_ready_supported()?;
+        anyhow::ensure!(
+            request.is_noop() || self.ticket_transition_active(),
+            "MODE_SWITCH requires the ticket transition gate"
+        );
+        let ack = self.send_mode_switch(request).await;
+        let status = self
+            .guard_status()
+            .await
+            .context("MODE_SWITCH STATUS unavailable")?;
+        let outcome = reconcile_mode_switch(&request, ack.is_ok(), &status)?;
+        if let Err(error) = ack {
+            eprintln!(
+                "{}[WARN] MODE_SWITCH ACK failed ({error:#}); STATUS verified {outcome:?}",
+                ktime_prefix()
+            );
+        }
+        Ok(outcome)
     }
 
     /// Stage a Guard generation. Phase 1 does not change active policy or Epoch.
@@ -647,17 +832,13 @@ impl NlWriter {
         &self,
         epoch: u32,
         expected_sha256: [u8; 32],
+        expected_mode: u32,
     ) -> Result<GuardStatus> {
         ensure_ready_supported()?;
         anyhow::ensure!(epoch != 0, "DAEMON_READY requires a nonzero Epoch");
         let before = self.guard_status().await?;
         anyhow::ensure!(
-            before.current_epoch == epoch
-                && before.last_epoch == epoch
-                && before.guard_epoch == epoch
-                && before.guard_state == 1
-                && !before.staged
-                && before.active_sha256 == Some(expected_sha256),
+            before.matches_generation(epoch, expected_mode, expected_sha256),
             "DAEMON_READY precondition failed: epoch={epoch}, kernel={before:?}"
         );
         let (ack, rx) = oneshot::channel();
@@ -669,20 +850,22 @@ impl NlWriter {
             })
             .await
             .map_err(|_| anyhow::anyhow!("Failed to queue DAEMON_READY"))?;
-        tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .map_err(|_| anyhow::anyhow!("DAEMON_READY ACK timed out"))?
-            .map_err(|_| anyhow::anyhow!("Netlink sender stopped before DAEMON_READY ACK"))??;
+        let ack = match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow::anyhow!("Netlink sender stopped before DAEMON_READY ACK")),
+            Err(_) => Err(anyhow::anyhow!("DAEMON_READY ACK timed out")),
+        };
         let after = self.guard_status().await?;
         anyhow::ensure!(
-            after.daemon_ready
-                && after.current_epoch == epoch
-                && after.last_epoch == epoch
-                && after.guard_epoch == epoch
-                && after.active_sha256 == Some(expected_sha256)
-                && !after.staged,
-            "DAEMON_READY ACK received but kernel READY state mismatched: {after:?}"
+            after.daemon_ready && after.matches_generation(epoch, expected_mode, expected_sha256),
+            "DAEMON_READY outcome uncertain: ACK={ack:?}, kernel={after:?}"
         );
+        if let Err(error) = ack {
+            eprintln!(
+                "{}[WARN] DAEMON_READY ACK failed ({error:#}); STATUS verified READY",
+                ktime_prefix()
+            );
+        }
         Ok(after)
     }
 
@@ -998,6 +1181,9 @@ pub async fn init_socket() -> Result<(
         tx: send_tx,
         family_id,
         ticket_transition: Arc::clone(&ticket_transition),
+        ticket_publication: Arc::new(StdMutex::new(())),
+        #[cfg(test)]
+        test_epoch: None,
     };
 
     let worker_sock = Arc::clone(&tx_sock);
@@ -1092,6 +1278,10 @@ fn parse_req_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
         match attr.nla_type.nla_type {
             TealAttr::TransId => {
                 req.trans_id = u64::from_ne_bytes(attr.nla_payload.as_ref().try_into()?)
+            }
+            TealAttr::ReqEpoch => {
+                anyhow::ensure!(req.request_epoch.is_none(), "duplicate REQ epoch");
+                req.request_epoch = Some(u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?));
             }
             TealAttr::Pid => req.pid = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?),
             TealAttr::Ppid => req.ppid = u32::from_ne_bytes(attr.nla_payload.as_ref().try_into()?),
@@ -1189,6 +1379,11 @@ fn parse_req_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
         }
     }
 
+    // INFO(EPOCH_MISMATCH) shares the context parser, but has a different
+    // wire contract: its Epoch is the decision epoch, not admission epoch.
+    if genl_msg.cmd == TealCmd::Req {
+        anyhow::ensure!(req.request_epoch.is_some(), "missing REQ epoch");
+    }
     Ok(req)
 }
 
@@ -1404,11 +1599,11 @@ pub async fn netlink_send_worker_loop(
 
                 let _ = response.send(result);
             }
-            NetlinkSendRequest::ModeSwitch(mode, ack) => {
+            NetlinkSendRequest::ModeSwitch(request, ack) => {
                 let result = send_guard_command(
                     &sock_mutex,
                     NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_mode_switch_packet(family_id, mode),
+                    build_mode_switch_packet(family_id, &request),
                     "MODE_SWITCH",
                 );
                 let _ = ack.send(result);
@@ -1814,6 +2009,14 @@ fn parse_guard_status_response(
             1 => true,
             value => anyhow::bail!("invalid kernel RECOVERY_STATE={value}"),
         },
+        runtime_mode: if attrs.contains_key(&57) {
+            let mode = get_u32(57)?;
+            anyhow::ensure!(mode <= 1, "invalid kernel STATUS runtime mode: {mode}");
+            Some(mode)
+        } else {
+            // C1 compatibility only. C3 mode transitions must require Some.
+            None
+        },
         active_sha256: None,
         staged,
         staged_tx_id: None,
@@ -2099,26 +2302,15 @@ fn build_ticket_add(
     ))
 }
 
-fn build_mode_switch_packet(
-    family_id: u16,
-    mode: u32,
-) -> Result<Nlmsghdr<u16, Genlmsghdr<TealCmd, TealAttr>>> {
+fn build_mode_switch_packet(family_id: u16, request: &ModeSwitchRequest) -> Result<GuardPacket> {
+    request.validate()?;
     let mut attrs = GenlBuffer::new();
-    attrs.push(Nlattr::new(
-        false,
-        false,
-        TealAttr::Flags,
-        mode.to_ne_bytes().as_ref(),
-    )?);
-    let genlhdr = Genlmsghdr::new(TealCmd::ModeSwitch, 1, attrs);
-    Ok(Nlmsghdr::new(
-        None,
-        family_id,
-        NlmFFlags::new(&[NlmF::Request, NlmF::Ack]),
-        None,
-        None,
-        NlPayload::Payload(genlhdr),
-    ))
+    guard_attr_bytes!(attrs, TealAttr::Flags, request.new_mode.to_ne_bytes().as_ref());
+    guard_attr_bytes!(attrs, TealAttr::RuntimeMode, request.old_mode.to_ne_bytes().as_ref());
+    guard_attr_bytes!(attrs, TealAttr::GuardBaseEpoch, request.old_epoch.to_ne_bytes().as_ref());
+    guard_attr_bytes!(attrs, TealAttr::Epoch, request.new_epoch.to_ne_bytes().as_ref());
+    guard_attr_bytes!(attrs, TealAttr::GuardSha256, request.sha256.as_ref());
+    Ok(guard_packet!(family_id, TealCmd::ModeSwitch, attrs, true))
 }
 
 fn build_sync_epoch_packet(
@@ -2282,15 +2474,23 @@ mod guard_staging_wire_tests {
         }
         assert!(parse_register_ready_version(&reply(None)).is_err());
         assert_eq!(
-            parse_register_ready_version(&reply(Some(&4u16.to_ne_bytes()))).unwrap(),
-            4
+            parse_register_ready_version(&reply(Some(&6u16.to_ne_bytes()))).unwrap(),
+            6
         );
         assert!(parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&2u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&3u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&4u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&5u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&0u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&[1u8]))).is_err());
+        let mut attrs = GenlBuffer::new();
+        for _ in 0..2 {
+            attrs.push(Nlattr::new(false, false, TealAttr::ReadyVersion,
+                                  6u16.to_ne_bytes().as_ref()).unwrap());
+        }
+        let duplicate = Genlmsghdr::new(TealCmd::Register, 1, attrs);
+        assert!(parse_register_ready_version(&duplicate).is_err());
     }
 
     #[test]
@@ -2389,6 +2589,7 @@ mod guard_staging_wire_tests {
         assert_eq!(s.guard_epoch, 0);
         assert!(!s.staged);
         assert!(!s.daemon_ready);
+        assert_eq!(s.runtime_mode, None); // C1 compatibility
         let mut ready_packet = pkt.clone();
         let ready_offset = ready_packet
             .windows(4)
@@ -2408,6 +2609,201 @@ mod guard_staging_wire_tests {
         let size = pkt.len() as u32;
         pkt[0..4].copy_from_slice(&size.to_ne_bytes());
         assert!(parse_guard_status_response(&pkt, 32, 700).is_err());
+    }
+
+    #[test]
+    fn c3a_status_runtime_mode_is_validated() {
+        fn packet(modes: &[&[u8]]) -> Vec<u8> {
+            fn attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+                let len = (payload.len() + 4) as u16;
+                buf.extend_from_slice(&len.to_ne_bytes());
+                buf.extend_from_slice(&kind.to_ne_bytes());
+                buf.extend_from_slice(payload);
+                while buf.len() % 4 != 0 {
+                    buf.push(0);
+                }
+            }
+            let mut pkt = vec![0u8; 20];
+            pkt[4..6].copy_from_slice(&32u16.to_ne_bytes());
+            pkt[8..12].copy_from_slice(&700u32.to_ne_bytes());
+            pkt[16] = 14; // GuardStatus
+            attr(&mut pkt, 26, &4u32.to_ne_bytes());
+            attr(&mut pkt, 49, &4u32.to_ne_bytes());
+            attr(&mut pkt, 50, &4u32.to_ne_bytes());
+            attr(&mut pkt, 51, &[1]);
+            attr(&mut pkt, 52, &[0]);
+            attr(&mut pkt, 55, &[0x5a; 32]);
+            attr(&mut pkt, 58, &[1]);
+            for mode in modes {
+                attr(&mut pkt, 57, mode);
+            }
+            let size = pkt.len() as u32;
+            pkt[0..4].copy_from_slice(&size.to_ne_bytes());
+            pkt
+        }
+        let audit = 0u32.to_ne_bytes();
+        let enforce = 1u32.to_ne_bytes();
+        let invalid = 2u32.to_ne_bytes();
+        for (bytes, expected) in [(&audit, 0), (&enforce, 1)] {
+            let status = parse_guard_status_response(&packet(&[bytes]), 32, 700)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.runtime_mode, Some(expected));
+            assert!(status.daemon_ready);
+            assert_eq!(status.current_epoch, 4);
+        }
+        assert_eq!(
+            parse_guard_status_response(&packet(&[]), 32, 700)
+                .unwrap()
+                .unwrap()
+                .runtime_mode,
+            None
+        );
+        assert!(parse_guard_status_response(&packet(&[&invalid]), 32, 700).is_err());
+        assert!(parse_guard_status_response(&packet(&[&[1u8]]), 32, 700).is_err());
+        assert!(parse_guard_status_response(&packet(&[&audit, &enforce]), 32, 700).is_err());
+    }
+
+    fn c3d_status(epoch: u32, mode: u32, ready: bool, digest: [u8; 32]) -> GuardStatus {
+        GuardStatus {
+            current_epoch: epoch,
+            last_epoch: epoch,
+            guard_epoch: epoch,
+            guard_state: 1,
+            daemon_ready: ready,
+            runtime_mode: Some(mode),
+            active_sha256: Some(digest),
+            staged: false,
+            staged_tx_id: None,
+            base_epoch: None,
+            next_epoch: None,
+            expected_count: None,
+            received_count: None,
+            total_bytes: None,
+            sha256: None,
+        }
+    }
+
+    #[test]
+    fn c3d_mode_switch_epoch_and_noop_contract() {
+        let digest = [0x71; 32];
+        for (old, new) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+            let request = ModeSwitchRequest::new(old, new, 8, digest).unwrap();
+            assert_eq!(request.new_epoch, if old == new { 8 } else { 9 });
+            assert_eq!(request.is_noop(), old == new);
+        }
+        assert!(ModeSwitchRequest::new(0, 1, 0, digest).is_err());
+        assert!(ModeSwitchRequest::new(2, 1, 8, digest).is_err());
+        assert!(ModeSwitchRequest::new(0, 2, 8, digest).is_err());
+        assert!(ModeSwitchRequest::new(1, 0, u32::MAX, digest).is_err());
+        assert_eq!(ModeSwitchRequest::new(1, 1, u32::MAX, digest).unwrap().new_epoch, u32::MAX);
+        let mut invalid = ModeSwitchRequest::new(0, 1, 8, digest).unwrap();
+        invalid.new_epoch = 8;
+        assert!(build_mode_switch_packet(32, &invalid).is_err());
+    }
+
+    #[test]
+    fn c3d_mode_switch_v5_exact_attributes() {
+        let digest = [0x72; 32];
+        for (old, new) in [(0u32, 1u32), (1, 0), (1, 1)] {
+            let request = ModeSwitchRequest::new(old, new, 8, digest).unwrap();
+            let packet = build_mode_switch_packet(32, &request).unwrap();
+            match packet.nl_payload {
+                NlPayload::Payload(genl) => {
+                    assert_eq!(genl.cmd, TealCmd::ModeSwitch);
+                    let attrs = genl.get_attr_handle();
+                    assert_eq!(attrs.iter().count(), 5);
+                    for (key, value) in [
+                        (TealAttr::Flags, new),
+                        (TealAttr::RuntimeMode, old),
+                        (TealAttr::GuardBaseEpoch, 8),
+                        (TealAttr::Epoch, request.new_epoch),
+                    ] {
+                        assert!(attrs.iter().any(|a| a.nla_type.nla_type == key
+                                                && a.nla_payload.as_ref() == value.to_ne_bytes()));
+                    }
+                    assert!(attrs.iter().any(|a| a.nla_type.nla_type == TealAttr::GuardSha256
+                                            && a.nla_payload.as_ref() == digest));
+                }
+                _ => panic!("expected MODE_SWITCH payload"),
+            }
+        }
+    }
+
+    #[test]
+    fn c3d_mode_switch_reconciles_ack_loss_without_replay() {
+        let digest = [0x73; 32];
+        for (old_mode, new_mode) in [(0, 1), (1, 0)] {
+            let request = ModeSwitchRequest::new(old_mode, new_mode, 8, digest).unwrap();
+            let before = c3d_status(8, old_mode, true, digest);
+            let committed = c3d_status(9, new_mode, false, digest);
+            assert!(request.matches_before(&before));
+            assert_eq!(reconcile_mode_switch(&request, true, &committed).unwrap(),
+                       ModeSwitchOutcome::Committed);
+            assert_eq!(reconcile_mode_switch(&request, false, &committed).unwrap(),
+                       ModeSwitchOutcome::Committed);
+            assert_eq!(reconcile_mode_switch(&request, false, &before).unwrap(),
+                       ModeSwitchOutcome::Unchanged);
+            assert!(reconcile_mode_switch(&request, true, &before).is_err());
+        }
+    }
+
+    #[test]
+    fn c3d_mode_switch_rejects_partial_or_ambiguous_publication() {
+        let digest = [0x74; 32];
+        let request = ModeSwitchRequest::new(0, 1, 8, digest).unwrap();
+        let expected = c3d_status(9, 1, false, digest);
+        let mut bad = expected.clone();
+        bad.runtime_mode = None;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.runtime_mode = Some(0);
+        assert!(reconcile_mode_switch(&request, true, &bad).is_err());
+        bad = expected.clone();
+        bad.daemon_ready = true;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.guard_epoch = 8;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.active_sha256 = Some([0; 32]);
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.staged = true;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.guard_state = 2;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.last_epoch = 8;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+        bad = expected.clone();
+        bad.current_epoch = 0;
+        assert!(reconcile_mode_switch(&request, false, &bad).is_err());
+    }
+
+    #[test]
+    fn c3d_mode_switch_noop_preserves_ready_and_epoch() {
+        let digest = [0x75; 32];
+        let request = ModeSwitchRequest::new(1, 1, 8, digest).unwrap();
+        let same = c3d_status(8, 1, true, digest);
+        assert!(request.matches_before(&same));
+        assert_eq!(reconcile_mode_switch(&request, true, &same).unwrap(),
+                   ModeSwitchOutcome::Committed);
+        assert!(reconcile_mode_switch(&request, true, &c3d_status(9, 1, true, digest)).is_err());
+        assert!(reconcile_mode_switch(&request, true, &c3d_status(8, 1, false, digest)).is_err());
+    }
+
+    #[test]
+    fn c3d_ready_requires_exact_generation_mode_and_digest() {
+        let digest = [0x76; 32];
+        let before = c3d_status(9, 1, false, digest);
+        let after = c3d_status(9, 1, true, digest);
+        assert!(before.matches_generation(9, 1, digest));
+        assert!(after.daemon_ready && after.matches_generation(9, 1, digest));
+        assert!(!after.matches_generation(8, 1, digest));
+        assert!(!after.matches_generation(9, 0, digest));
+        assert!(!after.matches_generation(9, 1, [0; 32]));
     }
 
     #[test]
@@ -3209,12 +3605,14 @@ mod guard_sync_compiler_tests {
 }
 
 #[cfg(test)]
-pub(crate) fn ticket_transition_test_writer() -> (NlWriter, mpsc::Receiver<NetlinkSendRequest>) {
+pub(crate) fn ticket_transition_test_writer(epoch: u32) -> (NlWriter, mpsc::Receiver<NetlinkSendRequest>) {
     let (tx, rx) = mpsc::channel(8);
     let writer = NlWriter {
         tx,
         family_id: 32,
         ticket_transition: Arc::new(AtomicBool::new(false)),
+        ticket_publication: Arc::new(StdMutex::new(())),
+        test_epoch: Some(Arc::new(AtomicU32::new(epoch))),
     };
     (writer, rx)
 }
@@ -3225,7 +3623,7 @@ mod management_login_ticket_transition_tests {
 
     #[test]
     fn ticket_transition_shared_exclusive_and_reusable() {
-        let (writer, _rx) = ticket_transition_test_writer();
+        let (writer, _rx) = ticket_transition_test_writer(1);
         let cloned = writer.clone();
         assert!(!writer.ticket_transition_active());
         let guard = writer.begin_ticket_transition().unwrap();
@@ -3252,7 +3650,7 @@ mod management_login_ticket_transition_tests {
             prepare()?;
             Ok(())
         }
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(1);
         assert_eq!(
             run(&writer).unwrap_err().to_string(),
             "test preparation failed"
@@ -3268,7 +3666,7 @@ mod management_login_ticket_transition_tests {
     #[tokio::test]
     async fn ticket_transition_released_on_future_drop() {
         use std::future::Future;
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(1);
         let mut operation = Box::pin(async {
             let _guard = writer.begin_ticket_transition().unwrap();
             std::future::pending::<()>().await;
@@ -3286,6 +3684,115 @@ mod management_login_ticket_transition_tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         assert!(writer.begin_ticket_transition().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod c3e_approval_transition_tests {
+    use super::*;
+    use crate::types::{ApprovedTicket, ACTIVE_TICKETS};
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    const OLD: u32 = 37;
+    const NEW: u32 = OLD + 1;
+
+    fn commit_transition(writer: &NlWriter) {
+        let guard = writer.begin_ticket_transition().unwrap();
+        writer.test_epoch.as_ref().unwrap().store(NEW, Ordering::Release);
+        drop(guard);
+    }
+
+    fn payload(epoch: u32) -> TicketPayload {
+        TicketPayload {
+            uid: 1001, op: 1, prog_dev: 1, prog_ino: 2,
+            script_dev: 0, script_ino: 0, applet_hash: 0,
+            target_dev: 1, target_ino: 3, new_target_dev: 0, new_target_ino: 0,
+            expires_in_sec: 60, flags: 0, uses_left: 1,
+            ticket_id: "T-999999981".into(), epoch, audit_flags: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn c3e_mpa_approve_waiting_for_queue_is_denied_after_switch() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let capacity = writer.tx.capacity();
+        for _ in 0..capacity {
+            writer.send_deny(99).await.unwrap();
+        }
+        let mut pending = Box::pin(writer.send_mpa_approve(42, OLD));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        commit_transition(&writer.clone());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
+        assert!(!tokio::time::timeout(Duration::from_secs(5), pending)
+            .await.unwrap().unwrap());
+        for _ in 1..capacity {
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
+        }
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(42)));
+        assert!(rx.try_recv().is_err());
+        assert!(writer.send_mpa_approve(43, NEW).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Approve(43, NEW)));
+    }
+
+    #[tokio::test]
+    async fn c3e_ticket_add_waiting_for_queue_is_rejected_after_switch() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let capacity = writer.tx.capacity();
+        for _ in 0..capacity {
+            writer.send_deny(99).await.unwrap();
+        }
+        let mut pending = Box::pin(writer.send_ticket_add(payload(OLD)));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        commit_transition(&writer.clone());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
+        assert!(tokio::time::timeout(Duration::from_secs(5), pending)
+            .await.unwrap().is_err());
+        for _ in 1..capacity {
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
+        }
+        assert!(rx.try_recv().is_err());
+        writer.send_ticket_add(payload(NEW)).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == NEW));
+    }
+
+    #[test]
+    fn c3e_old_metadata_cannot_be_republished_during_or_after_switch() {
+        let (writer, _rx) = ticket_transition_test_writer(OLD);
+        let id = "T-999999982";
+        let old = ApprovedTicket {
+            ticket_id: id.into(), epoch: OLD, ..ApprovedTicket::default()
+        };
+        assert!(writer.publish_active_ticket(old.clone()));
+        let guard = writer.begin_ticket_transition().unwrap();
+        // Simulate the actual lifecycle invalidation for this isolated ID.
+        ACTIVE_TICKETS.remove(id);
+        assert!(!writer.publish_active_ticket(old.clone()));
+        writer.test_epoch.as_ref().unwrap().store(NEW, Ordering::Release);
+        assert!(!writer.publish_active_ticket(ApprovedTicket { epoch: NEW, ..old.clone() }));
+        drop(guard);
+        assert!(!writer.publish_active_ticket(old.clone()));
+        assert!(!ACTIVE_TICKETS.contains_key(id));
+        assert!(writer.publish_active_ticket(ApprovedTicket { epoch: NEW, ..old }));
+        assert_eq!(ACTIVE_TICKETS.remove(id).unwrap().1.epoch, NEW);
+    }
+
+    #[tokio::test]
+    async fn c3e_uncommitted_switch_preserves_current_generation() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let guard = writer.begin_ticket_transition().unwrap();
+        assert!(!writer.send_mpa_approve(42, OLD).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(42)));
+        drop(guard);
+        // No epoch change: fresh processing can still use this generation.
+        assert!(writer.send_mpa_approve(43, OLD).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Approve(43, OLD)));
     }
 }
 
@@ -3405,5 +3912,45 @@ mod c1c2_info_subtype_tests {
         // Mismatch must carry actual rejection evidence, not a ticket payload.
         assert!(parse_info_msg(&ticket_packet(&[&[2]], true)).is_err());
         assert!(parse_info_msg(&ticket_packet(&[&[0]], false)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod c3f_req_epoch_wire_tests {
+    use super::*;
+
+    fn packet(cmd: TealCmd, epochs: &[&[u8]]) -> Genlmsghdr<TealCmd, TealAttr> {
+        let mut attrs = GenlBuffer::new();
+        for value in epochs {
+            attrs.push(Nlattr::new(false, false, TealAttr::ReqEpoch, *value).unwrap());
+        }
+        Genlmsghdr::new(cmd, 1, attrs)
+    }
+
+    #[test]
+    fn c3f_req_epoch_preserved_through_request_conversion() {
+        for epoch in [0u32, 37, u32::MAX] {
+            let msg = packet(TealCmd::Req, &[&epoch.to_ne_bytes()]);
+            let req = parse_req_msg(&msg).unwrap();
+            assert_eq!(req.request_epoch, Some(epoch));
+            let request = crate::types::Request::from_audit_teal_req(req);
+            assert_eq!(request.request_epoch, Some(epoch));
+        }
+    }
+
+    #[test]
+    fn c3f_req_epoch_missing_duplicate_or_invalid_length_rejected() {
+        let epoch = 37u32.to_ne_bytes();
+        assert!(parse_req_msg(&packet(TealCmd::Req, &[])).is_err());
+        assert!(parse_req_msg(&packet(TealCmd::Req, &[&epoch, &epoch])).is_err());
+        assert!(parse_req_msg(&packet(TealCmd::Req, &[&[1, 2, 3]])).is_err());
+        assert!(parse_req_msg(&packet(TealCmd::Req, &[&[1, 2, 3, 4, 5]])).is_err());
+    }
+
+    #[test]
+    fn c3f_info_context_does_not_require_req_epoch() {
+        // The actual INFO decoder has its own strict subtype validation.
+        let msg = packet(TealCmd::Info, &[]);
+        assert!(parse_req_msg(&msg).unwrap().request_epoch.is_none());
     }
 }

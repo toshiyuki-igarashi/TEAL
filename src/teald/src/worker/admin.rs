@@ -27,7 +27,8 @@ use crate::management::{commit_management, management, prepare_management};
 use crate::management_login_context::ManagementAuthorization;
 use crate::netlink::get_netlink_socket_metrics;
 use crate::netlink::{
-    compile_guard_manifest, GuardManifest, GuardMatchType, GuardObjectType, GuardStatus, NlWriter,
+    compile_guard_manifest, GuardManifest, GuardMatchType, GuardObjectType, GuardStatus,
+    ModeSwitchOutcome, ModeSwitchRequest, NlWriter,
 };
 use crate::peer_identity::PeerProcess;
 use crate::state::app_state;
@@ -72,11 +73,10 @@ pub async fn admin_socket_loop(
     }
 }
 
-/// Only explicitly designated monitoring and
-/// diagnostic commands are exempt from management
-/// login-context authorization.
+/// Only basic monitoring commands are exempt from management
+/// login-context authorization. Guard diagnostics expose protected paths.
 fn requires_management_login(cmd_name: &str) -> bool {
-    !matches!(cmd_name, "STATUS" | "NETLINK_STATUS" | "GUARD_VERIFY")
+    !matches!(cmd_name, "STATUS" | "NETLINK_STATUS")
 }
 
 async fn handle_admin_connection(
@@ -106,10 +106,18 @@ async fn handle_admin_connection(
 
     let cmd_name = cmd.split_whitespace().next().unwrap_or("");
 
+    // Also record diagnostic requests rejected before reaching their handler.
+    let guard_login_denied = |reason: &str| {
+        if cmd_name == "GUARD_VERIFY" {
+            eprintln!("{}[AUDIT] GUARD_VERIFY uid={} success=false reason={reason}",
+                ktime_prefix(), uid);
+        }
+    };
     let management_peer = if requires_management_login(cmd_name) {
         match PeerProcess::from_socket(&stream) {
             Ok(peer) => Some(peer),
             Err(_) => {
+                guard_login_denied("peer_identity_unavailable");
                 let _ = stream
                     .write_all(b"ERR management peer identity unavailable\n")
                     .await;
@@ -124,12 +132,14 @@ async fn handle_admin_connection(
         match ManagementAuthorization::new(peer).await {
             Ok(auth) if auth.uid() == uid => Some(auth),
             Ok(_) => {
+                guard_login_denied("peer_uid_mismatch");
                 let _ = stream
                     .write_all(b"ERR management peer UID mismatch\n")
                     .await;
                 return None;
             }
             Err(err) => {
+                guard_login_denied("login_context_rejected");
                 let response = format!("ERR management login context rejected: {:?}\n", err);
 
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -144,6 +154,7 @@ async fn handle_admin_connection(
     // Reject a policy change during initial authorization.
     if let Some(auth) = &management_auth {
         if policy_snapshot().epoch != auth.epoch() {
+            guard_login_denied("authorization_epoch_changed");
             let _ = stream
                 .write_all(b"ERR management authorization epoch changed\n")
                 .await;
@@ -156,9 +167,10 @@ async fn handle_admin_connection(
     let (response, event) = match cmd_name {
         "STATUS" => handle_status().await,
         "NETLINK_STATUS" => (handle_netlink_status(), None),
-        // VM diagnostic: verify the compiled Guard against the kernel's
-        // committed digest without exposing a new kernel command.
-        "GUARD_VERIFY" => handle_guard_verify(&cmd, uid, nl_tx).await,
+        "GUARD_VERIFY" => match management_auth.as_ref() {
+            Some(auth) => handle_guard_verify(&cmd, auth, nl_tx).await,
+            None => ("ERR management authorization required\n".into(), None),
+        },
         "LIST" => match management_auth.as_ref() {
             Some(auth) => handle_list(auth).await,
             None => ("ERR management authorization required\n".into(), None),
@@ -1151,42 +1163,74 @@ fn guard_operation_names(op_mask: u32) -> Vec<&'static str> {
         .collect()
 }
 
-/// The Unix socket is already peercred-authenticated. For this diagnostic
-/// endpoint, limit disclosure of protected paths to root on the test VM.
-/// Do not use this root-only policy as general ENFORCE management authorization.
+/// The read-only diagnostic has its own explicitly configured role set.
+/// Root is not a diagnostic principal, even if a malformed compiled control
+/// includes UID 0. No approval flow exists for this operation.
+fn authorize_guard_verify(
+    control: Option<&CompiledMgmtControl>,
+    uid: u32,
+) -> Result<(), &'static str> {
+    let control = control.ok_or("GUARD_VERIFY control is not configured")?;
+    if uid == 0 || !control.initiator_uids.contains(&uid) {
+        return Err("GUARD_VERIFY not permitted for this UID");
+    }
+    if !matches!(&control.mpa, CompiledMgmtMpa::Disabled) {
+        return Err("GUARD_VERIFY MPA must be disabled");
+    }
+    Ok(())
+}
+
 async fn handle_guard_verify(
     cmd: &str,
-    uid: u32,
+    auth: &ManagementAuthorization,
     nl_tx: &NlWriter,
 ) -> (String, Option<InternalEvent>) {
-    if cmd != "GUARD_VERIFY" {
-        return ("ERR usage: GUARD_VERIFY\n".into(), None);
+    let result = guard_verify_authorized(cmd, auth, nl_tx).await;
+    eprintln!(
+        "{}[AUDIT] GUARD_VERIFY uid={} sid={} epoch={} success={}",
+        ktime_prefix(), auth.uid(), auth.identity().audit_session_id, auth.epoch(), result.is_ok()
+    );
+    match result {
+        Ok(json) => (json, None),
+        Err(reason) => (format!("ERR {reason}\n"), None),
     }
-    if uid != 0 {
-        return ("ERR GUARD_VERIFY requires UID 0\n".into(), None);
+}
+
+async fn guard_verify_authorized(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+    nl_tx: &NlWriter,
+) -> Result<String, String> {
+    if cmd != "GUARD_VERIFY" {
+        return Err("usage: GUARD_VERIFY".into());
     }
 
-    // Snapshot first. No locks or any mutable global state are held during
-    // compilation and Netlink round-trip. An epoch race fails verification.
+    // Serialize with lifecycle operations and management snapshot publication.
+    // Do not hold AppState across the Netlink round-trip. Bound the wait so a
+    // diagnostic cannot hold the lifecycle lock indefinitely on a full queue.
+    let _lifecycle = tokio::time::timeout(
+        std::time::Duration::from_secs(5), MGMT_EXEC_LOCK.lock()
+    ).await.map_err(|_| "GUARD_VERIFY lifecycle busy".to_string())?;
+    auth.revalidate().await.map_err(|e| format!("management authorization: {e:?}"))?;
+    let mgmt = management();
+    authorize_guard_verify(mgmt.controls.guard_verify.as_ref(), auth.uid())?;
     let before = policy_snapshot();
     let expected_epoch = before.epoch;
-    let manifest = match compile_guard_manifest(&before.bundle) {
-        Ok(m) => m,
-        Err(e) => return (format!("ERR Guard manifest compilation: {e:#}\n"), None),
-    };
-    let kernel = match nl_tx.guard_status().await {
-        Ok(s) => s,
-        Err(e) => return (format!("ERR GUARD_STATUS: {e:#}\n"), None),
-    };
-    if policy_snapshot().epoch != expected_epoch {
-        return (
-            "ERR policy epoch changed during Guard verification\n".into(),
-            None,
-        );
+    if expected_epoch == 0 || expected_epoch != auth.epoch() {
+        return Err("GUARD_VERIFY authorization epoch changed".into());
     }
-    if let Err(e) = guard_verify_status(&kernel, expected_epoch, &manifest.sha256) {
-        return (format!("ERR {e}\n"), None);
-    }
+    let manifest = compile_guard_manifest(&before.bundle)
+        .map_err(|e| format!("Guard manifest compilation: {e:#}"))?;
+    let kernel_result = tokio::time::timeout(
+        std::time::Duration::from_secs(6), nl_tx.guard_status()
+    ).await;
+    // Revalidate after the asynchronous request, even on error, before
+    // disclosing kernel diagnostics or the protected path list.
+    auth.revalidate().await.map_err(|e| format!("management authorization: {e:?}"))?;
+    let kernel = kernel_result
+        .map_err(|_| "GUARD_STATUS timed out".to_string())?
+        .map_err(|e| format!("GUARD_STATUS: {e:#}"))?;
+    guard_verify_status(&kernel, expected_epoch, &manifest.sha256)?;
 
     let entries: Vec<_> = manifest
         .entries
@@ -1234,6 +1278,8 @@ async fn handle_guard_verify(
             "guard_epoch": kernel.guard_epoch,
             "guard_state": "READY",
             "guard_state_id": kernel.guard_state,
+            "runtime_mode": kernel.runtime_mode,
+            "daemon_ready": kernel.daemon_ready,
             "staged": kernel.staged,
             "active_sha256": hex::encode(kernel.active_sha256.unwrap()),
         },
@@ -1244,7 +1290,9 @@ async fn handle_guard_verify(
             "entries": entries,
         },
     });
-    (format!("{json}\n"), None)
+    // A logout or peer identity change during rendering must also deny disclosure.
+    auth.revalidate().await.map_err(|e| format!("management authorization: {e:?}"))?;
+    Ok(format!("{json}\n"))
 }
 
 #[cfg(test)]
@@ -1258,6 +1306,7 @@ mod guard_verify_status_tests {
             guard_epoch: epoch,
             guard_state: 1,
             daemon_ready: true,
+            runtime_mode: Some(0),
             active_sha256: Some(digest),
             staged: false,
             staged_tx_id: None,
@@ -1268,6 +1317,26 @@ mod guard_verify_status_tests {
             total_bytes: None,
             sha256: None,
         }
+    }
+
+    #[test]
+    fn c3a2_guard_verify_requires_explicit_non_root_role_and_no_mpa() {
+        let mut control = CompiledMgmtControl {
+            description: None,
+            initiator_uids: HashSet::from([0, 1001, 1002]),
+            mpa: CompiledMgmtMpa::Disabled,
+        };
+        assert!(authorize_guard_verify(None, 1001).is_err());
+        assert!(authorize_guard_verify(Some(&control), 0).is_err());
+        assert!(authorize_guard_verify(Some(&control), 1003).is_err());
+        assert!(authorize_guard_verify(Some(&control), 1001).is_ok());
+        assert!(authorize_guard_verify(Some(&control), 1002).is_ok());
+        control.mpa = CompiledMgmtMpa::Enabled(CompiledMgmtMpaEnabled {
+            threshold: 1,
+            approver_roles: HashSet::from(["security".into()]),
+            timeout_minutes: 30,
+        });
+        assert!(authorize_guard_verify(Some(&control), 1001).is_err());
     }
 
     #[test]
@@ -2069,8 +2138,9 @@ async fn queue_final_entry_approval(
     if writer.tx.is_closed() {
         return Err("Failed to queue APPROVE".into());
     }
-    permit.send(crate::netlink::NetlinkSendRequest::Approve(id, decision_epoch));
-    Ok(())
+    writer.with_current_ticket_epoch(decision_epoch, || {
+        permit.send(crate::netlink::NetlinkSendRequest::Approve(id, decision_epoch));
+    }).ok_or_else(|| "MPA approval rejected: stale epoch or active transition".to_string())
 }
 
 /// Called only after APPROVE was queued. The original requester identity and
@@ -2098,7 +2168,7 @@ async fn queue_prepared_entry_cache(
     .await
     .map_err(|e| e.to_string())?;
     if queued {
-        ACTIVE_TICKETS.insert(metadata.ticket_id.clone(), metadata);
+        writer.publish_active_ticket(metadata);
     }
     Ok(queued)
 }
@@ -2733,79 +2803,99 @@ async fn execute_start(
     nl_tx: &NlWriter,
     authorization: &LifecycleAuthorization<'_>,
 ) -> MgmtResult<MgmtOutcome> {
-    let epoch = policy_snapshot().epoch;
-    let guard = nl_tx.guard_status().await.map_err(|e| e.to_string())?;
-    if !guard.daemon_ready
-        || guard.guard_state != 1
-        || guard.guard_epoch != epoch
-        || guard.current_epoch != epoch
-        || guard.last_epoch != epoch
-        || guard.active_sha256.is_none()
-        || guard.staged
-    {
-        return Err(format!(
-            "Guard is not READY for ENFORCE at policy epoch {epoch}: {guard:?}"
-        ));
-    }
-    // Switch the kernel first. A send success may not imply kernel ACK.
-    after_revalidation(revalidate_lifecycle_execution(authorization), || {
-        nl_tx.send_mode_switch(1)
-    })
-    .await?
-    .map_err(|e| e.to_string())?;
-
-    let ids = {
-        let mut state = app_state().lock().await;
-        let ids = state
-            .slow
-            .pending_requests
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        clear_ephemeral_state_for_enforce(&mut state);
-        state.is_flushed = false;
-        set_daemon_mode(DaemonMode::Enforce);
-        ids
-    };
-    for id in ids {
-        if let Err(e) = nl_tx.send_deny(id).await {
-            eprintln!(
-                "{}[WARN] failed to deny pending request {}: {}",
-                ktime_prefix(),
-                id,
-                e
-            );
-        }
-    }
-    if let Err(e) = preload_silent_directory_tickets(nl_tx).await {
-        eprintln!(
-            "{}[WARN] START succeeded, but preloading tickets failed: {}",
-            ktime_prefix(),
-            e
-        );
-    }
-    Ok(MgmtOutcome {
-        epoch: policy_snapshot().epoch,
-    })
+    execute_mode_switch(1, nl_tx, authorization).await
 }
 
 async fn execute_stop(
     nl_tx: &NlWriter,
     authorization: &LifecycleAuthorization<'_>,
 ) -> MgmtResult<MgmtOutcome> {
-    after_revalidation(revalidate_lifecycle_execution(authorization), || {
-        nl_tx.send_mode_switch(0)
+    execute_mode_switch(0, nl_tx, authorization).await
+}
+
+// Called under MGMT_EXEC_LOCK, like FLUSH/POLICY_UPDATE. The kernel is
+// authoritative: never change local Mode/Epoch before verified publication.
+async fn execute_mode_switch(
+    new_mode: u32,
+    nl_tx: &NlWriter,
+    authorization: &LifecycleAuthorization<'_>,
+) -> MgmtResult<MgmtOutcome> {
+    let snapshot = policy_snapshot();
+    let old_epoch = snapshot.epoch;
+    let old_mode = if is_enforce() { 1 } else { 0 };
+    let digest = compile_guard_manifest(&snapshot.bundle)
+        .map_err(|e| format!("MODE_SWITCH Guard compilation failed: {e:#}"))?
+        .sha256;
+    let request = ModeSwitchRequest::new(old_mode, new_mode, old_epoch, digest)
+        .map_err(|e| e.to_string())?;
+    let new_epoch = request.new_epoch;
+    let before = nl_tx.guard_status().await.map_err(|e| e.to_string())?;
+
+    if !request.matches_before(&before) {
+        return Err(format!("MODE_SWITCH precondition failed: {before:?}"));
+    }
+
+    // A same-mode request is a verified no-op: no local invalidation,
+    // suspension of ticket dispatch, re-preload or new READY handshake.
+    if request.is_noop() {
+        revalidate_lifecycle_execution(authorization).await?;
+        return Ok(MgmtOutcome { epoch: old_epoch });
+    }
+
+    let ticket_guard = nl_tx.begin_ticket_transition().map_err(|e| e.to_string())?;
+    let result = after_revalidation(revalidate_lifecycle_execution(authorization), || {
+        nl_tx.mode_switch_verified(request)
     })
-    .await?
-    .map_err(|e| e.to_string())?;
+    .await?;
+    match result {
+        Ok(ModeSwitchOutcome::Committed) => {}
+        Ok(ModeSwitchOutcome::Unchanged) => {
+            return Err("MODE_SWITCH not committed; verified old kernel state".into());
+        }
+        Err(e) => terminate_on_epoch_uncertainty(
+            "MODE_SWITCH", old_epoch, new_epoch, &e.to_string(),
+        ),
+    }
+
+    // Kernel committed and closed READY. Publish only the new generation of
+    // the same policy, invalidate old ephemeral state, then reopen READY.
     {
         let mut state = app_state().lock().await;
-        clear_ephemeral_state_for_enforce(&mut state);
-        set_daemon_mode(DaemonMode::Audit);
+        match advance_epoch(old_epoch) {
+            Ok(epoch) if epoch == new_epoch => {}
+            Ok(epoch) => terminate_on_epoch_uncertainty(
+                "MODE_SWITCH snapshot commit", old_epoch, new_epoch,
+                &format!("unexpected committed epoch {epoch}"),
+            ),
+            Err(e) => terminate_on_epoch_uncertainty(
+                "MODE_SWITCH snapshot commit", old_epoch, new_epoch, &e.to_string(),
+            ),
+        }
+        invalidate_ephemeral_approvals_locked(&mut state);
+        if new_mode == 1 {
+            state.is_flushed = false;
+            set_daemon_mode(DaemonMode::Enforce);
+        } else {
+            set_daemon_mode(DaemonMode::Audit);
+        }
     }
-    Ok(MgmtOutcome {
-        epoch: policy_snapshot().epoch,
-    })
+
+    if let Err(e) = nl_tx.daemon_ready_verified(new_epoch, digest, new_mode).await {
+        terminate_on_epoch_uncertainty(
+            "MODE_SWITCH DAEMON_READY", old_epoch, new_epoch, &e.to_string(),
+        );
+    }
+    drop(ticket_guard);
+
+    if new_mode == 1 {
+        if let Err(e) = preload_silent_directory_tickets(nl_tx).await {
+            eprintln!(
+                "{}[WARN] START committed, but preloading tickets failed: {}",
+                ktime_prefix(), e
+            );
+        }
+    }
+    Ok(MgmtOutcome { epoch: new_epoch })
 }
 
 async fn execute_policy_update(
@@ -2872,7 +2962,7 @@ async fn execute_policy_update(
     // COMMIT closed the kernel decision gate. Open it only after publishing
     // both the new policy and management snapshots and clearing old approvals.
     if let Err(e) = nl_tx
-        .daemon_ready_verified(new_epoch, prepared.new_guard.sha256)
+        .daemon_ready_verified(new_epoch, prepared.new_guard.sha256, 0)
         .await
     {
         terminate_on_epoch_uncertainty(
@@ -3041,11 +3131,7 @@ fn commit_policy_snapshot(
 
 async fn invalidate_old_approvals() {
     let mut state = app_state().lock().await;
-    state.fast.drafts.clear();
-    state.fast.approved.clear();
-    state.slow.pending_requests.clear();
-    state.slow.pending_ctl = None;
-    ACTIVE_TICKETS.clear();
+    invalidate_ephemeral_approvals_locked(&mut state);
 }
 
 async fn execute_flush(
@@ -3080,8 +3166,7 @@ async fn execute_flush(
     {
         let mut state = app_state().lock().await;
         state.is_flushed = true;
-        clear_ephemeral_state_for_enforce(&mut state);
-        state.fast.approved.clear();
+        invalidate_ephemeral_approvals_locked(&mut state);
     }
     // FLUSH also advances the kernel Epoch and closes READY. Validate that
     // the retained Guard matches this compiled policy before resuming.
@@ -3094,7 +3179,8 @@ async fn execute_flush(
             &e.to_string(),
         ),
     };
-    if let Err(e) = nl_tx.daemon_ready_verified(actual_epoch, digest).await {
+    let mode = if is_enforce() { 1 } else { 0 };
+    if let Err(e) = nl_tx.daemon_ready_verified(actual_epoch, digest, mode).await {
         terminate_on_epoch_uncertainty("FLUSH DAEMON_READY", old_epoch, new_epoch, &e.to_string());
     }
     drop(ticket_guard);
@@ -3103,9 +3189,16 @@ async fn execute_flush(
     })
 }
 
-fn clear_ephemeral_state_for_enforce(state: &mut AppState) {
-    state.fast.drafts.clear();
+// Caller owns AppState and the transition gate. All approval generations
+// are invalidated together; registered keys and PAM sessions survive.
+fn invalidate_ephemeral_approvals_locked(state: &mut AppState) {
+    clear_pending_approvals(state);
     ACTIVE_TICKETS.clear();
+}
+
+fn clear_pending_approvals(state: &mut AppState) {
+    state.fast.drafts.clear();
+    state.fast.approved.clear();
     state.slow.pending_requests.clear();
     state.slow.pending_ctl = None;
 }
@@ -3402,7 +3495,7 @@ mod management_login_gate_tests {
 
     #[test]
     fn monitoring_commands_are_exempt() {
-        for cmd in ["STATUS", "NETLINK_STATUS", "GUARD_VERIFY"] {
+        for cmd in ["STATUS", "NETLINK_STATUS"] {
             assert!(!requires_management_login(cmd));
         }
     }
@@ -3410,6 +3503,7 @@ mod management_login_gate_tests {
     #[test]
     fn management_commands_require_login() {
         for cmd in [
+            "GUARD_VERIFY",
             "LIST",
             "STAGE_INIT",
             "REGISTER",
@@ -4030,9 +4124,46 @@ mod management_login_state_invariance_tests {
         }
     }
 
+    #[test]
+    fn c3e_switch_clears_every_pending_approval_but_preserves_identity() {
+        let mut st = state();
+        st.fast.approved.insert(DRAFT.into(), ApprovedTicket {
+            ticket_id: DRAFT.into(), epoch: EPOCH, ..ApprovedTicket::default()
+        });
+        let key_before = st.slow.registered_keys.clone();
+        st.slow.active_login_sessions.insert(42, teal_policy_engine::ir::RegisteredSession {
+            uid: UID,
+            source_ip: None,
+            auth_method: None,
+            pam_service: "lightdm".into(),
+            session_kind: teal_policy_engine::ir::LoginSessionKind::Gui,
+            session_tty: "tty1".into(),
+        });
+        assert!(!st.fast.drafts.is_empty());
+        assert!(!st.fast.approved.is_empty());
+        assert!(!st.slow.pending_requests.is_empty());
+        assert!(st.slow.pending_ctl.is_some());
+        clear_pending_approvals(&mut st);
+        assert!(st.fast.drafts.is_empty());
+        assert!(st.fast.approved.is_empty());
+        assert!(st.slow.pending_requests.is_empty());
+        assert!(st.slow.pending_ctl.is_none());
+        assert_eq!(st.slow.registered_keys, key_before);
+        assert_eq!(st.slow.active_login_sessions.get(&42).unwrap().uid, UID);
+        assert!(!st.is_flushed);
+    }
+
+    #[tokio::test]
+    async fn c3e_delayed_entry_approval_is_rejected_after_switch() {
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(ENTRY_EPOCH + 1);
+        let state = Mutex::new(state());
+        assert!(queue_final_entry_approval(ENTRY, ENTRY_EPOCH, &writer, &state, |_| Ok(())).await.is_err());
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
     #[tokio::test]
     async fn c2d_zero_epoch_entry_never_queues_approve() {
-        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(ENTRY_EPOCH);
         let state = Mutex::new(state());
         assert!(queue_final_entry_approval(ENTRY, 0, &writer, &state, |_| Ok(())).await.is_err());
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
@@ -4061,7 +4192,7 @@ mod management_login_state_invariance_tests {
     async fn c2d_entry_cache_failure_does_not_publish_metadata() {
         let (mut entry, payload, metadata) = c2d_cache_fixture();
         let id = metadata.ticket_id.clone();
-        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(entry.policy_epoch);
         let state = Mutex::new(state());
         queue_final_entry_approval(ENTRY, entry.policy_epoch, &writer, &state, |_| Ok(())).await.unwrap();
         let mut stale = payload.clone();
@@ -4089,7 +4220,7 @@ mod management_login_state_invariance_tests {
         let (entry, payload, metadata) = c2d_cache_fixture();
         let id = metadata.ticket_id.clone();
         let epoch = entry.policy_epoch;
-        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(entry.policy_epoch);
         let state = Mutex::new(state());
         queue_final_entry_approval(ENTRY, epoch, &writer, &state, |_| Ok(())).await.unwrap();
         assert!(!ACTIVE_TICKETS.contains_key(&id));
@@ -4104,7 +4235,7 @@ mod management_login_state_invariance_tests {
     #[tokio::test]
     async fn mpa_final_entry_revoked_while_queue_full() {
         use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(ENTRY_EPOCH);
         let mut initial = state();
         initial.slow.registered_keys.insert(UID, KEY.into());
         let state = Mutex::new(initial);
@@ -4143,7 +4274,7 @@ mod management_login_state_invariance_tests {
 
     #[tokio::test]
     async fn mpa_final_entry_closed_queue_rejected() {
-        let (writer, rx) = crate::netlink::ticket_transition_test_writer();
+        let (writer, rx) = crate::netlink::ticket_transition_test_writer(ENTRY_EPOCH);
         drop(rx);
         let state = Mutex::new(state());
         assert!(
@@ -4158,7 +4289,7 @@ mod management_login_state_invariance_tests {
     #[tokio::test]
     async fn mpa_final_entry_authorized_queues_once() {
         use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(ENTRY_EPOCH);
         let state = Mutex::new(state());
         queue_final_entry_approval(ENTRY, ENTRY_EPOCH, &writer, &state, |_| Ok(()))
             .await
@@ -4177,10 +4308,10 @@ mod management_login_state_invariance_tests {
     async fn mpa_final_lifecycle_rejected_after_aggregation() {
         let mut mpa = fulfilled_mpa();
         mpa.try_aggregate().unwrap();
-        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer();
+        let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(ENTRY_EPOCH);
         let result = after_revalidation(
             std::future::ready(Err::<(), _>("SessionNotRegistered")),
-            || writer.send_mode_switch(0),
+            || writer.mode_switch_verified(ModeSwitchRequest::new(1, 0, 1, [0; 32]).unwrap()),
         )
         .await;
         assert!(matches!(result, Err("SessionNotRegistered")));
@@ -4423,13 +4554,13 @@ mod management_login_ticket_transition_tests {
                     assert!(writer.ticket_transition_active());
                     Err::<(), _>("SessionNotRegistered".to_string())
                 },
-                || writer.send_mode_switch(0),
+                || writer.mode_switch_verified(ModeSwitchRequest::new(1, 0, 1, [0; 32]).unwrap()),
             )
             .await?
             .map_err(|e| e.to_string())?;
             Ok(())
         }
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(1);
         let outcome = tokio::time::timeout(Duration::from_secs(5), run(&writer))
             .await
             .unwrap();
@@ -4447,7 +4578,7 @@ mod management_login_ticket_transition_tests {
 
     #[tokio::test]
     async fn ticket_transition_precommit_cancellation_releases_both_locks() {
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(1);
         let lifecycle = tokio::time::timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
             .await
             .unwrap();

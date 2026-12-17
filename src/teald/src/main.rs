@@ -28,7 +28,7 @@ use teald::netlink::{
 };
 use teald::pam_server::{init_pam_socket, run_pam_listener, PamListener};
 use teald::ticket::preload_silent_directory_tickets;
-use teald::types::{set_daemon_mode, DaemonMode, InternalEvent};
+use teald::types::{finish_startup_drain, set_daemon_mode, DaemonMode, InternalEvent};
 
 use teal_common::{TEALD_ADMIN_SOCKET_PATH, TEAL_SOCKET_ROOT};
 use teal_policy_engine::util::ktime_prefix;
@@ -195,13 +195,13 @@ pub async fn run_workers(
     if inherited_kernel_mode == 1 {
         set_daemon_mode(DaemonMode::Enforce);
     }
-    // ACK + GUARD_STATUS verification is mandatory. No mode downgrade on error.
+    // Exact GUARD_STATUS verification is mandatory, even if ACK was lost.
     if let Err(e) = nl_tx
-        .daemon_ready_verified(snapshot.epoch, guard.sha256)
+        .daemon_ready_verified(snapshot.epoch, guard.sha256, inherited_kernel_mode)
         .await
     {
         set_daemon_mode(DaemonMode::Drain);
-        return Err(e).context("DAEMON_READY handshake failed; kernel remains RECOVERING");
+        return Err(e).context("DAEMON_READY handshake not verified; stopping teald");
     }
     eprintln!(
         "{}[INFO] DAEMON_READY confirmed: epoch={}, kernel_mode={}",
@@ -213,7 +213,7 @@ pub async fn run_workers(
             "AUDIT"
         }
     );
-    // Management commands and startup preloading are released only after ACK.
+    // Management commands and startup preloading are released only after verified READY.
     let _ = admin_release_tx.send(());
     let _ = pam_release_tx.send(());
     let _ = startup_ready_tx.send(());
@@ -486,13 +486,14 @@ async fn main() -> Result<()> {
                     settled_consecutive += 1;
 
                     if settled_consecutive >= SETTLED_CONSECUTIVE_THRESHOLD {
-                        eprintln!(
-                            "{}[INFO] teald: Log storm settled. Transitioning to AUDIT mode.",
-                            ktime_prefix()
-                        );
-
-                        // モードを AUDIT に切り替え（worker/audit が通常ログ処理を開始）
-                        set_daemon_mode(DaemonMode::Audit);
+                        // A delayed startup monitor must never overwrite an
+                        // already committed START (ENFORCE) or STOP.
+                        if finish_startup_drain() {
+                            eprintln!(
+                                "{}[INFO] teald: Log storm settled. Transitioning to AUDIT mode.",
+                                ktime_prefix()
+                            );
+                        }
                         break;
                     }
                 } else {

@@ -8,7 +8,7 @@ use anyhow::Result;
 use std::fs;
 use tokio::sync::mpsc;
 
-use crate::bundle::policy_snapshot;
+use crate::bundle::{policy_snapshot, PolicySnapshot};
 use crate::common::find_rule;
 use crate::decide::request_to_ctx;
 use crate::evidence::schema::LogType;
@@ -175,10 +175,22 @@ pub async fn handle_internal_event(event: InternalEvent) {
 pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
     // 1. 変換: Netlinkリクエストを内部の Request 型にマッピング
     let mut req = Request::from_audit_teal_req(nl_req);
+    // Even a stale observation may describe an actual write/unlink/rename.
+    // Preserve conservative hash-cache invalidation, not authorization.
     invalidate_hash_cache_for_request(&req);
-
-    // 2. 評価: ポリシーの評価と、必要なチケット（キャッシュ）の準備
-    let eval_result = evaluate_audit_request(&mut req).await;
+    // Use the SAME immutable snapshot for the admission check and evaluation.
+    // A second snapshot lookup here could relabel an old observation.
+    let current = policy_snapshot();
+    let Some(eval_result) = evaluate_audit_request(&mut req, &current).await else {
+        // This is a discarded observation, not a policy verdict or an actual
+        // syscall denial. Do not emit a normal policy log/notification.
+        eprintln!(
+            "{}[WARN] AUDIT_REQ_EPOCH_SKIPPED trans_id={} request_epoch={:?} current_epoch={} uid={} pid={} action={:?} program={:?} target={:?}",
+            ktime_prefix(), req.id, req.request_epoch, current.epoch, req.uid,
+            req.pid, req.raw_action, req.raw_program, req.raw_target
+        );
+        return;
+    };
 
     // 3. 送信: キャッシュ登録を全チケット種別で同じ基準で扱う。
     // NotManaged はTEALの管理対象外なので従来どおり非束縛。
@@ -198,7 +210,7 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
             Ok(true) => {
                 is_cache_issued = true;
                 if let Some(metadata) = eval_result.ticket_metadata {
-                    ACTIVE_TICKETS.insert(metadata.ticket_id.clone(), metadata);
+                    nl_tx.publish_active_ticket(metadata);
                 }
             }
             Ok(false) => {
@@ -243,10 +255,17 @@ enum AuditRoute {
 }
 
 /// ポリシーを評価し、発行すべきチケットがあれば生成する
-async fn evaluate_audit_request(req: &mut Request) -> AuditEvalResult {
-    let current = policy_snapshot();
-    let compiled = &current.bundle;
+async fn evaluate_audit_request(
+    req: &mut Request,
+    current: &PolicySnapshot,
+) -> Option<AuditEvalResult> {
     let epoch = current.epoch;
+    // A missing, zero, older or future epoch cannot authorize any ticket,
+    // including the NotManaged special ticket and Self-Baking privileges.
+    if !req.matches_request_epoch(epoch) {
+        return None;
+    }
+    let compiled = &current.bundle;
 
     let session_info = {
         let state = app_state().lock().await;
@@ -263,7 +282,7 @@ async fn evaluate_audit_request(req: &mut Request) -> AuditEvalResult {
         Decision::Matched(r) => AuditRoute::Matched(Box::new(r.clone())),
     };
 
-    match route {
+    Some(match route {
         AuditRoute::Pass => build_audit_not_managed_result(req, epoch),
         AuditRoute::NoMatchManaged => {
             ensure_program_hash(req).await;
@@ -275,7 +294,7 @@ async fn evaluate_audit_request(req: &mut Request) -> AuditEvalResult {
             }
             build_audit_matched_result(req, *rule, epoch)
         }
-    }
+    })
 }
 
 fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult {
@@ -718,10 +737,13 @@ pub(super) async fn c5e_audit_evaluation_and_gate(
 ) {
     live.is_audit = true;
     dead.is_audit = true;
-    let live_result = evaluate_audit_request(&mut live).await;
+    let current = policy_snapshot();
+    live.request_epoch = Some(current.epoch);
+    dead.request_epoch = Some(current.epoch);
+    let live_result = evaluate_audit_request(&mut live, &current).await.unwrap();
     assert_eq!(live.pam_session_verified, Some(true));
     assert_eq!(live_result.effect, Effect::Allow);
-    let dead_result = evaluate_audit_request(&mut dead).await;
+    let dead_result = evaluate_audit_request(&mut dead, &current).await.unwrap();
     assert_eq!(dead.pam_session_verified, Some(false));
     assert_eq!(dead_result.effect, Effect::Deny);
     assert!(dead_result.rule.is_none());
@@ -730,7 +752,7 @@ pub(super) async fn c5e_audit_evaluation_and_gate(
     // its shared queue gate with an ordinary payload from the Decision path.
     assert!(live_result.ticket_to_send.is_none());
     assert_eq!(ordinary_payload.flags, 0);
-    let (writer, mut rx) = netlink::ticket_transition_test_writer();
+    let (writer, mut rx) = netlink::ticket_transition_test_writer(ordinary_payload.epoch);
     assert!(!queue_ticket_for_login_context(
         &writer,
         ordinary_payload,
@@ -798,4 +820,85 @@ pub(super) fn c2c_check_audit_cache(req: &Request, rule: &mut CompiledRule) {
     assert_eq!(metadata.epoch, 37);
     assert_eq!(metadata.ticket_id, payload.ticket_id);
     assert!(!ACTIVE_TICKETS.contains_key(&metadata.ticket_id));
+}
+
+#[cfg(test)]
+mod c3f_audit_req_epoch_tests {
+    use super::*;
+    use std::sync::Arc;
+    use teal_policy_engine::errors::CompileWarnings;
+    use teal_policy_engine::ir::{
+        default_policy, CompiledBundle, CompiledDefaults, CompiledRolesCore, RoleCatalog,
+    };
+
+    fn request(epoch: Option<u32>) -> Request {
+        Request::from_audit_teal_req(TealReq {
+            trans_id: 42, request_epoch: epoch, uid: 1001,
+            prog_dev: 1, prog_ino: 2, target_dev: 3, target_ino: 4,
+            ..TealReq::default()
+        })
+    }
+
+    fn snapshot(epoch: u32) -> PolicySnapshot {
+        PolicySnapshot {
+            epoch,
+            bundle: Arc::new(CompiledBundle {
+                policy: default_policy(),
+                roles: CompiledRolesCore {
+                    roles: RoleCatalog {
+                        known_roles: Default::default(),
+                        meta: Default::default(),
+                    },
+                    assignments: Default::default(),
+                    group_assignments: Default::default(),
+                    defaults: CompiledDefaults {
+                        roles_for_unknown_user: Default::default(),
+                        deny_if_role_unknown: true,
+                    },
+                    allowed_ssh_networks: Default::default(),
+                },
+                warnings: CompileWarnings::default(),
+            }),
+        }
+    }
+
+    #[test]
+    fn c3f_audit_accepts_only_matching_nonzero_epoch() {
+        assert!(request(Some(37)).matches_request_epoch(37));
+        assert!(!request(Some(37)).matches_request_epoch(38));
+        assert!(!request(Some(37)).matches_request_epoch(39));
+        assert!(!request(Some(39)).matches_request_epoch(38));
+        assert!(!request(Some(0)).matches_request_epoch(0));
+        assert!(!request(Some(0)).matches_request_epoch(38));
+        assert!(!request(None).matches_request_epoch(38));
+    }
+
+    #[tokio::test]
+    async fn c3f_delayed_audit_is_skipped_before_evaluation_or_state_lookup() {
+        // No APP_STATE or global BUNDLE initialization: reaching policy
+        // evaluation would panic. Test both a switch and a round trip.
+        for current in [snapshot(38), snapshot(39)] {
+            for admission in [None, Some(0), Some(37), Some(40)] {
+                let mut req = request(admission);
+                assert!(evaluate_audit_request(&mut req, &current).await.is_none());
+                assert!(req.pam_session_verified.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn c3f_evaluated_audit_ticket_cannot_be_relabelled_after_switch() {
+        // Existing C3e publication gate protects a REQ evaluated just before
+        // the transition, even the special NotManaged ticket.
+        let req = request(Some(37));
+        let payload = build_audit_not_managed_result(&req, 37).ticket_to_send.unwrap();
+        let (writer, mut rx) = netlink::ticket_transition_test_writer(38);
+        assert!(writer.send_ticket_add(payload).await.is_err());
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let req = request(Some(38));
+        let payload = build_audit_not_managed_result(&req, 38).ticket_to_send.unwrap();
+        writer.send_ticket_add(payload).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),
+            netlink::NetlinkSendRequest::TicketAdd(t) if t.epoch == 38));
+    }
 }

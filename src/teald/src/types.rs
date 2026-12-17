@@ -76,6 +76,17 @@ pub fn set_daemon_mode(mode: DaemonMode) {
     GLOBAL_DAEMON_MODE.store(mode as u8, Ordering::Relaxed);
 }
 
+/// The startup monitor may finish DRAIN, but must not replace an explicitly
+/// published runtime mode after a management command.
+pub fn finish_startup_drain() -> bool {
+    GLOBAL_DAEMON_MODE.compare_exchange(
+        DaemonMode::Drain as u8,
+        DaemonMode::Audit as u8,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ).is_ok()
+}
+
 pub fn is_enforce() -> bool {
     get_daemon_mode() == DaemonMode::Enforce
 }
@@ -87,6 +98,7 @@ pub fn is_drain() -> bool {
 #[derive(Debug, Clone)]
 pub struct Request {
     pub id: u64,
+    pub request_epoch: Option<u32>,
     pub pid: u32,
     pub ppid: u32, // 親プロセスID
 
@@ -128,10 +140,17 @@ pub struct Request {
 }
 
 impl Request {
+    /// The current snapshot must identify the same READY generation as
+    /// kernel admission. Zero and missing epochs cannot authorize a REQ.
+    pub(crate) fn matches_request_epoch(&self, snapshot_epoch: u32) -> bool {
+        snapshot_epoch != 0 && self.request_epoch == Some(snapshot_epoch)
+    }
+
     /// TealReq から Request 構造体に変換する（共通処理）
     pub fn from_teal_req(nl_req: TealReq, is_audit: bool) -> Self {
         Self {
             id: nl_req.trans_id,
+            request_epoch: nl_req.request_epoch,
             pid: nl_req.pid,
             ppid: nl_req.ppid,
             session_id: nl_req.session_id,

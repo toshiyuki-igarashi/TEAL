@@ -12,7 +12,6 @@ use kernel::str::{CStr, CString};
 
 use core::ffi::{c_void, c_char};
 use core::str;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::ptr::{addr_of, read_unaligned};
 
 // --- v6.8 以降用（#ifdef is_v6_8 に相当） ---
@@ -45,7 +44,6 @@ extern "C" {
         new_target: *const core::ffi::c_char,
         new_target_dev: u64,
         new_target_ino: u64,
-        teal_mode: u8,
         exec_path: *const core::ffi::c_char,
         script_path: *const core::ffi::c_char,
         applet: *const core::ffi::c_char,
@@ -59,11 +57,6 @@ extern "C" {
 
     /// 決定ロジックのコールバックの登録を解除します。
     pub fn teal_unregister_decision_maker();
-
-    /// コンフィグ更新のコールバックをC言語側のLSMに登録します。
-    pub fn teal_register_configurator(
-        callback: core::option::Option<unsafe extern "C" fn(i32)>,
-    );
 
     /// 現在のプロセスのコマンド名（comm）を取得します。
     pub fn teal_get_current_comm(buf: *mut core::ffi::c_char, len: usize);
@@ -138,22 +131,7 @@ struct teal_rs_rename_ctx {
     new_target_ino: u64,
 }
 
-static ENFORCING_MODE: AtomicBool = AtomicBool::new(false);
-
 struct TealModule;
-
-// --- コンフィグ更新コールバック ---
-#[no_mangle]
-unsafe extern "C" fn teal_update_config(mode: i32) {
-    pr_info!("TEAL-RS: teal_update_config called: mode={}\n", mode);
-    if mode == 1 {
-        ENFORCING_MODE.store(true, Ordering::Relaxed);
-        pr_info!("TEAL-RS: Switched to ENFORCING mode.\n");
-    } else {
-        ENFORCING_MODE.store(false, Ordering::Relaxed);
-        pr_info!("TEAL-RS: Switched to AUDIT mode.\n");
-    }
-}
 
 // --- 承認要求ヘルパー ---
 fn to_kcstring_or_empty(s: &str) -> Result<CString, kernel::error::Error> {
@@ -179,8 +157,6 @@ fn request_approval_ex(
     applet: &str,
     args: &str
 ) -> i32 {
-    let teal_mode: u8 = (!ENFORCING_MODE.load(Ordering::Relaxed)) as u8;
-
     // =========================================================
     // 変換失敗時（ENOMEM等）に早期リターンするマクロを定義
     // =========================================================
@@ -212,7 +188,6 @@ fn request_approval_ex(
             new_target_c.as_ptr() as *const core::ffi::c_char,
             new_target_dev        as _,
             new_target_ino        as _,
-            teal_mode,               
             program_c.as_ptr()    as *const core::ffi::c_char,
             script_c.as_ptr()     as *const core::ffi::c_char,
             applet_c.as_ptr()     as *const core::ffi::c_char,
@@ -544,7 +519,6 @@ impl kernel::Module for TealModule {
         pr_info!("TEAL-RS: Module Loaded (Decision Maker Only).\n");
         unsafe {
             teal_register_decision_maker(Some(teal_decision_logic));
-            teal_register_configurator(Some(teal_update_config));
         }
         Ok(TealModule)
     }

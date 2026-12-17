@@ -208,8 +208,8 @@ pub fn compare_management(curr: &RawManagement, stage: &RawManagement) -> Option
     let mut diff = ManagementDiff::default();
 
     // コマンド制御 (controls) の比較
-    // 非Option型 (start, stop) と Option型 (policy_update, flush) を Option<&RawMgmtControl> に揃える
-    let commands: [(&str, Option<&RawMgmtControl>, Option<&RawMgmtControl>); 4] = [
+    // 非Option型とOption型の管理制御を Option<&RawMgmtControl> に揃える
+    let commands: [(&str, Option<&RawMgmtControl>, Option<&RawMgmtControl>); 5] = [
         (
             "start",
             Some(&curr.controls.start),
@@ -229,6 +229,11 @@ pub fn compare_management(curr: &RawManagement, stage: &RawManagement) -> Option
             "flush",
             curr.controls.flush.as_ref(),
             stage.controls.flush.as_ref(),
+        ),
+        (
+            "guard_verify",
+            curr.controls.guard_verify.as_ref(),
+            stage.controls.guard_verify.as_ref(),
         ),
     ];
 
@@ -342,7 +347,12 @@ fn compare_single_control(
             removed_approver_roles: Vec::new(),
             added_initiator_roles: s.initiator_roles.clone(),
             removed_initiator_roles: Vec::new(),
-            impact: SecurityImpact::Stricter,
+            // Enabling a previously unavailable diagnostic grants access.
+            impact: if cmd == "guard_verify" {
+                SecurityImpact::Warning
+            } else {
+                SecurityImpact::Stricter
+            },
         }),
         (Some(c), None) => Some(ControlChange {
             command: cmd.to_string(),
@@ -352,8 +362,56 @@ fn compare_single_control(
             removed_approver_roles: c.mpa.approver_roles.clone().unwrap_or_default(),
             added_initiator_roles: Vec::new(),
             removed_initiator_roles: c.initiator_roles.clone(),
-            impact: SecurityImpact::Critical,
+            // Removing guard_verify denies the diagnostic (fail-closed).
+            impact: if cmd == "guard_verify" {
+                SecurityImpact::Stricter
+            } else {
+                SecurityImpact::Critical
+            },
         }),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod c3a2_guard_verify_diff_tests {
+    use super::*;
+
+    fn config(roles: Option<&[&str]>) -> RawManagement {
+        let mut value = serde_json::json!({"controls": {
+            "start": {"initiator_roles": ["admin"], "mpa": {"enabled": false}},
+            "stop": {"initiator_roles": ["admin"], "mpa": {"enabled": false}}
+        }});
+        if let Some(roles) = roles {
+            value["controls"]["guard_verify"] = serde_json::json!({
+                "initiator_roles": roles, "mpa": {"enabled": false}
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn c3a2_guard_verify_diff_reports_addition_removal_and_role_changes() {
+        let absent = config(None);
+        let admin = config(Some(&["admin"]));
+        let both = config(Some(&["admin", "security_officer"]));
+        assert!(compare_management(&absent, &absent).is_none());
+        assert!(compare_management(&admin, &admin).is_none());
+        let added = compare_management(&absent, &both).unwrap();
+        assert_eq!(added.control_changes.len(), 1);
+        let c = &added.control_changes[0];
+        assert_eq!(c.command, "guard_verify");
+        assert_eq!(c.added_initiator_roles, vec!["admin", "security_officer"]);
+        assert_eq!(c.impact, SecurityImpact::Warning);
+        let expanded = compare_management(&admin, &both).unwrap();
+        assert_eq!(expanded.control_changes.len(), 1);
+        assert_eq!(expanded.control_changes[0].command, "guard_verify");
+        assert_eq!(expanded.control_changes[0].added_initiator_roles, vec!["security_officer"]);
+        assert_eq!(expanded.control_changes[0].impact, SecurityImpact::Warning);
+        let removed = compare_management(&both, &absent).unwrap();
+        assert_eq!(removed.control_changes.len(), 1);
+        assert_eq!(removed.control_changes[0].command, "guard_verify");
+        assert_eq!(removed.control_changes[0].removed_initiator_roles, vec!["admin", "security_officer"]);
+        assert_eq!(removed.control_changes[0].impact, SecurityImpact::Stricter);
     }
 }

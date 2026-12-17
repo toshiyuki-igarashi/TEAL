@@ -173,12 +173,13 @@ enum teal_nl_attrs {
     TEAL_ATTR_GUARD_NEXT_EPOCH = 54,     // u32 (STATUS reply)
     TEAL_ATTR_GUARD_ACTIVE_SHA256 = 55, // binary[32] (READY active only)
     TEAL_ATTR_GUARD_COMMIT_VERSION = 56, // u16 REGISTER capability
-    TEAL_ATTR_RUNTIME_MODE = 57,        // u32 REGISTER: 0=AUDIT, 1=ENFORCE
+    TEAL_ATTR_RUNTIME_MODE = 57,        // u32 REGISTER/STATUS mode; MODE_SWITCH expected old mode
     TEAL_ATTR_RECOVERY_STATE = 58,      // u8 STATUS: 0=RECOVERING, 1=READY
-    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: handshake v4 (typed INFO rejection evidence)
+    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: v6 requires REQ admission epoch
 
     TEAL_ATTR_KERNEL_EPOCH = 60, /* u32: epoch at decision commit */
     TEAL_ATTR_EVENT_TIME_NS = 61, /* u64: CLOCK_REALTIME at commit */
+    TEAL_ATTR_REQ_EPOCH = 62, /* u32: READY epoch at REQ admission, 0 if unavailable */
     __TEAL_ATTR_MAX,
 };
 #define TEAL_ATTR_MAX (__TEAL_ATTR_MAX - 1)
@@ -237,6 +238,7 @@ static const struct nla_policy teal_nl_policy[TEAL_ATTR_MAX + 1] = {
     [TEAL_ATTR_RUNTIME_MODE] = { .type = NLA_U32 },
     [TEAL_ATTR_RECOVERY_STATE] = { .type = NLA_U8 },
     [TEAL_ATTR_READY_VERSION] = { .type = NLA_U16 },
+    [TEAL_ATTR_REQ_EPOCH] = { .type = NLA_U32 },
 };
 
 struct teal_request {
@@ -274,6 +276,11 @@ struct teal_request {
 
     int decision;
     u32 flags;
+    /* Last committed epoch for Guard fallback (including recovery). */
+    u32 admission_epoch;
+    /* Immutable READY epoch for userspace evaluation, never the send-time epoch. */
+    u32 request_epoch;
+    bool transition_rejected;
     struct list_head list;
 };
 
@@ -292,7 +299,7 @@ static int teal_nl_recv_daemon_ready(struct sk_buff *skb, struct genl_info *info
 static void teal_guard_discard_staging(void);
 static int teal_guard_failure_decision(const struct teal_request *req,
                                        const char *reason, int send_rc);
-static int teal_genl_send_req(struct teal_request *req, u8 teal_mode);
+static int teal_genl_send_req(struct teal_request *req);
 
 /*
  * 4. オペレーション定義 (コマンドと実行関数の紐付け)
@@ -426,6 +433,11 @@ static atomic_t teal_daemon_ready = ATOMIC_INIT(0);
  */
 static DEFINE_SPINLOCK(teal_daemon_state_lock);
 
+/* Protected by daemon_state_lock. Distinguish an intentional MODE_SWITCH
+ * handshake from the existing disconnected/recovery Guard policy. Only a
+ * successful READY or actual owner disconnect ends this handshake. */
+static bool teal_mode_transition_pending;
+
 /* REGISTERと切断後cleanupを直列化する（sleep可能な処理専用）。 */
 static DEFINE_MUTEX(teal_daemon_lifecycle_mutex);
 static void teal_daemon_disconnect_workfn(struct work_struct *work);
@@ -490,7 +502,6 @@ static inline int teal_nl_check_authorized(const struct genl_info *info)
 // --- プロトタイプ宣言 ---
 void teal_register_decision_maker(int (*callback)(int, void*));
 void teal_unregister_decision_maker(void);
-void teal_register_configurator(void (*callback)(int));
 int teal_get_current_pid(void);
 int teal_get_current_tgid(void);
 void teal_get_current_comm(char *buf, size_t len);
@@ -501,7 +512,6 @@ int teal_wait_for_approval(const char *action,
                            const char *new_target,
                            u64 new_target_dev,
                            u64 new_target_ino,
-                           u8 teal_mode,
                            const char *exec_path,
                            const char *script_path,
                            const char *applet,
@@ -684,8 +694,7 @@ teal_task_meta_of(const struct task_struct *task)
 
 // --- Rust連携用ポインタ ---
 static int (*teal_decision_maker)(int event_type, void *ctx) = NULL;
-static void (*teal_configurator)(int mode) = NULL;
-/* Userland MODE_SWITCH values, distinct from TEAL_MODE_* request lane bits.
+/* Userland MODE_SWITCH values, distinct from TEAL_REQ_F_AUDIT.
  * Kernel owns this latch across teald disconnect/re-REGISTER. Only an
  * authenticated MODE_SWITCH changes it. Initial state is AUDIT.
  */
@@ -704,23 +713,6 @@ void teal_unregister_decision_maker(void) {
     printk(KERN_INFO "TEAL-LSM: Decision maker unregistered.\n");
 }
 EXPORT_SYMBOL(teal_unregister_decision_maker);
-
-void teal_register_configurator(void (*callback)(int)) {
-    int mode;
-
-    /* Do not silently reset ENFORCE if the Rust module re-registers its
-     * configurator. Serialize with MODE_SWITCH and read the kernel latch.
-     */
-    mutex_lock(&teal_daemon_lifecycle_mutex);
-    teal_configurator = callback;
-    mode = atomic_read(&teal_runtime_mode);
-    pr_info("[teal] register configurator: %ps; restore mode=%s\n",
-            callback, mode == TEAL_RUNTIME_ENFORCE ? "ENFORCE" : "AUDIT");
-    if (callback)
-        callback(mode);
-    mutex_unlock(&teal_daemon_lifecycle_mutex);
-}
-EXPORT_SYMBOL(teal_register_configurator);
 
 int teal_get_current_pid(void) {
     return current->pid;
@@ -836,9 +828,6 @@ static DECLARE_WAIT_QUEUE_HEAD(teal_ctl_wait_queue);         // Decision Worker 
 // --- 共通管理用 ---
 static atomic64_t teal_next_id = ATOMIC64_INIT(1);           // 競合を防ぐアトミックなID発番機
 
-#define TEAL_MODE_ENFORCE  0
-#define TEAL_MODE_AUDIT    1
-
 static int teal_req_wait_and_detach(struct teal_request *req);
 static inline int teal_decision_to_rc(int decision);
 static struct teal_request *teal_req_build(const char *action,
@@ -852,7 +841,7 @@ static struct teal_request *teal_req_build(const char *action,
                                            const char *script_path,
                                            const char *applet,
                                            const char *args);
-static int teal_req_enqueue(struct teal_request *req, u8 teal_mode);
+static int teal_req_enqueue(struct teal_request *req);
 
 // --- 待機ロジック (Rustから呼ばれる) ---
 int teal_wait_for_approval(const char *action,
@@ -862,7 +851,6 @@ int teal_wait_for_approval(const char *action,
                            const char *new_target,
                            u64 new_target_dev,
                            u64 new_target_ino,
-                           u8 teal_mode,
                            const char *exec_path,
                            const char *script_path,
                            const char *applet,
@@ -895,14 +883,20 @@ int teal_wait_for_approval(const char *action,
     if (!req)
         return -ENOMEM;
 
-    rc = teal_req_enqueue(req, teal_mode);
+    rc = teal_req_enqueue(req);
     if (rc < 0) {
         int decision_rc;
 
-        /* AUDIT is always non-blocking. ENFORCE must classify failures
-         * against the LAST COMPLETE Guard, never against staging data.
-         */
-        decision_rc = (teal_mode == TEAL_MODE_AUDIT) ? 0 :
+        /* An admission rejected by the mode handshake must not be
+         * converted to ALLOW, even if READY is restored before this point. */
+        if (req->transition_rejected) {
+            pr_warn_ratelimited("TEAL: MODE_TRANSITION admission rejected; verdict=DENY\n");
+            kfree(req);
+            return -EACCES;
+        }
+        /* AUDIT is non-blocking once admitted. ENFORCE failures use the
+         * last complete Guard subject to the final transition check. */
+        decision_rc = (req->flags & TEAL_REQ_F_AUDIT) ? 0 :
                       teal_guard_failure_decision(req,
                           rc == -EAGAIN ? "RECOVERING" : "SEND_FAILURE", rc);
         kfree(req);
@@ -930,135 +924,109 @@ static inline struct teal_task_meta *teal_task_meta_current(void)
     return teal_task_meta_of(current);
 }
 
-/*
- * 現在のPolicy Epochで有効なSelf-Baking権限を取得する。
- *
- * privilege_state:
- *   upper 32 bits: epoch
- *   lower 32 bits: flags
- *
- * Return:
- *   有効な権限フラグ、または0
- */
-static inline u32 teal_get_active_ticket_flags(void)
-{
-    struct teal_task_meta *meta;
-    u64 state;
-    u32 epoch;
-    u32 flags;
-    u32 current_epoch;
-
-    meta = teal_task_meta_current();
-
-    if (!meta || meta->magic != TEAL_TASK_META_MAGIC)
-        return 0;
-
-    state = (u64)atomic64_read(&meta->privilege_state);
-
-    epoch = (u32)(state >> 32);
-    flags = (u32)state;
-
-    current_epoch = (u32)atomic_read(&teal_current_epoch);
-
-    /* 未同期、または旧epochの権限は使用しない */
-    if (current_epoch == 0 || epoch != current_epoch)
-        return 0;
-
-    return flags;
-}
-
 #define TEAL_BAKE_FLAGS_MASK \
     (TEAL_TICKET_FLG_SILENT_IO | \
      TEAL_TICKET_FLG_NAMELESS_IPC | \
      TEAL_TICKET_FLG_INHERIT)
 
-/*
- * チケットのSelf-Baking権限を現在のタスクに記録する。
- *
- * 通常チケット:
- *   uses_leftの減算が成功した後に呼び出す。
- *
- * ticket_id == 0:
- *   管理対象外チケットなので回数消費なしで呼び出す。
- *
- * 同一epoch:
- *   フラグをOR結合する。
- *
- * epoch不一致:
- *   古いフラグを引き継がない。
+/* Pure Self-Baking checks. The caller must serialize the state snapshot
+ * AND the authorization/inheritance commit with daemon_state_lock.
+ * privilege_state: upper 32 bits = authorization epoch, lower 32 = flags.
  */
-static inline void teal_bake_ticket_flags(
+static u32 teal_baked_flags(u64 state, u32 epoch, bool ready,
+                           bool transitioning)
+{
+    if (!ready || transitioning || !epoch || (u32)(state >> 32) != epoch)
+        return 0;
+
+    return (u32)state & TEAL_BAKE_FLAGS_MASK;
+}
+
+static u64 teal_baked_inherit_state(u64 state, u32 epoch, bool ready,
+                                    bool transitioning)
+{
+    u32 flags = teal_baked_flags(state, epoch, ready, transitioning);
+
+    return (flags & TEAL_TICKET_FLG_INHERIT) ?
+           ((u64)epoch << 32) | flags : 0;
+}
+
+/* Invalid candidates leave the existing blob untouched (not re-tagged).
+ * Only a valid ticket may create/merge flags for the current epoch.
+ */
+static u64 teal_baked_merge_state(u64 old_state, u32 ticket_epoch,
+                                  u32 ticket_flags, u32 epoch, bool ready,
+                                  bool transitioning)
+{
+    u32 flags = teal_baked_flags(((u64)ticket_epoch << 32) | ticket_flags,
+                                 epoch, ready, transitioning);
+
+    if (!flags)
+        return old_state;
+
+    flags |= teal_baked_flags(old_state, epoch, ready, transitioning);
+    return ((u64)epoch << 32) | flags;
+}
+
+/* Final privilege authorization point, not a reusable flag snapshot.
+ * Call only after checking the operation's Tier 2 eligibility. As with
+ * a normal Fast Path hit, an allow committed before publication may
+ * finish afterwards; no old allow may commit after publication.
+ */
+static inline bool teal_baked_allows(u32 requested_flags)
+{
+    struct teal_task_meta *meta = teal_task_meta_current();
+    unsigned long irqflags;
+    bool allowed;
+
+    if (!meta || meta->magic != TEAL_TASK_META_MAGIC)
+        return false;
+
+    /* Negative-only shortcut: an empty blob can never grant a privilege. */
+    if (!(u32)atomic64_read(&meta->privilege_state))
+        return false;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, irqflags);
+    allowed = !!(teal_baked_flags(
+                    (u64)atomic64_read(&meta->privilege_state),
+                    (u32)atomic_read(&teal_current_epoch),
+                    atomic_read(&teal_daemon_ready),
+                    teal_mode_transition_pending) & requested_flags);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, irqflags);
+    return allowed;
+}
+
+/* Called only after a successful non-EXEC ticket commit, under the same
+ * lock (including ticket zero's non-consuming hit). Never acquire it again.
+ */
+static inline void teal_bake_ticket_flags_locked(
     const struct teal_ticket_add_payload *ticket)
 {
     struct teal_task_meta *meta;
-    u64 old_state;
-    u64 new_state;
-    u64 prev;
-    u32 old_epoch;
-    u32 old_flags;
-    u32 current_epoch;
-    u32 new_flags;
-    u32 bake_flags;
+    u64 old_state, new_state, prev;
 
-    if (!ticket)
-        return;
+    lockdep_assert_held(&teal_daemon_state_lock);
 
-    bake_flags = ticket->flags & TEAL_BAKE_FLAGS_MASK;
-
-    if (!bake_flags)
+    if (!ticket || !(ticket->flags & TEAL_BAKE_FLAGS_MASK))
         return;
 
     meta = teal_task_meta_current();
-
     if (!meta || meta->magic != TEAL_TASK_META_MAGIC)
         return;
 
-    current_epoch = (u32)atomic_read(&teal_current_epoch);
-
-    if (current_epoch == 0 ||
-        READ_ONCE(ticket->epoch) != current_epoch)
-        return;
-
     for (;;) {
-        old_state =
-            (u64)atomic64_read(&meta->privilege_state);
-
-        old_epoch = (u32)(old_state >> 32);
-        old_flags = (u32)old_state;
-
-        /*
-         * 同一epochなら既存フラグを継承。
-         * 異なるepochなら旧フラグを破棄。
-         */
-        if (old_epoch == current_epoch)
-            new_flags = old_flags | bake_flags;
-        else
-            new_flags = bake_flags;
-
-        new_state =
-            ((u64)current_epoch << 32) | new_flags;
-
-        /*
-         * POLICY_UPDATEによってepochが変更された
-         * 場合は、新しい状態を書き込まない。
-         */
-        if ((u32)atomic_read(&teal_current_epoch) !=
-            current_epoch)
+        old_state = (u64)atomic64_read(&meta->privilege_state);
+        new_state = teal_baked_merge_state(old_state, READ_ONCE(ticket->epoch),
+                         ticket->flags, (u32)atomic_read(&teal_current_epoch),
+                         atomic_read(&teal_daemon_ready),
+                         teal_mode_transition_pending);
+        if (new_state == old_state)
             return;
 
-        /*
-         * CASによる原子的な状態更新。
-         * 複数の更新が競合してもフラグを失わない。
-         */
-        prev = (u64)atomic64_cmpxchg(
-            &meta->privilege_state,
-            (s64)old_state,
-            (s64)new_state
-        );
-
+        prev = (u64)atomic64_cmpxchg(&meta->privilege_state,
+                                    (s64)old_state, (s64)new_state);
         if (prev == old_state)
             return;
-
         cpu_relax();
     }
 }
@@ -1248,34 +1216,66 @@ static int teal_req_wait_and_detach(struct teal_request *req)
     return -EIO;
 }
 
-static int teal_req_enqueue(struct teal_request *req, u8 teal_mode)
+/* The C runtime latch is the only source of Mode. Set the request lane
+ * exactly once at admission, preserving any previously collected flags.
+ * Caller serializes admission with Mode/epoch/READY publication. */
+static int teal_req_admission_status(u32 mode, bool ready, bool transitioning,
+                                     u32 *flags)
+{
+    if (transitioning)
+        return -EBUSY;
+    if (mode == TEAL_RUNTIME_AUDIT) {
+        *flags |= TEAL_REQ_F_AUDIT;
+        return 0;
+    }
+    if (mode != TEAL_RUNTIME_ENFORCE)
+        return -EINVAL;
+    return ready ? 0 : -EAGAIN;
+}
+
+/* Caller holds daemon_state_lock. AUDIT is allowed even during recovery,
+ * but those observations must not seed tickets after the next READY. */
+static u32 teal_req_ready_epoch(u32 last_epoch, u32 current_epoch,
+                               bool ready, bool transitioning)
+{
+    if (!ready || transitioning || !current_epoch || current_epoch != last_epoch)
+        return 0;
+    return current_epoch;
+}
+
+static int teal_req_enqueue(struct teal_request *req)
 {
     unsigned long flags;
     int rc;
     req->id = atomic64_inc_return(&teal_next_id);
 
-    if (teal_mode == TEAL_MODE_AUDIT) {
-        req->flags |= TEAL_REQ_F_AUDIT;
-        /* AUDITモード: リストに入れずに即送信 */
-        return teal_genl_send_req(req, teal_mode);
-    }
-
-    /* Serialize READY and insertion with the epoch/owner publication.
-     * Requests admitted before READY closes are visible to the flush.
-     * Lock order: daemon_state_lock -> ctl_lock.
-     */
+    /* Select Mode and register ENFORCE waiters under the same lock.
+     * No Netlink send or allocation under either spinlock.
+     * Lock order: daemon_state_lock -> ctl_lock. */
     spin_lock_irqsave(&teal_daemon_state_lock, flags);
-    if (!atomic_read(&teal_daemon_ready)) {
+    req->admission_epoch = teal_last_epoch;
+    req->transition_rejected = teal_mode_transition_pending;
+    req->request_epoch = teal_req_ready_epoch(req->admission_epoch,
+                                  (u32)atomic_read(&teal_current_epoch),
+                                  atomic_read(&teal_daemon_ready),
+                                  req->transition_rejected);
+    rc = teal_req_admission_status((u32)atomic_read(&teal_runtime_mode),
+                                  atomic_read(&teal_daemon_ready),
+                                  req->transition_rejected, &req->flags);
+    if (rc) {
         spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
-        return -EAGAIN;
+        return rc;
+    }
+    if (req->flags & TEAL_REQ_F_AUDIT) {
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+        return teal_genl_send_req(req);
     }
     spin_lock(&teal_ctl_lock);
     list_add_tail(&req->list, &teal_ctl_list);
     spin_unlock(&teal_ctl_lock);
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
-    /* No Netlink send or Guard classification under either spinlock. */
-    rc = teal_genl_send_req(req, teal_mode);
+    rc = teal_genl_send_req(req);
     if (rc < 0) {
         spin_lock(&teal_ctl_lock);
         if (req->decision) {
@@ -1319,6 +1319,28 @@ static int teal_approve_epoch_status(u32 decision_epoch, u32 kernel_epoch,
     if (!ready)
         return -EAGAIN;
     return 0;
+}
+
+/* Final ticket authorization, not just candidate matching. The caller
+ * serializes this check and consumption with epoch/READY publication.
+ * A rejected candidate must never consume a use or grant baked flags.
+ * Ticket zero remains a non-consuming NotManaged cache entry.
+ */
+static int teal_ticket_commit_use(struct teal_ticket_add_payload *ticket,
+                                  u32 epoch, bool ready, u64 now)
+{
+    int rc = teal_approve_epoch_status(READ_ONCE(ticket->epoch), epoch,
+                                      ready);
+
+    if (rc)
+        return rc;
+    if (now > ticket->expires_at)
+        return -ETIME;
+    if (ticket->ticket_id == 0)
+        return atomic_read(&ticket->uses_left) != 0 ? 0 : -ENOENT;
+
+    rc = atomic_dec_if_positive(&ticket->uses_left);
+    return rc < 0 ? -ENOENT : rc;
 }
 
 /* Count every actual pending-request DENY caused by an epoch mismatch,
@@ -1636,7 +1658,7 @@ static int teal_guard_digest_entries(const struct teal_mpa_guard_entry *entries,
     return rc;
 }
 
-/* Prepare a detached copy for FLUSH. Never change the live snapshot's
+/* Prepare a detached copy for FLUSH or MODE_SWITCH. Never change the live snapshot's
  * epoch or entry storage in place: concurrent RCU readers own that view.
  */
 static struct teal_mpa_guard_snapshot *
@@ -1821,15 +1843,26 @@ teal_guard_classify_snapshot(const struct teal_mpa_guard_snapshot *snapshot,
     return TEAL_GUARD_UNPROTECTED;
 }
 
-/* 0 means ALLOW, a negative errno is DENY. Called in a sleepable LSM
- * path, and uses only immutable RCU-published Guard data; no update mutex.
- */
+/* A Guard fallback must not cross an epoch publication, or commit while
+ * an intentional mode handshake is pending. last_epoch (not current_epoch)
+ * preserves the existing Guard fallback for a genuinely disconnected daemon. */
+static bool teal_guard_fallback_blocked(bool transitioning, u32 admitted_epoch,
+                                        u32 observed_epoch, u32 last_epoch)
+{
+    return transitioning || admitted_epoch != observed_epoch ||
+           observed_epoch != last_epoch;
+}
+
+/* 0 means ALLOW, a negative errno is DENY. Classify immutable RCU data
+ * outside the state lock, then serialize the fallback commit with updates. */
 static int teal_guard_failure_decision(const struct teal_request *req,
                                        const char *reason, int send_rc)
 {
     struct teal_mpa_guard_snapshot *snapshot;
     enum teal_guard_verdict verdict;
     u32 last_before, last_after;
+    unsigned long flags;
+    bool blocked;
 
     rcu_read_lock();
     last_before = READ_ONCE(teal_last_epoch);
@@ -1845,6 +1878,20 @@ static int teal_guard_failure_decision(const struct teal_request *req,
     if (last_before != last_after)
         verdict = TEAL_GUARD_UNKNOWN;
     rcu_read_unlock();
+
+    /* This is the fallback authorization point, not the RCU lookup. A
+     * timeout or send failure from an earlier epoch cannot gain permission
+     * after MODE_SWITCH/READY (including an entire completed handshake). */
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    blocked = teal_guard_fallback_blocked(teal_mode_transition_pending,
+                    req->admission_epoch, last_before, teal_last_epoch);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    if (blocked) {
+        atomic64_inc(&teal_guard_failure_deny_count);
+        pr_warn_ratelimited("TEAL: GUARD_FAILURE reason=%s class=TRANSITION_OR_EPOCH verdict=DENY rc=%d action=%s target=%s\n",
+                            reason, send_rc, req->action, req->target);
+        return -EACCES;
+    }
 
     if (verdict == TEAL_GUARD_UNPROTECTED) {
         atomic64_inc(&teal_guard_failure_allow_count);
@@ -1892,6 +1939,48 @@ static int teal_guard_check_slot(const struct teal_guard_staging *s,
     return 0;
 }
 
+/* MODE_SWITCH v5 is a compare-and-commit operation. Same-mode requests
+ * must name the current epoch; they never create a new generation. */
+struct teal_mode_switch_request {
+    u32 old_mode;
+    u32 new_mode;
+    u32 old_epoch;
+    u32 new_epoch;
+    u8 sha256[32];
+};
+
+static int teal_mode_switch_status(const struct teal_mode_switch_request *req,
+                                    u32 mode, u32 current_epoch, u32 last_epoch,
+                                    bool ready, bool staged,
+                                    const struct teal_mpa_guard_snapshot *active)
+{
+    if (req->old_mode > TEAL_RUNTIME_ENFORCE ||
+        req->new_mode > TEAL_RUNTIME_ENFORCE ||
+        !req->old_epoch || !req->new_epoch)
+        return -EINVAL;
+    if (req->old_mode != mode || req->old_epoch != current_epoch ||
+        req->old_epoch != last_epoch)
+        return -ESTALE;
+    if (req->old_mode == req->new_mode) {
+        if (req->new_epoch != req->old_epoch)
+            return -EINVAL;
+    } else {
+        if (req->old_epoch == U32_MAX)
+            return -EOVERFLOW;
+        if (req->new_epoch != req->old_epoch + 1)
+            return -ESTALE;
+    }
+    if (!ready)
+        return -EAGAIN;
+    if (staged)
+        return -EBUSY;
+    if (!active || active->state != TEAL_GUARD_READY ||
+        active->epoch != req->old_epoch ||
+        memcmp(active->sha256, req->sha256, sizeof(req->sha256)))
+        return -ESTALE;
+    return 0;
+}
+
 #if IS_ENABLED(CONFIG_KUNIT)
 static void teal_approve_epoch_status_kunit(struct kunit *test)
 {
@@ -1905,8 +1994,249 @@ static void teal_approve_epoch_status_kunit(struct kunit *test)
     KUNIT_EXPECT_EQ(test, teal_approve_epoch_status(5, 6, false), -ESTALE);
 }
 
+static void teal_c3b1_req_admission_kunit(struct kunit *test)
+{
+    u32 flags = TEAL_REQ_F_TRUNC;
+
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(TEAL_RUNTIME_AUDIT,
+                                                  false, false, &flags), 0);
+    KUNIT_EXPECT_EQ(test, flags, (u32)(TEAL_REQ_F_TRUNC | TEAL_REQ_F_AUDIT));
+    flags = TEAL_REQ_F_TRUNC;
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(TEAL_RUNTIME_ENFORCE,
+                                                  true, false, &flags), 0);
+    KUNIT_EXPECT_EQ(test, flags, (u32)TEAL_REQ_F_TRUNC);
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(TEAL_RUNTIME_ENFORCE,
+                                                  false, false, &flags), -EAGAIN);
+    KUNIT_EXPECT_EQ(test, flags, (u32)TEAL_REQ_F_TRUNC);
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(2, true, false, &flags), -EINVAL);
+    KUNIT_EXPECT_EQ(test, flags, (u32)TEAL_REQ_F_TRUNC);
+}
+
+static void teal_c3b3b_transition_gate_kunit(struct kunit *test)
+{
+    u32 flags = TEAL_REQ_F_TRUNC;
+
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(TEAL_RUNTIME_AUDIT,
+                                  false, true, &flags), -EBUSY);
+    KUNIT_EXPECT_EQ(test, flags, (u32)TEAL_REQ_F_TRUNC);
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(TEAL_RUNTIME_ENFORCE,
+                                  false, true, &flags), -EBUSY);
+    KUNIT_EXPECT_EQ(test, teal_req_admission_status(TEAL_RUNTIME_ENFORCE,
+                                  true, true, &flags), -EBUSY);
+    KUNIT_EXPECT_EQ(test, flags, (u32)TEAL_REQ_F_TRUNC);
+    KUNIT_EXPECT_TRUE(test, teal_guard_fallback_blocked(true, 6, 6, 6));
+    KUNIT_EXPECT_TRUE(test, teal_guard_fallback_blocked(false, 5, 6, 6));
+    KUNIT_EXPECT_TRUE(test, teal_guard_fallback_blocked(false, 5, 5, 6));
+    KUNIT_EXPECT_FALSE(test, teal_guard_fallback_blocked(false, 6, 6, 6));
+    KUNIT_EXPECT_FALSE(test, teal_guard_fallback_blocked(false, 0, 0, 0));
+}
+
+static void teal_c3b2_mode_switch_status_kunit(struct kunit *test)
+{
+    struct teal_mpa_guard_snapshot active = {
+        .epoch = 5,
+        .state = TEAL_GUARD_READY,
+    };
+    struct teal_mode_switch_request req = {
+        .old_mode = TEAL_RUNTIME_AUDIT,
+        .new_mode = TEAL_RUNTIME_ENFORCE,
+        .old_epoch = 5,
+        .new_epoch = 6,
+    };
+
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, false, &active), 0);
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, 5, 5,
+                         true, false, &active), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 6, 6,
+                         true, false, &active), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 6,
+                         true, false, &active), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         false, false, &active), -EAGAIN);
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, true, &active), -EBUSY);
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, false, NULL), -ESTALE);
+    active.epoch = 4;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, false, &active), -ESTALE);
+    active.epoch = 5;
+    active.sha256[0] = 1;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, false, &active), -ESTALE);
+    active.sha256[0] = 0;
+    req.new_epoch = 7;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, false, &active), -ESTALE);
+    req.new_epoch = 0;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 0, 5, 5,
+                         true, false, &active), -EINVAL);
+    req.new_epoch = 6;
+    req.old_mode = 1;
+    req.new_mode = 0;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, 5, 5,
+                         true, false, &active), 0);
+    req.new_mode = 1;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, 5, 5,
+                         true, false, &active), -EINVAL);
+    req.new_epoch = 5;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, 5, 5,
+                         true, false, &active), 0);
+    req.old_epoch = U32_MAX;
+    req.new_epoch = U32_MAX;
+    active.epoch = U32_MAX;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, U32_MAX, U32_MAX,
+                         true, false, &active), 0);
+    req.new_mode = 0;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, U32_MAX, U32_MAX,
+                         true, false, &active), -EOVERFLOW);
+    req.new_mode = 2;
+    KUNIT_EXPECT_EQ(test, teal_mode_switch_status(&req, 1, U32_MAX, U32_MAX,
+                         true, false, &active), -EINVAL);
+}
+
+static void teal_c3b3a_ticket_commit_use_kunit(struct kunit *test)
+{
+    struct teal_ticket_add_payload ticket = {
+        .epoch = 5,
+        .ticket_id = 42,
+        .expires_at = 100,
+        .uses_left = ATOMIC_INIT(2),
+    };
+
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 6, true, 99),
+                    -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, false, 99),
+                    -EAGAIN);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 0, false, 99),
+                    -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, true, 101),
+                    -ETIME);
+    KUNIT_EXPECT_EQ(test, atomic_read(&ticket.uses_left), 2);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, true, 99), 1);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, true, 100), 0);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, true, 100),
+                    -ENOENT);
+    KUNIT_EXPECT_EQ(test, atomic_read(&ticket.uses_left), 0);
+
+    ticket.ticket_id = 0;
+    atomic_set(&ticket.uses_left, 1);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 6, true, 99),
+                    -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, false, 99),
+                    -EAGAIN);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, true, 99), 0);
+    KUNIT_EXPECT_EQ(test, atomic_read(&ticket.uses_left), 1);
+    atomic_set(&ticket.uses_left, 0);
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 5, true, 99),
+                    -ENOENT);
+    ticket.epoch = 0;
+    KUNIT_EXPECT_EQ(test, teal_ticket_commit_use(&ticket, 0, true, 99),
+                    -EINVAL);
+}
+
+static void teal_c3c_baked_flags_kunit(struct kunit *test)
+{
+    const u32 silent = TEAL_TICKET_FLG_SILENT_IO;
+    const u32 inherit = TEAL_TICKET_FLG_INHERIT;
+    const u32 flags = silent | inherit;
+    const u64 state = (5ULL << 32) | flags;
+
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state, 5, true, false), flags);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state, 5, false, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state, 5, true, true), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state, 6, false, true), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state, 6, true, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state, 0, false, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(flags, 0, true, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(state | (1ULL << 31),
+                                          5, true, false), flags);
+
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(state, 5, true, false),
+                    state);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state((5ULL << 32) | silent,
+                    5, true, false), 0ULL);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(state, 5, false, false),
+                    0ULL);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(state, 5, true, true),
+                    0ULL);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(state, 6, true, false),
+                    0ULL);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(state, 0, false, false),
+                    0ULL);
+}
+
+static void teal_c3c_baked_merge_kunit(struct kunit *test)
+{
+    const u32 silent = TEAL_TICKET_FLG_SILENT_IO;
+    const u32 ipc = TEAL_TICKET_FLG_NAMELESS_IPC;
+    const u32 inherit = TEAL_TICKET_FLG_INHERIT;
+    const u64 old = (5ULL << 32) | silent | inherit;
+
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 5, ipc, 5,
+                    true, false), old | ipc);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 5, ipc, 5,
+                    false, false), old);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 5, ipc, 5,
+                    true, true), old);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 5, ipc, 6,
+                    true, false), old);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 6, ipc, 6,
+                    false, true), old);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 6, ipc, 6,
+                    true, false), (6ULL << 32) | ipc);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 0, ipc, 0,
+                    true, false), old);
+    KUNIT_EXPECT_EQ(test, teal_baked_merge_state(old, 6, 1U << 31, 6,
+                    true, false), old);
+}
+
+/* A child committed before a switch retains only the old epoch tag.
+ * It must not regain those privileges after the new READY handshake.
+ */
+static void teal_c3c_baked_lifecycle_kunit(struct kunit *test)
+{
+    const u32 flags = TEAL_TICKET_FLG_SILENT_IO | TEAL_TICKET_FLG_INHERIT;
+    u64 parent = teal_baked_merge_state(0, 5, flags, 5, true, false);
+    u64 child = teal_baked_inherit_state(parent, 5, true, false);
+
+    KUNIT_EXPECT_EQ(test, child, parent);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(child, 5, true, false), flags);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(child, 6, false, true), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(parent, 6, false, true),
+                    0ULL);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(child, 6, true, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(parent, 6, true, false),
+                    0ULL);
+    parent = teal_baked_merge_state(parent, 6, TEAL_TICKET_FLG_NAMELESS_IPC,
+                                    6, true, false);
+    KUNIT_EXPECT_EQ(test, teal_baked_flags(parent, 6, true, false),
+                    (u32)TEAL_TICKET_FLG_NAMELESS_IPC);
+    KUNIT_EXPECT_EQ(test, teal_baked_inherit_state(parent, 6, true, false),
+                    0ULL);
+}
+
+static void teal_c3f_req_ready_epoch_kunit(struct kunit *test)
+{
+    KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(37, 37, true, false), 37U);
+    KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(38, 38, false, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(38, 38, true, true), 0U);
+    KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(37, 0, false, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(37, 38, true, false), 0U);
+    KUNIT_EXPECT_EQ(test, teal_req_ready_epoch(0, 0, true, false), 0U);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
     KUNIT_CASE(teal_approve_epoch_status_kunit),
+    KUNIT_CASE(teal_c3f_req_ready_epoch_kunit),
+    KUNIT_CASE(teal_c3b1_req_admission_kunit),
+    KUNIT_CASE(teal_c3b2_mode_switch_status_kunit),
+    KUNIT_CASE(teal_c3b3a_ticket_commit_use_kunit),
+    KUNIT_CASE(teal_c3b3b_transition_gate_kunit),
+    KUNIT_CASE(teal_c3c_baked_flags_kunit),
+    KUNIT_CASE(teal_c3c_baked_merge_kunit),
+    KUNIT_CASE(teal_c3c_baked_lifecycle_kunit),
     {}
 };
 static struct kunit_suite teal_approve_epoch_suite = {
@@ -2268,8 +2598,9 @@ static int teal_nl_recv_guard_status(struct sk_buff *skb, struct genl_info *info
     struct sk_buff *reply;
     struct teal_mpa_guard_snapshot *active;
     void *hdr;
-    u32 current_epoch, last_epoch, guard_epoch;
-    u8 guard_state;
+    unsigned long flags;
+    u32 current_epoch, last_epoch, guard_epoch, runtime_mode;
+    u8 guard_state, daemon_ready;
     int rc;
 
     mutex_lock(&teal_daemon_lifecycle_mutex);
@@ -2284,9 +2615,17 @@ static int teal_nl_recv_guard_status(struct sk_buff *skb, struct genl_info *info
                                        lockdep_is_held(&teal_guard_update_mutex));
     guard_epoch = active ? active->epoch : 0;
     guard_state = active ? active->state : TEAL_GUARD_UNINITIALIZED;
-    /* Ticket epoch may be zero while disconnected; last_epoch persists. */
-    current_epoch = atomic_read(&teal_current_epoch);
+    /* Sample the mutable fields together, including disconnect's updates.
+     * The Guard update mutex pins the active snapshot and staging data. */
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    current_epoch = (u32)atomic_read(&teal_current_epoch);
     last_epoch = teal_last_epoch;
+    runtime_mode = (u32)atomic_read(&teal_runtime_mode);
+    daemon_ready = (u8)atomic_read(&teal_daemon_ready);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    if (rc)
+        goto out_guard;
     reply = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
     if (!reply) {
         rc = -ENOMEM;
@@ -2303,8 +2642,8 @@ static int teal_nl_recv_guard_status(struct sk_buff *skb, struct genl_info *info
         nla_put_u32(reply, TEAL_ATTR_GUARD_EPOCH, guard_epoch) ||
         nla_put_u8(reply, TEAL_ATTR_GUARD_STATE, guard_state) ||
         nla_put_u8(reply, TEAL_ATTR_GUARD_STAGED, s ? 1 : 0) ||
-        nla_put_u8(reply, TEAL_ATTR_RECOVERY_STATE,
-                   (u8)atomic_read(&teal_daemon_ready)) ||
+        nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE, runtime_mode) ||
+        nla_put_u8(reply, TEAL_ATTR_RECOVERY_STATE, daemon_ready) ||
         (active && active->state == TEAL_GUARD_READY &&
          nla_put(reply, TEAL_ATTR_GUARD_ACTIVE_SHA256, 32,
                  active->sha256))) {
@@ -2381,6 +2720,7 @@ static int teal_nl_recv_daemon_ready(struct sk_buff *skb, struct genl_info *info
                nla_data(info->attrs[TEAL_ATTR_GUARD_SHA256]), 32)) {
         rc = -ESTALE;
     } else {
+        teal_mode_transition_pending = false;
         atomic_set(&teal_daemon_ready, 1);
         rc = 0;
     }
@@ -2423,7 +2763,7 @@ static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch)
         ret = nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE,
                           (u32)atomic_read(&teal_runtime_mode));
     if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 4);
+        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 6);
     if (ret) {
         genlmsg_cancel(reply, hdr);
         nlmsg_free(reply);
@@ -2645,6 +2985,10 @@ static int teal_nl_notifier(struct notifier_block *nb,
                            lockdep_is_held(&teal_daemon_state_lock));
         RCU_INIT_POINTER(teal_current_daemon_owner, NULL);
 
+        /* An actual disconnect enters the existing failure/restart policy.
+         * Do not retain the intentional gate across daemon bootstrap; the
+         * old Guard and runtime mode remain intact, old tickets are invalid. */
+        teal_mode_transition_pending = false;
         /* Fast-path tickets and normal decision service are both disabled. */
         atomic_set(&teal_daemon_ready, 0);
         /* FAST PATHの旧チケット/Self-Bakingを即時失効 */
@@ -2811,53 +3155,99 @@ err_free_ticket:
  */
 static int teal_nl_recv_mode_switch(struct sk_buff *skb, struct genl_info *info)
 {
-    u32 mode;
+    struct teal_mode_switch_request req;
+    struct teal_mpa_guard_snapshot *active, *next = NULL;
+    unsigned long flags;
     int rc;
 
-    /* 送信元認証 */
     rc = teal_nl_check_authorized(info);
     if (rc)
         return rc;
-
-    /* モードフラグが属性として含まれているかチェック */
-    if (!info->attrs[TEAL_ATTR_FLAGS])
+    /* v5: FLAGS=target mode, RUNTIME_MODE=expected old mode,
+     * GUARD_BASE_EPOCH=expected old epoch, EPOCH=target epoch,
+     * GUARD_SHA256=expected active digest. Legacy mode-only requests
+     * must fail rather than silently preserving old permissions. */
+    if (!info->attrs[TEAL_ATTR_FLAGS] ||
+        nla_len(info->attrs[TEAL_ATTR_FLAGS]) != sizeof(u32) ||
+        !info->attrs[TEAL_ATTR_RUNTIME_MODE] ||
+        nla_len(info->attrs[TEAL_ATTR_RUNTIME_MODE]) != sizeof(u32) ||
+        !info->attrs[TEAL_ATTR_GUARD_BASE_EPOCH] ||
+        nla_len(info->attrs[TEAL_ATTR_GUARD_BASE_EPOCH]) != sizeof(u32) ||
+        !info->attrs[TEAL_ATTR_EPOCH] ||
+        nla_len(info->attrs[TEAL_ATTR_EPOCH]) != sizeof(u32) ||
+        !info->attrs[TEAL_ATTR_GUARD_SHA256] ||
+        nla_len(info->attrs[TEAL_ATTR_GUARD_SHA256]) != sizeof(req.sha256) ||
+        info->attrs[TEAL_ATTR_GUARD_TX_ID] ||
+        info->attrs[TEAL_ATTR_GUARD_REUSE])
         return -EINVAL;
+    req.old_mode = nla_get_u32(info->attrs[TEAL_ATTR_RUNTIME_MODE]);
+    req.new_mode = nla_get_u32(info->attrs[TEAL_ATTR_FLAGS]);
+    req.old_epoch = nla_get_u32(info->attrs[TEAL_ATTR_GUARD_BASE_EPOCH]);
+    req.new_epoch = nla_get_u32(info->attrs[TEAL_ATTR_EPOCH]);
+    memcpy(req.sha256, nla_data(info->attrs[TEAL_ATTR_GUARD_SHA256]),
+           sizeof(req.sha256));
 
-    mode = nla_get_u32(info->attrs[TEAL_ATTR_FLAGS]); // 0: AUDIT, 1: ENFORCE
-
-    if (mode > 1)
-        return -EINVAL;
     mutex_lock(&teal_daemon_lifecycle_mutex);
     mutex_lock(&teal_ticket_update_mutex);
     mutex_lock(&teal_guard_update_mutex);
-    rc = teal_nl_check_authorized(info);
-    if (rc)
-        goto out_mode;
-    if (mode == 1) {
-        struct teal_mpa_guard_snapshot *active =
-            rcu_dereference_protected(teal_guard_active,
+    active = rcu_dereference_protected(teal_guard_active,
                              lockdep_is_held(&teal_guard_update_mutex));
-        if (!atomic_read(&teal_daemon_ready) ||
-            !active || active->state != TEAL_GUARD_READY ||
-            active->epoch != teal_last_epoch ||
-            (u32)atomic_read(&teal_current_epoch) != teal_last_epoch) {
-            rc = -EPERM;
-            goto out_mode;
-        }
-    }
-    if (!teal_configurator) {
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    if (!rc)
+        rc = teal_mode_switch_status(&req,
+                 (u32)atomic_read(&teal_runtime_mode),
+                 (u32)atomic_read(&teal_current_epoch), teal_last_epoch,
+                 atomic_read(&teal_daemon_ready), !!teal_guard_staging, active);
+    if (!rc && !READ_ONCE(teal_decision_maker))
         rc = -ENODEV;
-        goto out_mode;
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    if (rc || req.old_mode == req.new_mode)
+        goto out_unlock;
+
+    /* All allocations precede the irreversible publication. */
+    next = teal_guard_clone_active(active, req.new_epoch);
+    if (IS_ERR(next)) {
+        rc = PTR_ERR(next);
+        next = NULL;
+        goto out_unlock;
     }
-    teal_configurator(mode);
-    /* This is the only netlink control path changing the runtime latch.
-     * Lifecycle mutex also protects REGISTER's coherent mode snapshot.
-     */
-    atomic_set(&teal_runtime_mode, mode);
-    pr_info("TEAL: Mode switched to %s by teald.\n",
-            mode ? "ENFORCE" : "AUDIT");
-    rc = 0;
-out_mode:
+
+    /* A disconnect can invalidate ownership and READY during allocation.
+     * Recheck under the same lock as REQ admission and APPROVE commit. */
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    if (!rc)
+        rc = teal_mode_switch_status(&req,
+                 (u32)atomic_read(&teal_runtime_mode),
+                 (u32)atomic_read(&teal_current_epoch), teal_last_epoch,
+                 atomic_read(&teal_daemon_ready), !!teal_guard_staging, active);
+    if (!rc && !READ_ONCE(teal_decision_maker))
+        rc = -ENODEV;
+    if (!rc) {
+        /* Commit the intentional gate with Mode/Epoch. No normal REQ
+         * admission or Guard fallback until the new READY handshake.
+         * Self-Baking use and inheritance share this commit lock. */
+        teal_mode_transition_pending = true;
+        atomic_set(&teal_daemon_ready, 0);
+        rcu_assign_pointer(teal_guard_active, next);
+        WRITE_ONCE(teal_last_epoch, req.new_epoch);
+        atomic_set(&teal_current_epoch, req.new_epoch);
+        atomic_set(&teal_runtime_mode, req.new_mode);
+    }
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    if (rc) {
+        teal_guard_free_active_rcu(&next->rcu);
+        goto out_unlock;
+    }
+
+    teal_flush_all_queues_locked();
+    call_rcu(&active->rcu, teal_guard_free_active_rcu);
+    pr_info("TEAL: MODE_SWITCH %u -> %u, epoch %u -> %u, Guard REUSE, entries=%u; READY closed\n",
+            req.old_mode, req.new_mode, req.old_epoch, req.new_epoch,
+            next->entry_count);
+out_unlock:
     mutex_unlock(&teal_guard_update_mutex);
     mutex_unlock(&teal_ticket_update_mutex);
     mutex_unlock(&teal_daemon_lifecycle_mutex);
@@ -3076,7 +3466,7 @@ fail:
  * 【送信ヘルパー】REQ (承認依頼 / 監査ログ) メッセージの送信
  * 対象: Slow Path (ENFORCEモードの判定待ち、およびAUDITモードのログ送出)
  */
-static int teal_genl_send_req(struct teal_request *req, u8 teal_mode)
+static int teal_genl_send_req(struct teal_request *req)
 {
     struct sk_buff *skb;
     void *hdr;
@@ -3102,8 +3492,17 @@ static int teal_genl_send_req(struct teal_request *req, u8 teal_mode)
         return -EMSGSIZE;
     }
 
+    /* The captured epoch and lane are mandatory. Never substitute the
+     * current epoch here: sending can race with a mode/policy commit. */
+    if (nla_put_u32(skb, TEAL_ATTR_REQ_EPOCH, req->request_epoch) ||
+        nla_put_u32(skb, TEAL_ATTR_FLAGS, req->flags) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_TRANS_ID, req->id, TEAL_ATTR_UNSPEC)) {
+        genlmsg_cancel(skb, hdr);
+        nlmsg_free(skb);
+        return -EMSGSIZE;
+    }
+
     /* TLVデータのパッキング (文字列のエスケープ不要！) */
-    nla_put_u64_64bit(skb, TEAL_ATTR_TRANS_ID, req->id, TEAL_ATTR_UNSPEC);
     nla_put_u32(skb, TEAL_ATTR_PID, req->pid);
     nla_put_u32(skb, TEAL_ATTR_PPID, req->ppid);
     nla_put_u32(skb, TEAL_ATTR_SESSIONID, req->sessionid);
@@ -3136,7 +3535,6 @@ static int teal_genl_send_req(struct teal_request *req, u8 teal_mode)
     nla_put_string(skb, TEAL_ATTR_LSM_LABEL, "-");
     nla_put_string(skb, TEAL_ATTR_ARGS_HEAD, req->args_head[0] ? req->args_head : "");
     
-    nla_put_u32(skb, TEAL_ATTR_FLAGS, req->flags);
 
     // ========================================================================
     // カレントプロセスからのTTY情報の安全な抽出とパッキング
@@ -3277,6 +3675,30 @@ static bool teal_ticket_uid_matches(
         from_kuid_munged(&init_user_ns, current_euid());
 }
 
+/* RCU keeps the matched ticket alive. Serialize only the authorization
+ * commit (including the optional bake), not lookup or INFO transmission.
+ * MODE_SWITCH/POLICY_UPDATE and disconnect share this state lock.
+ * A hit committed before publication may finish afterwards; a candidate
+ * committed after publication must satisfy the new epoch and READY.
+ */
+static int teal_commit_matched_ticket(struct teal_ticket_add_payload *ticket,
+                                      enum teal_event_type ev)
+{
+    unsigned long flags;
+    int uses;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    uses = teal_ticket_commit_use(ticket,
+                   (u32)atomic_read(&teal_current_epoch),
+                   atomic_read(&teal_daemon_ready) &&
+                   !teal_mode_transition_pending,
+                   ktime_get_real_seconds());
+    if (uses >= 0 && ev != TEAL_EVENT_EXECUTE)
+        teal_bake_ticket_flags_locked(ticket);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    return uses;
+}
+
 static bool is_ticket_matched(struct teal_ticket_add_payload *ticket, u64 now,
                              struct inode *obj_inode, struct teal_id_pair *org_id,
                              enum teal_event_type ev, struct teal_id_pair *new_id)
@@ -3381,22 +3803,12 @@ static bool __check_ticket_for_inode(struct inode *target_inode, enum teal_event
                                org_id, ev, new_id))
             continue;
 
-        if (ticket->ticket_id == 0) {
-            /* EXECチケットで旧タスクへ権限を焼き付けない */
-            if (ev != TEAL_EVENT_EXECUTE)
-                teal_bake_ticket_flags(ticket);
-            match = true;
-            break;
-        }
-
-        int current_uses =
-            atomic_dec_if_positive(&ticket->uses_left);
+        int current_uses = teal_commit_matched_ticket(ticket, ev);
 
         if (current_uses >= 0) {
-            /* EXECはexec確定後に旧権限を全クリアする */
-            if (ev != TEAL_EVENT_EXECUTE)
-                teal_bake_ticket_flags(ticket);
             match = true;
+            if (ticket->ticket_id == 0)
+                break;
 
             if (entry->ticket->audit_flags == 2 || 
                (entry->ticket->audit_flags == 0 && current_uses == 0)) {
@@ -3651,10 +4063,8 @@ static int teal_task_alloc(
 {
     struct teal_task_meta *child_m;
     struct teal_task_meta *parent_m;
-    u64 parent_state;
-    u32 parent_epoch;
-    u32 parent_flags;
-    u32 current_epoch;
+    u64 inherited_state;
+    unsigned long irqflags;
 
     child_m = teal_task_meta_of(task);
     if (!child_m)
@@ -3700,27 +4110,19 @@ static int teal_task_alloc(
         child_m->program_id = parent_m->program_id;
         child_m->script_id = parent_m->script_id;
 
-        /*
-         * Self-Baking権限の継承
+        /* Commit inheritance under the same lock as epoch/READY changes.
+         * Keep program identity inheritance independent of baked flags.
          */
-        parent_state =
-            (u64)atomic64_read(
-                &parent_m->privilege_state);
-
-        parent_epoch = (u32)(parent_state >> 32);
-        parent_flags = (u32)parent_state;
-
-        current_epoch =
-            (u32)atomic_read(&teal_current_epoch);
-
-        if (current_epoch != 0 &&
-            parent_epoch == current_epoch &&
-            (parent_flags & TEAL_TICKET_FLG_INHERIT)) {
-
-            atomic64_set(
-                &child_m->privilege_state,
-                parent_state
-            );
+        if ((u32)atomic64_read(&parent_m->privilege_state) &
+            TEAL_TICKET_FLG_INHERIT) {
+            spin_lock_irqsave(&teal_daemon_state_lock, irqflags);
+            inherited_state = teal_baked_inherit_state(
+                (u64)atomic64_read(&parent_m->privilege_state),
+                (u32)atomic_read(&teal_current_epoch),
+                atomic_read(&teal_daemon_ready),
+                teal_mode_transition_pending);
+            atomic64_set(&child_m->privilege_state, (s64)inherited_state);
+            spin_unlock_irqrestore(&teal_daemon_state_lock, irqflags);
         }
     }
 
@@ -3917,22 +4319,11 @@ static int teal_file_open(struct file *file)
     // ==========================================================
     // 【Tier 2】SILENT_IO 特権プロセス専用バイパス (v1.9)
     // ==========================================================
-    if (teal_get_active_ticket_flags() &
-        TEAL_TICKET_FLG_SILENT_IO) {
-
-        if (magic == TMPFS_MAGIC ||      // /tmp, /dev/shm 等
-            magic == SOCKFS_MAGIC ||     // UNIXドメインソケット等
-            magic == PROC_SUPER_MAGIC || // /proc へのアクセスを特権プロセスのみバイパス
-            (file->f_flags & O_TMPFILE)) // 匿名一時ファイル作成フラグ
-        {
-            /*
-             * 共有空間の一時ファイルやソケットは通常監視するが、
-             * SILENT_IO 特権を持つ安全な巨大プロセス(soffice.bin等)のみ
-             * 即座に許可し、ログストームを防ぐ。
-             */
-            return 0; 
-        }
-    }
+    /* Resolve eligibility before the final Self-Baking authorization. */
+    if ((magic == TMPFS_MAGIC || magic == SOCKFS_MAGIC ||
+         magic == PROC_SUPER_MAGIC || (file->f_flags & O_TMPFILE)) &&
+        teal_baked_allows(TEAL_TICKET_FLG_SILENT_IO))
+        return 0;
 
     // ==========================================================
     // 3. 従来のキャッシュ判定 (T-000000000 や 通常の許可キャッシュ)
@@ -4090,7 +4481,7 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
         u32 current_epoch =
             (u32)atomic_read(&teal_current_epoch);
 
-        if (current_epoch == 0 ||
+        if (!atomic_read(&teal_daemon_ready) || current_epoch == 0 ||
             READ_ONCE(ticket->epoch) != current_epoch)
             continue;
 
@@ -4115,19 +4506,12 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
         // ==========================================================
         // 以降は消費(Consume)ロジック
         // ==========================================================
-        /* ticket_id == 0: 管理対象外 */
-        if (ticket->ticket_id == 0) {
-            teal_bake_ticket_flags(ticket);
-            match = true;
-            break;
-        }
-
-        /* 通常チケット */
-        current_uses = atomic_dec_if_positive(&ticket->uses_left);
+        current_uses = teal_commit_matched_ticket(ticket, ev);
 
         if (current_uses >= 0) {
-            teal_bake_ticket_flags(ticket);
             match = true;
+            if (ticket->ticket_id == 0)
+                break;
 
             if (entry->ticket->audit_flags == 2 || (entry->ticket->audit_flags == 0 && current_uses == 0)) {
                 log = kmalloc(sizeof(*log), GFP_ATOMIC);
@@ -4219,16 +4603,11 @@ static int teal_socket_connect(struct socket *sock, struct sockaddr *address, in
     // ==========================================================
     // 【Tier 2】NAMELESS_IPC / SILENT_IO 特権プロセス専用バイパス
     // ==========================================================
-    u32 flags = teal_get_active_ticket_flags();
-
-    if (!management_socket &&
-        (flags & (TEAL_TICKET_FLG_NAMELESS_IPC |
-                  TEAL_TICKET_FLG_SILENT_IO))) {
-        // AF_UNIX (ローカルIPC) であれば即座にバイパス
-        if (sock && sock->sk && sock->sk->sk_family == AF_UNIX) {
-            return 0; 
-        }
-    }
+    if (!management_socket && sock && sock->sk &&
+        sock->sk->sk_family == AF_UNIX &&
+        teal_baked_allows(TEAL_TICKET_FLG_NAMELESS_IPC |
+                          TEAL_TICKET_FLG_SILENT_IO))
+        return 0;
 
     // ==========================================================
     // 3. キャッシュ判定 (Fast Path) & フラグの自己上書き (Self-Baking)

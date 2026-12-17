@@ -30,6 +30,10 @@ pub struct RawMgmtControls {
     /// 未配送通知管理。省略時は管理操作を許可しない (fail-closed)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<RawMgmtControl>,
+
+    /// Read-only Guard diagnostics. Omission denies access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_verify: Option<RawMgmtControl>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -79,6 +83,7 @@ pub struct CompiledMgmtControls {
     pub flush: Option<CompiledMgmtControl>,
     /// None は notify 管理操作を許可しないことを表す。
     pub notify: Option<CompiledMgmtControl>,
+    pub guard_verify: Option<CompiledMgmtControl>,
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +392,31 @@ pub fn compile_management(
         None => None,
     };
 
+    // Read-only diagnostics have no MPA flow. Reject inconsistent settings
+    // rather than silently ignoring an enabled MPA policy or granting root access.
+    let guard_verify = match raw.controls.guard_verify {
+        Some(c) => {
+            if c.mpa.enabled {
+                return Err(CompileError::InvalidValue(
+                    "management.controls.guard_verify.mpa.enabled must be false".into(),
+                ));
+            }
+            let control = compile_control(
+                "guard_verify",
+                c,
+                &mut warnings,
+                &mut resolve_role_uids,
+            )?;
+            if control.initiator_uids.contains(&0) {
+                return Err(CompileError::InvalidValue(
+                    "management.controls.guard_verify must not authorize UID 0".into(),
+                ));
+            }
+            Some(control)
+        }
+        None => None,
+    };
+
     let compiled = CompiledManagement {
         controls: CompiledMgmtControls {
             start,
@@ -394,6 +424,7 @@ pub fn compile_management(
             policy_update,
             flush,
             notify,
+            guard_verify,
         },
     };
 
@@ -441,6 +472,69 @@ mod notify_tests {
             data["controls"]["notify"] = notify;
         }
         data
+    }
+
+    fn guard_json(control: Option<Value>) -> Value {
+        let mut value = management_json(None);
+        if let Some(control) = control {
+            value["controls"]["guard_verify"] = control;
+        }
+        value
+    }
+
+    #[test]
+    fn c3a2_guard_verify_optional_and_resolves_own_roles() {
+        let raw: RawManagement = serde_json::from_value(guard_json(None)).unwrap();
+        assert!(raw.controls.guard_verify.is_none());
+        assert!(serde_json::to_value(&raw).unwrap()["controls"].get("guard_verify").is_none());
+        let (compiled, _) = compile_management(raw, &roles()).unwrap();
+        assert!(compiled.controls.guard_verify.is_none());
+        let raw = serde_json::from_value(guard_json(Some(json!({
+            "initiator_roles": ["security"], "mpa": {"enabled": false}
+        })))).unwrap();
+        let (compiled, _) = compile_management(raw, &roles()).unwrap();
+        let control = compiled.controls.guard_verify.unwrap();
+        assert_eq!(control.initiator_uids, HashSet::from([1002]));
+        assert!(matches!(control.mpa, CompiledMgmtMpa::Disabled));
+    }
+
+    #[test]
+    fn c3a2_guard_verify_rejects_mpa_unknown_role_and_root() {
+        for control in [
+            json!({"initiator_roles": ["security"], "mpa": {"enabled": true,
+                "threshold": 1, "approver_roles": ["ops"], "timeout_minutes": 30}}),
+            json!({"initiator_roles": ["nonexistent"], "mpa": {"enabled": false}}),
+            json!({"initiator_roles": [], "mpa": {"enabled": false}}),
+        ] {
+            let raw = serde_json::from_value(guard_json(Some(control))).unwrap();
+            assert!(compile_management(raw, &roles()).is_err());
+        }
+        let mut root_roles = roles();
+        root_roles.assignments.uid_roles.insert(0, HashSet::from(["security".into()]));
+        let raw = serde_json::from_value(guard_json(Some(json!({
+            "initiator_roles": ["security"], "mpa": {"enabled": false}
+        })))).unwrap();
+        assert!(compile_management(raw, &root_roles).is_err());
+    }
+
+    #[test]
+    fn c3a2_guard_verify_schema_matches_compiler_contract() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../schema/management_v1_0.schema.json"
+        )).unwrap();
+        let validate = |value: Value| crate::schema::validate_against_schema(&value, &schema);
+        assert!(validate(guard_json(None)).is_ok());
+        assert!(validate(guard_json(Some(json!({
+            "initiator_roles": ["security"], "mpa": {"enabled": false}
+        })))).is_ok());
+        for control in [
+            json!({"initiator_roles": ["security"], "mpa": {"enabled": true,
+                "threshold": 1, "approver_roles": ["ops"], "timeout_minutes": 30}}),
+            json!({"initiator_roles": ["security"]}),
+            json!({"initiator_roles": [], "mpa": {"enabled": false}}),
+        ] {
+            assert!(validate(guard_json(Some(control))).is_err());
+        }
     }
 
     #[test]

@@ -11,12 +11,14 @@ use std::os::unix::fs::MetadataExt;
 use tokio::sync::mpsc;
 
 // プロジェクト内の必要なモジュールをインポート
-use crate::bundle::policy_snapshot;
+use crate::bundle::{policy_snapshot, PolicySnapshot};
 use crate::decide::request_to_ctx;
 use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
 use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::state::app_state;
-use crate::types::{next_audit_ticket_id, to_kernel_dev, ACTIVE_TICKETS};
+use crate::types::{next_audit_ticket_id, to_kernel_dev};
+#[cfg(test)]
+use crate::types::ACTIVE_TICKETS;
 use crate::types::{
     ApprovedTicket, EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, TicketPayload,
 };
@@ -66,7 +68,21 @@ pub async fn decision_worker_loop(
         invalidate_hash_cache_for_request(&req);
 
         // 3. ポリシー判定の実行
-        let mut policy_result = process_policy_decision(&mut req).await;
+        let current = policy_snapshot();
+        let Some(mut policy_result) = process_policy_decision(&mut req, &current).await else {
+            // The pending request may already have been flushed by the
+            // kernel. Never consume a current MPA or seed a current cache
+            // from this stale transaction. This is not a policy DENY.
+            eprintln!(
+                "{}[WARN] ENFORCE_REQ_EPOCH_SKIPPED trans_id={} request_epoch={:?} current_epoch={} uid={} pid={} action={:?} program={:?} target={:?}",
+                ktime_prefix(), req.id, req.request_epoch, current.epoch, req.uid,
+                req.pid, req.raw_action, req.raw_program, req.raw_target
+            );
+            if let Err(e) = nl_tx.send_deny(req.id).await {
+                eprintln!("{}[ERROR] Failed to queue stale REQ DENY: {}", ktime_prefix(), e);
+            }
+            continue;
+        };
 
         // reply_to_kernel で take() されて消失する前に、チケットIDを退避しておく
         let proposed_ticket_id = policy_result.ticket.as_ref().map(|t| t.ticket_id.clone());
@@ -117,10 +133,15 @@ pub async fn decision_worker_loop(
 // ============================================================================
 // 1. メイン関数（非同期化し、ロック期間を最小化）
 // ============================================================================
-pub async fn process_policy_decision(req: &mut Request) -> PolicyResult {
-    let current = policy_snapshot();
-    let compiled = &current.bundle;
+async fn process_policy_decision(
+    req: &mut Request,
+    current: &PolicySnapshot,
+) -> Option<PolicyResult> {
     let current_epoch = current.epoch;
+    if !req.matches_request_epoch(current_epoch) {
+        return None;
+    }
+    let compiled = &current.bundle;
 
     let session_info = {
         let state = app_state().lock().await;
@@ -133,7 +154,7 @@ pub async fn process_policy_decision(req: &mut Request) -> PolicyResult {
 
     let decision = evaluate(&compiled, &ctx);
 
-    match decision {
+    Some(match decision {
         Decision::Pass => build_not_managed_result(req, current_epoch),
         Decision::NoMatchManaged => {
             ensure_program_hash(req).await;
@@ -145,7 +166,7 @@ pub async fn process_policy_decision(req: &mut Request) -> PolicyResult {
             }
             apply_matched_rule(rule, req, current_epoch).await
         }
-    }
+    })
 }
 
 // ============================================================================
@@ -536,6 +557,15 @@ async fn reply_to_kernel(
         nl_tx.send_deny(req.id).await?;
         return Ok(false);
     }
+    // An MPA ticket may already have been removed from fast.approved by
+    // JIT hydration. Clearing AppState alone cannot revoke this local copy.
+    if matches!(&policy_result.decision, PolicyDecision::Approved(_))
+        && !nl_tx.send_mpa_approve(req.id, decision_epoch).await?
+    {
+        policy_result.decision = PolicyDecision::Deny;
+        policy_result.ticket = None;
+        return Ok(false);
+    }
     // A cache is optional. Drop invalid payloads, never relabel them to the
     // evaluation epoch. APPROVE itself still carries the original epoch.
     if policy_result.ticket.as_ref().is_some_and(|ticket| {
@@ -590,7 +620,7 @@ async fn reply_to_kernel(
                 };
                 let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
                 if queued {
-                    ACTIVE_TICKETS.insert(approved.ticket_id.clone(), approved);
+                    nl_tx.publish_active_ticket(approved);
                 }
                 Ok(queued)
             } else {
@@ -629,20 +659,17 @@ async fn reply_to_kernel(
                         ktime_prefix(), req.pid, req.uid,
                         req.audit_session_id, req.loginuid
                     );
-                    nl_tx.send_approve(req.id, decision_epoch).await?;
                     return Ok(false);
                 }
 
                 // Like ordinary ALLOW, publish correlation metadata only
                 // after the cache request has been queued successfully.
-                nl_tx.send_approve(req.id, decision_epoch).await?;
                 let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
                 if queued {
-                    ACTIVE_TICKETS.insert(approved.ticket_id.clone(), (**approved).clone());
+                    nl_tx.publish_active_ticket((**approved).clone());
                 }
                 Ok(queued)
             } else {
-                nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
             }
         }
@@ -925,11 +952,12 @@ mod c5e_boundary_tests {
     async fn reply(
         req: &Request,
         result: &mut PolicyResult,
+        active_epoch: u32,
         allow: bool,
         cache: bool,
     ) -> Option<TicketPayload> {
         let decision_epoch = result.current_epoch;
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(active_epoch);
         assert_eq!(reply_to_kernel(&writer, req, result).await.unwrap(), cache);
         match rx.try_recv().unwrap() {
             NetlinkSendRequest::Approve(id, epoch) if allow => {
@@ -975,7 +1003,7 @@ mod c5e_boundary_tests {
                 current_epoch: 37,
             };
             // This path needs no initialized snapshot and performs no ACK wait.
-            reply(&req, &mut result, true, false).await;
+            reply(&req, &mut result, 37, true, false).await;
         }
         for decision in [
             PolicyDecision::Deny,
@@ -988,7 +1016,7 @@ mod c5e_boundary_tests {
                 ticket: None,
                 current_epoch: 37,
             };
-            reply(&req, &mut result, false, false).await;
+            reply(&req, &mut result, 37, false, false).await;
         }
     }
 
@@ -1000,7 +1028,7 @@ mod c5e_boundary_tests {
         let mut result = apply_matched_rule(&r, &req, 37).await;
         assert_eq!(result.decision, PolicyDecision::Allow);
         assert!(result.ticket.is_none());
-        reply(&req, &mut result, true, false).await;
+        reply(&req, &mut result, 37, true, false).await;
     }
 
     #[test]
@@ -1048,6 +1076,27 @@ mod c5e_boundary_tests {
         assert!(matches!(evaluate(&bundle, &ctx), Decision::NoMatchManaged));
     }
 
+    async fn evaluate_live_request(req: &mut Request) -> PolicyResult {
+        let current = policy_snapshot();
+        req.request_epoch = Some(current.epoch);
+        process_policy_decision(req, &current).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn c3f_stale_enforce_req_cannot_consume_current_mpa_or_seed_cache() {
+        let current = PolicySnapshot { epoch: 38, bundle: Arc::new(fixture()) };
+        // No global APP_STATE or BUNDLE: a stale REQ must return before
+        // looking up a session or approval, for all rule types.
+        for path in ["allow", "silent", "mpa", "not-managed"] {
+            for epoch in [None, Some(0), Some(37), Some(39)] {
+                let mut req = request(501, path, LIVE, B);
+                req.request_epoch = epoch;
+                assert!(process_policy_decision(&mut req, &current).await.is_none());
+                assert!(req.pam_session_verified.is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires root, valid audit login, SO_PEERPIDFD and python3; initializes global test state, run alone"]
     async fn pam_live_c5e_authorization_boundaries() {
@@ -1060,10 +1109,10 @@ mod c5e_boundary_tests {
 
         // E1: live login, actual decision and reply path.
         let mut req = request(1, "allow", LIVE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::Allow);
         assert_eq!(req.pam_session_verified, Some(true));
-        let issued = reply(&req, &mut result, true, true).await.unwrap();
+        let issued = reply(&req, &mut result, policy_snapshot().epoch, true, true).await.unwrap();
         assert_eq!(issued.uid, B);
         assert_eq!(issued.flags, 0);
         assert!(ACTIVE_TICKETS.contains_key(&issued.ticket_id));
@@ -1071,11 +1120,11 @@ mod c5e_boundary_tests {
         // C2b: exercise the real ordinary ALLOW path with initialized
         // policy and a verified login, but a suspended ticket transition gate.
         let mut req = request(101, "allow", LIVE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::Allow);
         let epoch = result.current_epoch;
         let rejected_id = result.ticket.as_ref().unwrap().ticket_id.clone();
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(policy_snapshot().epoch);
         let transition = writer.begin_ticket_transition().unwrap();
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(),
@@ -1086,21 +1135,21 @@ mod c5e_boundary_tests {
 
         // E3/E4: a completed ALLOW remains valid, but no new cache is issued.
         let mut req = request(2, "allow", LATE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::Allow);
         let suppressed_id = result.ticket.as_ref().unwrap().ticket_id.clone();
         late.finish();
         assert_dead_but_registered(LATE).await;
-        reply(&req, &mut result, true, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, true, false).await;
         assert_eq!(req.pam_session_verified, Some(true));
         assert!(!ACTIVE_TICKETS.contains_key(&suppressed_id));
 
         // E2: a new request after exit fails before rule authorization.
         let mut req = request(3, "allow", LATE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(req.pam_session_verified, Some(false));
         assert_eq!(result.decision, PolicyDecision::NoRuleMatched);
-        reply(&req, &mut result, false, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, false, false).await;
 
         // E5/E6: independent allow and explicit safe special-ticket fixtures.
         for (id, path, flags) in [
@@ -1109,10 +1158,10 @@ mod c5e_boundary_tests {
             (6, "nameless", TEAL_TICKET_FLG_NAMELESS_IPC),
         ] {
             let mut req = request(id, path, LATE, B);
-            let mut result = process_policy_decision(&mut req).await;
+            let mut result = evaluate_live_request(&mut req).await;
             assert_eq!(result.decision, PolicyDecision::Allow);
             assert_eq!(req.pam_session_verified, Some(false));
-            let payload = reply(&req, &mut result, true, flags != 0).await;
+            let payload = reply(&req, &mut result, policy_snapshot().epoch, true, flags != 0).await;
             if let Some(payload) = payload {
                 assert_eq!(payload.flags, flags);
             }
@@ -1121,9 +1170,9 @@ mod c5e_boundary_tests {
         // E8/E9: A's rule approval is usable by B; dead login cannot consume it.
         let ticket_id = approved("mpa").await;
         let mut req = request(7, "mpa", LATE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::NoRuleMatched);
-        reply(&req, &mut result, false, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, false, false).await;
         assert!(app_state()
             .lock()
             .await
@@ -1135,9 +1184,9 @@ mod c5e_boundary_tests {
         // UID restriction belongs to the rule, not to the draft initiator.
         let restricted_id = approved("uid-mpa").await;
         let mut req = request(8, "uid-mpa", LIVE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::NoRuleMatched);
-        reply(&req, &mut result, false, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, false, false).await;
         assert!(app_state()
             .lock()
             .await
@@ -1147,11 +1196,11 @@ mod c5e_boundary_tests {
         assert!(!ACTIVE_TICKETS.contains_key(&restricted_id));
 
         let mut req = request(80, "uid-mpa", RESTRICTED, A);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert!(
             matches!(&result.decision, PolicyDecision::Approved(t) if t.ticket_id == restricted_id)
         );
-        let ticket = reply(&req, &mut result, true, true).await.unwrap();
+        let ticket = reply(&req, &mut result, policy_snapshot().epoch, true, true).await.unwrap();
         assert_eq!(ticket.uid, A);
         assert!(!app_state()
             .lock()
@@ -1161,9 +1210,9 @@ mod c5e_boundary_tests {
             .contains_key(&restricted_id));
 
         let mut req = request(9, "mpa", LIVE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert!(matches!(&result.decision, PolicyDecision::Approved(t) if t.uid == A));
-        let ticket = reply(&req, &mut result, true, true).await.unwrap();
+        let ticket = reply(&req, &mut result, policy_snapshot().epoch, true, true).await.unwrap();
         assert_eq!(ticket.ticket_id, ticket_id);
         assert_eq!(ticket.uid, B);
         assert_eq!(
@@ -1184,9 +1233,9 @@ mod c5e_boundary_tests {
 
         // Without a further approval, another Slow Path request is denied.
         let mut req = request(90, "mpa", LIVE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::NeedApproval);
-        reply(&req, &mut result, false, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, false, false).await;
         assert!(app_state().lock().await.slow.pending_requests.is_empty());
 
         // E10: split the real evaluation/dispatch stages deterministically.
@@ -1211,7 +1260,7 @@ mod c5e_boundary_tests {
         assert!(
             matches!(&result.decision, PolicyDecision::Approved(t) if t.ticket_id == late_ticket)
         );
-        reply(&req, &mut result, true, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, true, false).await;
         assert!(!app_state()
             .lock()
             .await
@@ -1231,12 +1280,12 @@ mod c5e_boundary_tests {
         // C2c: keep a real evaluated ALLOW, then change the snapshot.
         // Metadata construction must not relabel the payload or send DENY.
         let mut req = request(102, "allow", LIVE, B);
-        let mut result = process_policy_decision(&mut req).await;
+        let mut result = evaluate_live_request(&mut req).await;
         assert_eq!(result.decision, PolicyDecision::Allow);
         let old_epoch = result.current_epoch;
         let rejected_id = result.ticket.as_ref().unwrap().ticket_id.clone();
         crate::bundle::advance_epoch(old_epoch).unwrap();
-        reply(&req, &mut result, true, false).await;
+        reply(&req, &mut result, policy_snapshot().epoch, true, false).await;
         assert!(!ACTIVE_TICKETS.contains_key(&rejected_id));
 
         // E12: local evidence survives logout; actual kernel reuse is a VM test.
@@ -1293,7 +1342,7 @@ mod c2b_reply_cache_tests {
     async fn not_managed_transition_rejects_cache_not_approval() {
         let req = request();
         let mut result = build_not_managed_result(&req, EPOCH);
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         let _transition = writer.begin_ticket_transition().unwrap();
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert_only_approve(&mut rx, &req);
@@ -1305,21 +1354,46 @@ mod c2b_reply_cache_tests {
         let mut result = build_not_managed_result(&req, EPOCH);
         // Deprecated SESSION_BOUND flag is rejected by the real wire gate.
         result.ticket.as_mut().unwrap().flags = 1 << 5;
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert_only_approve(&mut rx, &req);
     }
 
     #[tokio::test]
-    async fn mpa_transition_failure_does_not_publish_metadata() {
+    async fn mpa_transition_denies_grant_and_does_not_publish_metadata() {
         let req = request();
         let id = "T-999999991";
         let mut result = mpa_result(&req, id);
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         let _transition = writer.begin_ticket_transition().unwrap();
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
-        assert_only_approve(&mut rx, &req);
+        assert_eq!(result.decision, PolicyDecision::Deny);
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == req.id));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         assert!(!ACTIVE_TICKETS.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn c3e_jit_approval_from_previous_generation_denied_even_without_cache() {
+        let req = request();
+        let id = "T-999999983";
+        // Both a single switch and an AUDIT/ENFORCE round trip invalidate
+        // the locally held approval, even though its source matches evaluation.
+        for current in [EPOCH + 1, EPOCH + 2] {
+            for with_cache in [false, true] {
+                let mut result = mpa_result(&req, id);
+                if !with_cache {
+                    result.ticket = None;
+                }
+                let (writer, mut rx) = ticket_transition_test_writer(current);
+                assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+                assert_eq!(result.decision, PolicyDecision::Deny);
+                assert!(result.ticket.is_none());
+                assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == req.id));
+                assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                assert!(!ACTIVE_TICKETS.contains_key(id));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1327,7 +1401,7 @@ mod c2b_reply_cache_tests {
         let req = request();
         let id = "T-999999992";
         let mut result = mpa_result(&req, id);
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(),
             NetlinkSendRequest::Approve(i, epoch) if i == req.id && epoch == EPOCH));
@@ -1344,7 +1418,7 @@ mod c2b_reply_cache_tests {
         let req = request();
         let id = "T-999999993";
         let mut result = mpa_result(&req, id);
-        let (writer, rx) = ticket_transition_test_writer();
+        let (writer, rx) = ticket_transition_test_writer(EPOCH);
         drop(rx);
         assert!(reply_to_kernel(&writer, &req, &mut result).await.is_err());
         assert!(!ACTIVE_TICKETS.contains_key(id));
@@ -1354,7 +1428,7 @@ mod c2b_reply_cache_tests {
     async fn closed_receiver_after_approve_is_only_cache_failure() {
         let req = request();
         let mut result = build_not_managed_result(&req, EPOCH);
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         // Leave exactly one slot for APPROVE. TICKET_ADD must wait for space.
         let capacity = writer.tx.capacity();
         for _ in 1..capacity {
@@ -1380,7 +1454,7 @@ mod c2b_reply_cache_tests {
         for epoch in [0, EPOCH - 1, EPOCH + 1] {
             let mut result = build_not_managed_result(&req, EPOCH);
             result.ticket.as_mut().unwrap().epoch = epoch;
-            let (writer, mut rx) = ticket_transition_test_writer();
+            let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
             assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
             assert_only_approve(&mut rx, &req);
         }
@@ -1398,7 +1472,7 @@ mod c2b_reply_cache_tests {
                 if !with_cache {
                     result.ticket = None;
                 }
-                let (writer, mut rx) = ticket_transition_test_writer();
+                let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
                 assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
                 assert_eq!(result.decision, PolicyDecision::Deny);
                 assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(id) if id == req.id));
@@ -1414,7 +1488,7 @@ mod c2b_reply_cache_tests {
         let id = "T-999999995";
         let mut result = mpa_result(&req, id);
         result.ticket.as_mut().unwrap().uses_left = 0;
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert_only_approve(&mut rx, &req);
         assert!(!ACTIVE_TICKETS.contains_key(id));
@@ -1427,7 +1501,7 @@ mod c2b_reply_cache_tests {
         result.decision = PolicyDecision::Allow;
         result.ticket.as_mut().unwrap().ticket_id = "T-999999996".into();
         // No rule ID: metadata construction returns None without a snapshot.
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert_only_approve(&mut rx, &req);
         assert!(!ACTIVE_TICKETS.contains_key("T-999999996"));
@@ -1436,7 +1510,7 @@ mod c2b_reply_cache_tests {
     #[tokio::test]
     async fn c2c_wire_enqueue_rejects_zero_epoch_or_uses() {
         let req = request();
-        let (writer, mut rx) = ticket_transition_test_writer();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         for (epoch, uses) in [(0, 1), (EPOCH, 0)] {
             let mut payload = build_not_managed_result(&req, epoch).ticket.unwrap();
             payload.uses_left = uses;
