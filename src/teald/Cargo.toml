@@ -35,6 +35,8 @@ teal_common = { path = "../teal_common" }
 teal-notify-protocol = { path = "../teal-notify-protocol" }
 
 [features]
+# Lab-only deterministic C3f delayed-AUDIT integration test.
+c3f-test-hold = []
 ai-worker-smoke = []
 ai-notify-smoke = []
 [[bin]]

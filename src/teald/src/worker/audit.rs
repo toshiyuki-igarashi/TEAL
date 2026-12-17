@@ -178,6 +178,10 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
     // Even a stale observation may describe an actual write/unlink/rename.
     // Preserve conservative hash-cache invalidation, not authorization.
     invalidate_hash_cache_for_request(&req);
+    #[cfg(feature = "c3f-test-hold")]
+    if !super::c3f_test_hook::hold_before_evaluation(&req, &nl_tx).await {
+        return; // Test timeout: discard only the selected observation.
+    }
     // Use the SAME immutable snapshot for the admission check and evaluation.
     // A second snapshot lookup here could relabel an old observation.
     let current = policy_snapshot();

@@ -2894,6 +2894,9 @@ async fn execute_mode_switch(
                 ktime_prefix(), e
             );
         }
+        // Notify the lab-only hook after verified READY, gate release and preload.
+        #[cfg(feature = "c3f-test-hold")]
+        super::c3f_test_hook::start_completed(new_epoch);
     }
     Ok(MgmtOutcome { epoch: new_epoch })
 }

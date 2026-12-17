@@ -6,4 +6,6 @@
  */
 pub mod admin;
 pub mod audit;
+#[cfg(feature = "c3f-test-hold")]
+mod c3f_test_hook;
 pub mod decision;
