@@ -27,7 +27,7 @@ use crate::bundle::policy_snapshot;
 use crate::common::find_rule;
 use crate::netlink::TealReq;
 use crate::state::app_state;
-use crate::ticket::{is_ticketable, ticket_from_entry};
+use crate::ticket::{audit_metadata_from_entry, is_ticketable};
 
 // ==============================================================
 // 1. ロックフリーなチケットIDジェネレーター（アトミック操作）
@@ -42,7 +42,7 @@ pub fn next_audit_ticket_id() -> String {
 }
 
 // ==============================================================
-// 2. 全体ロックから完全に分離された、特急レーン専用のチケット台帳
+// 2. 監査専用のTicket相関台帳（認可には使用しない）
 // ==============================================================
 pub type TicketAuditKey = (u32, String);
 
@@ -50,7 +50,7 @@ pub fn ticket_audit_key(epoch: u32, ticket_id: &str) -> TicketAuditKey {
     (epoch, ticket_id.to_owned())
 }
 
-pub static ACTIVE_TICKETS: Lazy<DashMap<TicketAuditKey, ApprovedTicket>> =
+pub static ACTIVE_TICKETS: Lazy<DashMap<TicketAuditKey, TicketAuditMetadata>> =
     Lazy::new(DashMap::new);
 
 // Preserve the earlier regression assertions that check absence across ALL
@@ -750,7 +750,47 @@ pub struct ApprovedTicket {
     pub max_uses: u32,
 }
 
-impl ApprovedTicket {
+/// Read-only correlation context for kernel Ticket INFO. This is not an
+/// authorization grant and cannot be placed in FastState::approved.
+/// UID and Rule ID describe issuance; INFO remains the source of event UID,
+/// epoch, timestamp, use count and object identity. No expiry/use budget or
+/// program/source inode binding for authorization is copied here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TicketAuditMetadata {
+    pub ticket_id: String,
+    pub epoch: u32,
+    pub rule_id: String,
+    pub uid: u32,
+    pub origin_program: String,
+    pub origin_program_sha256: Option<String>,
+    pub origin_script: Option<String>,
+    pub origin_applet: Option<String>,
+    pub object: String,
+    pub new_object: Option<String>,
+    pub new_object_id: Option<EntityId>,
+    pub op_mask: u32,
+}
+
+impl From<&ApprovedTicket> for TicketAuditMetadata {
+    fn from(ticket: &ApprovedTicket) -> Self {
+        Self {
+            ticket_id: ticket.ticket_id.clone(),
+            epoch: ticket.epoch,
+            rule_id: ticket.rule_id.clone(),
+            uid: ticket.uid,
+            origin_program: ticket.origin_program.clone(),
+            origin_program_sha256: ticket.origin_program_sha256.clone(),
+            origin_script: ticket.origin_script.clone(),
+            origin_applet: ticket.origin_applet.clone(),
+            object: ticket.object.clone(),
+            new_object: ticket.new_object.clone(),
+            new_object_id: ticket.new_object_id,
+            op_mask: ticket.op_mask,
+        }
+    }
+}
+
+impl TicketAuditMetadata {
     pub fn from_result_with_req(
         result: &PolicyResult,
         ticket: &TicketPayload,
@@ -768,7 +808,8 @@ impl ApprovedTicket {
             return None;
         }
 
-        // find_rule が成功すればメタデータを使い、失敗しても req の事実情報でフォールバック
+        // Preserve C4b path-selection semantics for now; C4c2 will use
+        // concrete REQ paths instead of policy matcher expressions.
         let (
             epoch,
             rule_id,
@@ -777,8 +818,6 @@ impl ApprovedTicket {
             object,
             new_object,
             origin_applet,
-            ttl_sec,
-            max_uses,
         ) = (
             rule_epoch,
             rule.id.clone(),
@@ -806,11 +845,9 @@ impl ApprovedTicket {
                 .origin_applet
                 .clone()
                 .or_else(|| req.raw_applet.clone()),
-            rule.pre_approval.ttl_sec,
-            rule.max_uses,
         );
 
-        Some(ApprovedTicket {
+        Some(Self {
             ticket_id: ticket.ticket_id.clone(),
             epoch,
             rule_id,
@@ -819,15 +856,8 @@ impl ApprovedTicket {
             object,
             new_object,
             uid: ticket.uid,
-            origin_program_id: EntityId::new((ticket.prog_dev, ticket.prog_ino)),
             origin_program_sha256: req.prog_sha256.clone(),
-            origin_script_id: if ticket.script_dev != 0 || ticket.script_ino != 0 {
-                Some(EntityId::new((ticket.script_dev, ticket.script_ino)))
-            } else {
-                None
-            },
             origin_applet,
-            object_id: EntityId::new((ticket.target_dev, ticket.target_ino)),
             new_object_id: if ticket.new_target_dev != 0 || ticket.new_target_ino != 0 {
                 Some(EntityId::new((
                     ticket.new_target_dev,
@@ -837,11 +867,11 @@ impl ApprovedTicket {
                 None
             },
             op_mask: ticket.op,
-            ttl_sec,
-            max_uses,
         })
     }
+}
 
+impl ApprovedTicket {
     pub fn from_draft(draft: &PreApprovalDraft) -> Option<Self> {
         if draft.epoch == 0 {
             return None;
@@ -1154,7 +1184,7 @@ impl PendingEntry {
         &self,
         rule: &CompiledRule,
         epoch: u32,
-    ) -> Result<Option<(TicketPayload, ApprovedTicket)>, String> {
+    ) -> Result<Option<(TicketPayload, TicketAuditMetadata)>, String> {
         let (current_epoch, has_draft) = {
             let state = app_state().lock().await;
             (policy_snapshot().epoch, state.fast.has_draft_for_rule(&rule.id))
@@ -1168,7 +1198,7 @@ impl PendingEntry {
         epoch: u32,
         current_epoch: u32,
         has_draft: bool,
-    ) -> Result<Option<(TicketPayload, ApprovedTicket)>, String> {
+    ) -> Result<Option<(TicketPayload, TicketAuditMetadata)>, String> {
         if epoch == 0 || self.policy_epoch != epoch || epoch != current_epoch {
             return Err(format!(
                 "Policy epoch mismatch: entry={}, rule={}, current={}",
@@ -1194,7 +1224,7 @@ impl PendingEntry {
                     rule.id
                 ));
             }
-            let ticket = ticket_from_entry(rule, self);
+            let metadata = audit_metadata_from_entry(rule, self);
 
             // スクリプトパスが無い場合は dev/ino を 0 にする
             let (script_dev, script_ino) = if self.subject.script_path.is_some() {
@@ -1236,12 +1266,12 @@ impl PendingEntry {
                 expires_in_sec: rule.pre_approval.ttl_sec,
                 flags: rule.ticket_profile.flags,
                 uses_left: rule.max_uses,
-                ticket_id: ticket.ticket_id.clone(),
+                ticket_id: metadata.ticket_id.clone(),
                 epoch: self.policy_epoch,
                 audit_flags: rule.audit_level.to_u32(),
             };
 
-            Ok(Some((payload, ticket)))
+            Ok(Some((payload, metadata)))
         } else {
             Ok(None)
         }
@@ -1577,7 +1607,6 @@ pub enum InternalEvent {
 
     DraftDenied {
         draft: PreApprovalDraft,
-        ticket: ApprovedTicket,
         denier_uid: u32,
     },
     EntryDenied {
@@ -1680,5 +1709,52 @@ mod pending_login_identity_tests {
         let pending = PendingEntry::from_base_req(&req, 7);
         assert_eq!(pending.subject.audit_session_id, Some(u32::MAX));
         assert_eq!(pending.subject.loginuid, Some(u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod c4c1_audit_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn c4c1_approved_ticket_projects_independent_audit_metadata() {
+        let mut approved = ApprovedTicket {
+            ticket_id: "T-000000042".into(),
+            epoch: 15,
+            rule_id: "rename-rule".into(),
+            uid: 1001,
+            origin_program: "/usr/bin/mv".into(),
+            origin_program_sha256: Some("hash".into()),
+            origin_script: Some("/tmp/script".into()),
+            origin_applet: Some("mv".into()),
+            object: "/tmp/from".into(),
+            new_object: Some("/tmp/to".into()),
+            origin_program_id: EntityId::new((1, 2)),
+            origin_script_id: Some(EntityId::new((3, 4))),
+            object_id: EntityId::new((5, 6)),
+            new_object_id: Some(EntityId::new((7, 8))),
+            op_mask: 32,
+            ttl_sec: 120,
+            max_uses: 100,
+        };
+        let metadata = TicketAuditMetadata::from(&approved);
+        assert_eq!(metadata, TicketAuditMetadata {
+            ticket_id: "T-000000042".into(),
+            epoch: 15,
+            rule_id: "rename-rule".into(),
+            uid: 1001,
+            origin_program: "/usr/bin/mv".into(),
+            origin_program_sha256: Some("hash".into()),
+            origin_script: Some("/tmp/script".into()),
+            origin_applet: Some("mv".into()),
+            object: "/tmp/from".into(),
+            new_object: Some("/tmp/to".into()),
+            new_object_id: Some(EntityId::new((7, 8))),
+            op_mask: 32,
+        });
+        approved.object = "/changed".into();
+        assert_eq!(metadata.object, "/tmp/from");
+        assert_eq!(approved.ttl_sec, 120);
+        assert_eq!(approved.max_uses, 100);
     }
 }

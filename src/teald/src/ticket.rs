@@ -33,7 +33,7 @@ use crate::bundle::policy_snapshot;
 use crate::netlink::NlWriter;
 use crate::types::next_audit_ticket_id;
 use crate::types::TicketPayload;
-use crate::types::{ApprovedTicket, EntityId, MpaState, PendingEntry, PreApprovalDraft};
+use crate::types::{EntityId, MpaState, PendingEntry, PreApprovalDraft, TicketAuditMetadata};
 
 // ==================================
 //  Ticketable 判定と Draft 生成
@@ -150,19 +150,8 @@ pub async fn draft_from_rule(
     })
 }
 
-/// PendingEntry を起点に Draft を作る。
-pub fn ticket_from_entry(rule: &CompiledRule, entry: &PendingEntry) -> ApprovedTicket {
-    let op_mask = rule.action_match.to_u32();
-
-    let origin_program = entry.subject.program_path.clone();
-    let object = entry.object.path.clone();
-    let new_object = entry.object.new_path.clone(); // ★追加
-
-    // 既存のID構築
-    let origin_program_id = EntityId::new((entry.subject.prog_dev, entry.subject.prog_ino));
-    let object_id = EntityId::new((entry.object.device_id, entry.object.inode));
-
-    // 移動先IDの構築 (両方の値が存在する場合のみ EntityId を生成)
+/// Capture correlation metadata for a cache prepared from an approved REQ.
+pub fn audit_metadata_from_entry(rule: &CompiledRule, entry: &PendingEntry) -> TicketAuditMetadata {
     let new_object_id =
         if let (Some(dev), Some(ino)) = (entry.object.new_device_id, entry.object.new_inode) {
             Some(EntityId::new((dev, ino)))
@@ -170,37 +159,19 @@ pub fn ticket_from_entry(rule: &CompiledRule, entry: &PendingEntry) -> ApprovedT
             None
         };
 
-    let origin_script_id = if entry.subject.script_path.is_some() {
-        Some(EntityId::new((
-            entry.subject.script_dev,
-            entry.subject.script_ino,
-        )))
-    } else {
-        None
-    };
-
-    let draft_id = next_audit_ticket_id();
-
-    ApprovedTicket {
-        ticket_id: draft_id,
+    TicketAuditMetadata {
+        ticket_id: next_audit_ticket_id(),
         epoch: entry.policy_epoch,
         rule_id: rule.id.clone(),
-        origin_program,
+        origin_program: entry.subject.program_path.clone(),
         origin_program_sha256: None,
         origin_script: entry.subject.script_path.clone(),
-        object,
-        new_object,
-
+        object: entry.object.path.clone(),
+        new_object: entry.object.new_path.clone(),
         uid: entry.subject.uid,
-        origin_program_id,
-        origin_script_id,
         origin_applet: rule.subject.origin_applet.clone(),
-        object_id,
         new_object_id,
-        op_mask,
-
-        ttl_sec: rule.pre_approval.ttl_sec,
-        max_uses: rule.max_uses,
+        op_mask: rule.action_match.to_u32(),
     }
 }
 

@@ -688,7 +688,7 @@ impl NlWriter {
 
     /// Insertion before transition start is covered by the subsequent clear;
     /// insertion during/after the transition cannot revive old metadata.
-    pub(crate) fn publish_active_ticket(&self, metadata: crate::types::ApprovedTicket) -> bool {
+    pub(crate) fn publish_active_ticket(&self, metadata: crate::types::TicketAuditMetadata) -> bool {
         self.with_current_ticket_epoch(metadata.epoch, || {
             crate::types::ACTIVE_TICKETS.insert(
                 crate::types::ticket_audit_key(metadata.epoch, &metadata.ticket_id), metadata);
@@ -3698,7 +3698,7 @@ mod management_login_ticket_transition_tests {
 #[cfg(test)]
 mod c3e_approval_transition_tests {
     use super::*;
-    use crate::types::{ApprovedTicket, ACTIVE_TICKETS};
+    use crate::types::{TicketAuditMetadata, ACTIVE_TICKETS};
     use std::future::{poll_fn, Future};
     use std::task::Poll;
 
@@ -3774,8 +3774,8 @@ mod c3e_approval_transition_tests {
     fn c3e_old_metadata_cannot_be_republished_during_or_after_switch() {
         let (writer, _rx) = ticket_transition_test_writer(OLD);
         let id = "T-999999982";
-        let old = ApprovedTicket {
-            ticket_id: id.into(), epoch: OLD, ..ApprovedTicket::default()
+        let old = TicketAuditMetadata {
+            ticket_id: id.into(), epoch: OLD, ..TicketAuditMetadata::default()
         };
         assert!(writer.publish_active_ticket(old.clone()));
         let guard = writer.begin_ticket_transition().unwrap();
@@ -3783,11 +3783,11 @@ mod c3e_approval_transition_tests {
         ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(OLD, id));
         assert!(!writer.publish_active_ticket(old.clone()));
         writer.test_epoch.as_ref().unwrap().store(NEW, Ordering::Release);
-        assert!(!writer.publish_active_ticket(ApprovedTicket { epoch: NEW, ..old.clone() }));
+        assert!(!writer.publish_active_ticket(TicketAuditMetadata { epoch: NEW, ..old.clone() }));
         drop(guard);
         assert!(!writer.publish_active_ticket(old.clone()));
         assert!(!crate::types::active_ticket_metadata_contains_id(id));
-        assert!(writer.publish_active_ticket(ApprovedTicket { epoch: NEW, ..old }));
+        assert!(writer.publish_active_ticket(TicketAuditMetadata { epoch: NEW, ..old }));
         assert_eq!(ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(NEW, id)).unwrap().1.epoch, NEW);
     }
 

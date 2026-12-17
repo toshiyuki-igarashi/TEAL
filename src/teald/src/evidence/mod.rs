@@ -40,7 +40,7 @@ use crate::ai::AiRuntime;
 use crate::types::{to_kernel_dev, EntityId};
 use crate::types::{
     ApprovedTicket, KernelEventLog, MgmtCtlKind, MgmtPendingCtl, PendingEntry, PreApprovalDraft,
-    Request,
+    Request, TicketAuditMetadata,
 };
 
 // グローバルなシングルトンインスタンス
@@ -225,7 +225,7 @@ impl EvidenceManager {
     pub async fn log_fast_path_static(
         log_type: LogType,
         event_log: &KernelEventLog,
-        ticket: &ApprovedTicket,
+        ticket: &TicketAuditMetadata,
     ) -> anyhow::Result<()> {
         // グローバルインスタンス経由で送信
         Self::instance()
@@ -239,7 +239,7 @@ impl EvidenceManager {
         &self,
         log_type: LogType,
         event_log: &KernelEventLog,
-        ticket: &ApprovedTicket,
+        ticket: &TicketAuditMetadata,
     ) -> anyhow::Result<()> {
         let entry = Self::fast_path_entry(log_type, event_log, ticket)?;
         self.send_entry(entry).await;
@@ -249,7 +249,7 @@ impl EvidenceManager {
     fn fast_path_entry(
         log_type: LogType,
         event_log: &KernelEventLog,
-        ticket: &ApprovedTicket,
+        ticket: &TicketAuditMetadata,
     ) -> anyhow::Result<AuditLogEntry> {
         anyhow::ensure!(
             event_log.epoch != 0 && ticket.epoch == event_log.epoch &&
@@ -509,6 +509,59 @@ impl EvidenceManager {
 
         // 4. チャネルに送信 (バッファがいっぱいの場合は待つ or エラーにする)
         self.send_entry(entry).await;
+    }
+
+    /// A rejected draft is an administrative decision, not an installed
+    /// ticket. Never correlate it with the Fast Path observation store.
+    pub async fn log_draft_denied_static(draft: &PreApprovalDraft) {
+        Self::instance().send_entry(Self::draft_denied_entry(draft)).await;
+    }
+
+    fn draft_denied_entry(draft: &PreApprovalDraft) -> AuditLogEntry {
+        AuditLogEntry {
+            ver: "1.5".to_string(),
+            id: draft.audit_id.clone(),
+            log_type: LogType::InteractiveDecision,
+            ts: Utc::now(),
+            host: get_hostname(),
+            epoch: draft.epoch,
+            transaction_id: None,
+            syscall_context: SyscallContext {
+                uid: draft.uid,
+                user: uid_to_name(draft.uid).unwrap_or_else(|_| "".to_string()),
+                pid: 0,
+                action: u32_to_str(draft.op_mask),
+                subject: SubjectInfo {
+                    // The draft stores identity, not concrete REQ paths.
+                    path: "-".to_string(),
+                    hash: "HASH_NOT_CALCULATED".to_string(),
+                    applet: draft.origin_applet.clone(),
+                    script_path: None,
+                    args: None,
+                    session_tty: None,
+                },
+                object: ObjectInfo {
+                    kind: u32_to_str(draft.op_mask),
+                    path: "-".to_string(),
+                    inode: draft.object_id.ino,
+                    device_id: draft.object_id.dev,
+                    new_path: None,
+                    new_inode: draft.new_object_id.map(|e| e.ino),
+                    new_device_id: draft.new_object_id.map(|e| e.dev),
+                },
+            },
+            environment_context: None,
+            auth_info: AuthInfo::SlowPath {
+                policy_eval: PolicyEvalResult {
+                    rule_id: draft.rule_id.clone(),
+                    matched_file: "unknown".to_string(),
+                    mpa_level_required: draft.mpa_state.threshold,
+                    decision: Effect::Deny,
+                    issued_ticket: None,
+                },
+                mpa_proof: draft.mpa_state.clone(),
+            },
+        }
     }
 
     /// 便利関数: static アクセス (ライフサイクル管理コマンド用)
@@ -1076,10 +1129,10 @@ mod c4b_fast_path_evidence_tests {
 
     #[test]
     fn c4b_fast_path_log_uses_kernel_epoch_and_time_not_processing_time() {
-        let ticket = ApprovedTicket {
+        let ticket = TicketAuditMetadata {
             ticket_id: "T-000000042".into(), epoch: 15,
             origin_program: "/usr/bin/cat".into(), object: "/tmp/test".into(),
-            ..ApprovedTicket::default()
+            ..TicketAuditMetadata::default()
         };
         let mut info = KernelEventLog {
             ticket_id: 42, epoch: 15, event_time_ns: 1_765_000_000_123_456_789,
@@ -1097,5 +1150,88 @@ mod c4b_fast_path_evidence_tests {
         info.epoch = 15;
         info.ticket_id = 43;
         assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &ticket).is_err());
+    }
+}
+
+#[cfg(test)]
+mod c4c1_audit_metadata_tests {
+    use super::*;
+    use crate::types::MpaState;
+    use teal_policy_engine::types::Action;
+
+    #[test]
+    fn c4c1_fast_path_metadata_preserves_evidence_and_wire_precedence() {
+        let metadata = TicketAuditMetadata {
+            ticket_id: "T-000000042".into(),
+            epoch: 15,
+            uid: 1001,
+            origin_program: "/usr/bin/mv".into(),
+            origin_program_sha256: Some("hash".into()),
+            origin_applet: Some("mv".into()),
+            object: "/tmp/from".into(),
+            new_object: Some("/tmp/to".into()),
+            new_object_id: Some(EntityId::new((7, 8))),
+            op_mask: Action::FileRename.to_mask(),
+            ..Default::default()
+        };
+        let mut info = KernelEventLog {
+            ticket_id: 42, epoch: 15, event_time_ns: 1_765_000_000_123_456_789,
+            uid: 1002, uses_left: 2, obj_dev: 10, obj_ino: 123,
+            new_obj_dev: Some(99), new_obj_ino: Some(100),
+        };
+        let entry = EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &metadata).unwrap();
+        assert_eq!(entry.syscall_context.uid, 1002);
+        assert_eq!(entry.syscall_context.subject.path, "/usr/bin/mv");
+        assert_eq!(entry.syscall_context.subject.hash, "hash");
+        let object = &entry.syscall_context.object;
+        assert_eq!(object.kind, "RENAME");
+        assert_eq!(object.path, "/tmp/from");
+        assert_eq!(object.device_id, 10);
+        assert_eq!(object.inode, 123);
+        assert_eq!(object.new_path.as_deref(), Some("/tmp/to"));
+        assert_eq!(object.new_device_id, Some(99));
+        assert_eq!(object.new_inode, Some(100));
+        let AuthInfo::FastPath { ticket_context } = entry.auth_info else { panic!("expected Fast Path") };
+        assert_eq!(ticket_context.ticket_id, metadata.ticket_id);
+        assert_eq!(ticket_context.uses_left, 2);
+        info.new_obj_dev = None;
+        info.new_obj_ino = None;
+        let terminal = EvidenceManager::fast_path_entry(LogType::TicketExpired, &info, &metadata).unwrap();
+        assert_eq!(terminal.syscall_context.object.new_device_id, Some(7));
+        assert_eq!(terminal.syscall_context.object.new_inode, Some(8));
+    }
+
+    #[test]
+    fn c4c1_denied_draft_keeps_identity_without_issued_ticket() {
+        let draft = PreApprovalDraft {
+            draft_id: "T-000000043".into(),
+            audit_id: "draft-audit".into(),
+            epoch: 15,
+            rule_id: "rename-rule".into(),
+            uid: 1001,
+            origin_program_id: EntityId::new((1, 2)),
+            origin_script_id: None,
+            origin_applet: Some("mv".into()),
+            object_id: EntityId::new((5, 6)),
+            new_object_id: Some(EntityId::new((7, 8))),
+            op_mask: Action::FileRename.to_mask(),
+            mpa_state: MpaState { threshold: 1, ..Default::default() },
+            ttl_sec: 120,
+            max_uses: 100,
+        };
+        let entry = EvidenceManager::draft_denied_entry(&draft);
+        assert_eq!(entry.id, draft.audit_id);
+        assert_eq!(entry.epoch, 15);
+        assert_eq!(entry.syscall_context.uid, 1001);
+        assert_eq!(entry.syscall_context.action, "RENAME");
+        assert_eq!(entry.syscall_context.object.path, "-");
+        assert_eq!(entry.syscall_context.object.device_id, 5);
+        assert_eq!(entry.syscall_context.object.inode, 6);
+        assert_eq!(entry.syscall_context.object.new_inode, Some(8));
+        let AuthInfo::SlowPath { policy_eval, mpa_proof } = entry.auth_info else { panic!("expected Slow Path") };
+        assert_eq!(policy_eval.rule_id, draft.rule_id);
+        assert_eq!(policy_eval.decision, Effect::Deny);
+        assert!(policy_eval.issued_ticket.is_none());
+        assert_eq!(mpa_proof.threshold, 1);
     }
 }

@@ -36,7 +36,7 @@ use crate::ticket::{draft_from_rule, is_ticketable, preload_silent_directory_tic
 use crate::types::{is_enforce, set_daemon_mode, DaemonMode, ACTIVE_TICKETS};
 use crate::types::{
     AppState, ApprovedTicket, InternalEvent, MgmtCtlKind, MgmtPendingCtl, MpaState, PendingEntry,
-    SignedCmdArgs, TicketPayload,
+    SignedCmdArgs, TicketAuditMetadata, TicketPayload,
 };
 
 use teal_policy_engine::ir::CompiledBundle;
@@ -2149,7 +2149,7 @@ async fn queue_prepared_entry_cache(
     writer: &NlWriter,
     entry: &PendingEntry,
     payload: TicketPayload,
-    metadata: ApprovedTicket,
+    metadata: TicketAuditMetadata,
 ) -> Result<bool, String> {
     if !payload.is_cacheable_for_epoch(entry.policy_epoch)
         || metadata.epoch != entry.policy_epoch
@@ -2421,15 +2421,12 @@ fn deny_draft_locked(
         .drafts
         .remove(id)
         .expect("draft checked under lock");
-    let ticket = ACTIVE_TICKETS
-        .remove(&crate::types::ticket_audit_key(draft.epoch, id))
-        .map(|(_, ticket)| ticket)
-        .unwrap_or_default();
+    // A denied draft was never installed as a kernel ticket. Do not read or
+    // remove correlation metadata here; only the draft is the denial evidence.
     (
         "DENIED\n".into(),
         Some(InternalEvent::DraftDenied {
             draft,
-            ticket,
             denier_uid: uid,
         }),
     )
@@ -4172,7 +4169,7 @@ mod management_login_state_invariance_tests {
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
-    fn c2d_cache_fixture() -> (PendingEntry, TicketPayload, ApprovedTicket) {
+    fn c2d_cache_fixture() -> (PendingEntry, TicketPayload, TicketAuditMetadata) {
         let mut entry = state().slow.pending_requests.remove(&ENTRY).unwrap();
         // Keep the original requester's attestation, not the final approver's.
         entry.subject.verified_loginuid_at_request = Some(UID);
@@ -4184,9 +4181,9 @@ mod management_login_state_invariance_tests {
             expires_in_sec: 60, flags: 0, uses_left: 1,
             ticket_id: ticket_id.clone(), epoch: entry.policy_epoch, audit_flags: 0,
         };
-        let metadata = ApprovedTicket {
+        let metadata = TicketAuditMetadata {
             ticket_id, epoch: entry.policy_epoch,
-            rule_id: entry.rule_id.clone().unwrap(), ..ApprovedTicket::default()
+            rule_id: entry.rule_id.clone().unwrap(), ..TicketAuditMetadata::default()
         };
         (entry, payload, metadata)
     }

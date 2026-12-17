@@ -18,8 +18,8 @@ use crate::netlink::{self, TealInfo, TealNetlinkMessage, TealReq, TicketInfo};
 use crate::state::app_state;
 use crate::types::{is_drain, next_audit_ticket_id, ACTIVE_TICKETS};
 use crate::types::{
-    ApprovedTicket, EntityId, InternalEvent, KernelEventLog, PendingEntry, PolicyDecision, Request,
-    TicketPayload,
+    EntityId, InternalEvent, KernelEventLog, PendingEntry, PolicyDecision, Request,
+    TicketAuditMetadata, TicketPayload,
 };
 use crate::worker::decision::queue_ticket_for_login_context;
 
@@ -125,16 +125,9 @@ pub async fn handle_internal_event(event: InternalEvent) {
         }
         InternalEvent::DraftDenied {
             draft,
-            ticket,
             denier_uid: _,
         } => {
-            EvidenceManager::log_ticket_add_static(
-                LogType::InteractiveDecision,
-                Effect::Deny,
-                &draft,
-                &ticket,
-            )
-            .await;
+            EvidenceManager::log_draft_denied_static(&draft).await;
         }
         InternalEvent::EntryDenied {
             entry,
@@ -247,7 +240,7 @@ pub struct AuditEvalResult {
     pub effect: Effect,
     pub rule: Option<CompiledRule>,
     pub ticket_to_send: Option<TicketPayload>,
-    ticket_metadata: Option<ApprovedTicket>,
+    ticket_metadata: Option<TicketAuditMetadata>,
     pub issued_ticket_id: String,
     pub epoch: u32,
 }
@@ -387,13 +380,7 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
             audit_flags: r.audit_level.to_u32(),
         });
 
-        let origin_script_id = if req.script_dev != 0 || req.script_ino != 0 {
-            Some(EntityId::new((req.script_dev, req.script_ino)))
-        } else {
-            None
-        };
-
-        let approved_ticket = ApprovedTicket {
+        let metadata = TicketAuditMetadata {
             ticket_id: ticket_id.clone(),
             epoch,
             rule_id: r.id.clone(),
@@ -403,21 +390,16 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
             object: req.raw_target.clone(),
             new_object: req.raw_new_target.clone(),
             uid: req.uid,
-            origin_program_id: EntityId::new((req.prog_dev, req.prog_ino)),
-            origin_script_id,
             origin_applet: req.raw_applet.clone(),
-            object_id: EntityId::new((req.target_dev, req.target_ino)),
             new_object_id: if req.new_target_dev != 0 || req.new_target_ino != 0 {
                 Some(EntityId::new((req.new_target_dev, req.new_target_ino)))
             } else {
                 None
             },
             op_mask: r.action_match.to_u32(),
-            ttl_sec: r.pre_approval.ttl_sec,
-            max_uses: r.max_uses,
         };
 
-        ticket_metadata = Some(approved_ticket);
+        ticket_metadata = Some(metadata);
     }
 
     AuditEvalResult {
@@ -512,10 +494,10 @@ pub async fn handle_kernel_info(info: TealInfo) -> Result<()> {
 /// events remove that exact key, not a newer ticket with the same numeric ID.
 /// C4c will retain terminal/retired correlation rather than removing it here.
 fn ticket_info_metadata(
-    store: &dashmap::DashMap<crate::types::TicketAuditKey, ApprovedTicket>,
+    store: &dashmap::DashMap<crate::types::TicketAuditKey, TicketAuditMetadata>,
     info: &TicketInfo,
     expired: bool,
-) -> Option<ApprovedTicket> {
+) -> Option<TicketAuditMetadata> {
     let key = crate::types::ticket_audit_key(info.epoch, &format!("T-{:09}", info.ticket_id));
     if expired || info.uses_left == 0 {
         store.remove(&key).map(|(_, metadata)| metadata)
@@ -913,9 +895,9 @@ mod c4b_ticket_info_generation_tests {
         let store = dashmap::DashMap::new();
         let id = "T-000000042";
         for epoch in [15, 16] {
-            store.insert(crate::types::ticket_audit_key(epoch, id), ApprovedTicket {
+            store.insert(crate::types::ticket_audit_key(epoch, id), TicketAuditMetadata {
                 epoch, ticket_id: id.into(), object: format!("/epoch-{epoch}"),
-                ..ApprovedTicket::default()
+                ..TicketAuditMetadata::default()
             });
         }
         let mut info = TicketInfo { ticket_id: 42, epoch: 15, uses_left: 7, ..Default::default() };

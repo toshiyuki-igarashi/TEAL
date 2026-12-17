@@ -18,9 +18,9 @@ use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::state::app_state;
 use crate::types::{next_audit_ticket_id, to_kernel_dev};
 #[cfg(test)]
-use crate::types::ACTIVE_TICKETS;
+use crate::types::{ApprovedTicket, ACTIVE_TICKETS};
 use crate::types::{
-    ApprovedTicket, EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, TicketPayload,
+    EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, TicketAuditMetadata, TicketPayload,
 };
 
 use teal_policy_engine::eval::evaluate;
@@ -606,12 +606,12 @@ async fn reply_to_kernel(
                     return Ok(false);
                 }
 
-                let approved = ApprovedTicket::from_result_with_req(policy_result, &ticket, req);
+                let metadata = TicketAuditMetadata::from_result_with_req(policy_result, &ticket, req);
 
                 // Missing/stale cache metadata is not a decision error. The
                 // kernel still decides whether the original APPROVE is valid.
                 nl_tx.send_approve(req.id, decision_epoch).await?;
-                let Some(approved) = approved else {
+                let Some(metadata) = metadata else {
                     eprintln!(
                         "{}[WARN] TICKET_ADD skipped (metadata unavailable): req={} epoch={}",
                         ktime_prefix(), req.id, decision_epoch
@@ -620,7 +620,7 @@ async fn reply_to_kernel(
                 };
                 let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
                 if queued {
-                    nl_tx.publish_active_ticket(approved);
+                    nl_tx.publish_active_ticket(metadata);
                 }
                 Ok(queued)
             } else {
@@ -666,7 +666,7 @@ async fn reply_to_kernel(
                 // after the cache request has been queued successfully.
                 let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
                 if queued {
-                    nl_tx.publish_active_ticket((**approved).clone());
+                    nl_tx.publish_active_ticket(TicketAuditMetadata::from(approved.as_ref()));
                 }
                 Ok(queued)
             } else {
