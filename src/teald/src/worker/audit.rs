@@ -589,6 +589,12 @@ fn ticket_info_metadata(
 
 /// Fast Path ticket evidence (including delayed INFO for retired records).
 async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
+    // Hold only genuine, already-received kernel CONSUMED observations. The
+    // normal lookup, retirement and evidence path runs after the lab hook.
+    #[cfg(feature = "c4e-test-hold")]
+    if !expired {
+        super::c4e_test_hook::hold_before_correlation(&info).await;
+    }
     let ticket = ticket_info_metadata(&TICKET_AUDIT_RECORDS, &info, expired);
     if ticket.is_none() {
         crate::types::TICKET_INFO_METADATA_MISSING.fetch_add(1, Ordering::Relaxed);
