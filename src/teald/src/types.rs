@@ -60,6 +60,9 @@ pub(crate) static TICKET_AUDIT_RECORDS: Lazy<TicketAuditStore> = Lazy::new(DashM
 pub(crate) const TICKET_AUDIT_MAX_RECORDS: usize = 65_536;
 pub(crate) const TICKET_AUDIT_GRACE: Duration = Duration::from_secs(120);
 pub(crate) const TICKET_AUDIT_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+// A queue admission that never reached preparation cannot have been sent.
+// Reclaim it even if the TX receiver closed/died after publication.
+pub(crate) const TICKET_AUDIT_QUEUE_TIMEOUT: Duration = Duration::from_secs(300);
 static TICKET_AUDIT_CAPACITY_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn count_ticket_audit_capacity_skip() {
@@ -74,6 +77,8 @@ pub(crate) fn ticket_audit_capacity_skips() -> u64 {
 pub(crate) struct TicketAuditSweepStats {
     pub(crate) retired_evicted: usize,
     pub(crate) expiry_unconfirmed_evicted: usize,
+    pub(crate) not_sent_evicted: usize,
+    pub(crate) queue_timeout_evicted: usize,
 }
 
 /// Best-effort audit retention only; neither authorization revocation nor
@@ -92,17 +97,30 @@ pub(crate) fn sweep_ticket_audit_records(
     store.retain(|_, record| {
         if let Some(retired_at) = record.retired_at {
             if elapsed(retired_at) {
-                stats.retired_evicted += 1;
+                if record.dispatch == TicketAuditDispatch::NotSent {
+                    stats.not_sent_evicted += 1;
+                } else {
+                    stats.retired_evicted += 1;
+                }
                 return false;
             }
             return true;
         }
 
+        // Preparation and this eviction use the same shard lock. If eviction
+        // wins, later TX preparation must fail (missing record); if TX wins,
+        // this branch cannot remove a possibly transmitted ticket.
+        if record.dispatch == TicketAuditDispatch::Queued
+            && now.checked_duration_since(record.queued_at)
+                .is_some_and(|age| age >= TICKET_AUDIT_QUEUE_TIMEOUT)
+        {
+            stats.queue_timeout_evicted += 1;
+            return false;
+        }
+
         // Kernel expiry is strictly now > expires_at (not >=).
-        // No deadline yet (queued/unsent), unlimited or insufficient wall
-        // clock evidence cannot enter the expiry fallback. C4d3 handles
-        // confirmed TX failure separately. Recheck every sweep; a rollback
-        // observed at or before the deadline cancels this grace candidate.
+        // Queued, unlimited or insufficient wall-clock evidence cannot enter
+        // the expiry fallback. Recheck every sweep; rollback cancels grace.
         let expired = matches!((record.wire_expires_at, wall_seconds),
             (Some(expiry), Some(wall)) if expiry != u64::MAX && wall > expiry);
         if !expired {
@@ -852,12 +870,25 @@ pub struct TicketAuditMetadata {
     pub op_mask: u32,
 }
 
+/// TX observation is independent of retirement and authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TicketAuditDispatch {
+    Queued,
+    Prepared,
+    SentUnconfirmed,
+    SendOutcomeUnknown,
+    Observed,
+    NotSent,
+}
+
 /// Audit-only lifecycle state. Retirement does not confer or revoke
 /// authorization; kernel epoch checks and AppState do that independently.
 /// A retired record remains correlatable until a future retention sweep.
 #[derive(Debug)]
 pub(crate) struct TicketAuditRecord {
     pub(crate) metadata: TicketAuditMetadata,
+    pub(crate) dispatch: TicketAuditDispatch,
+    pub(crate) queued_at: Instant,
     /// Exact Unix-second ExpiresAt prepared for the kernel at TX time.
     /// None means no dispatch deadline prepared; Some(u64::MAX) is unlimited.
     /// This is NOT evidence that the socket send or kernel install succeeded.
@@ -871,7 +902,36 @@ pub(crate) struct TicketAuditRecord {
 
 impl TicketAuditRecord {
     pub(crate) fn new(metadata: TicketAuditMetadata) -> Self {
-        Self { metadata, wire_expires_at: None, expiry_observed_at: None, retired_at: None }
+        Self {
+            metadata, dispatch: TicketAuditDispatch::Queued, queued_at: Instant::now(),
+            wire_expires_at: None, expiry_observed_at: None, retired_at: None,
+        }
+    }
+
+    pub(crate) fn mark_not_sent(&mut self, now: Instant) {
+        // Only a definitely unprepared request can be classified as unsent.
+        if self.dispatch == TicketAuditDispatch::Queued {
+            self.dispatch = TicketAuditDispatch::NotSent;
+            self.retire(now);
+        }
+    }
+
+    pub(crate) fn mark_send_result(&mut self, sent: bool) {
+        // INFO may beat the completion of socket.send(). Never downgrade it.
+        if self.dispatch == TicketAuditDispatch::Prepared {
+            self.dispatch = if sent {
+                TicketAuditDispatch::SentUnconfirmed
+            } else {
+                TicketAuditDispatch::SendOutcomeUnknown
+            };
+        }
+    }
+
+    pub(crate) fn observe_info(&mut self, terminal: bool, now: Instant) {
+        self.dispatch = TicketAuditDispatch::Observed;
+        if terminal {
+            self.retire(now);
+        }
     }
 
     pub(crate) fn retire(&mut self, now: std::time::Instant) {
@@ -1860,6 +1920,9 @@ mod c4d2_ticket_audit_sweep_tests {
             ..Default::default()
         });
         record.wire_expires_at = wire;
+        if wire.is_some() {
+            record.dispatch = TicketAuditDispatch::SentUnconfirmed;
+        }
         store.insert(key.clone(), record);
         key
     }

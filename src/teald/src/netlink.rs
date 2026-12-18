@@ -21,12 +21,12 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::types::{
-    count_ticket_audit_capacity_skip, ticket_audit_key, TicketAuditMetadata, TicketAuditRecord,
+    count_ticket_audit_capacity_skip, ticket_audit_key, TicketAuditDispatch, TicketAuditMetadata, TicketAuditRecord,
     TicketAuditStore, TicketPayload, TICKET_AUDIT_MAX_RECORDS, TICKET_AUDIT_RECORDS,
 };
 use teal_policy_engine::util::ktime_prefix;
@@ -1774,30 +1774,18 @@ pub async fn netlink_send_worker_loop(
                 let _ = ack.send(result);
             }
             other => {
-                // Dispatch-time check also covers requests queued before suspension.
-                if let NetlinkSendRequest::TicketAdd(ref ticket) = other {
-                    if ticket_transition.load(Ordering::Acquire) {
-                        eprintln!(
-                            "{}[INFO] dropping TICKET_ADD during epoch transition",
-                            ktime_prefix()
-                        );
-                        continue;
-                    }
-                    if ticket.epoch != crate::bundle::policy_snapshot().epoch {
-                        eprintln!(
-                            "{}[WARN] dropping stale TICKET_ADD epoch={}",
-                            ktime_prefix(),
-                            ticket.epoch
-                        );
-                        continue;
-                    }
-                }
-                let packet = match other {
-                    NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, id, epoch),
-                    NetlinkSendRequest::Deny(id) => build_deny(family_id, id),
-                    NetlinkSendRequest::TicketAdd(ref ticket) => {
-                        prepare_ticket_add_at(
+                let ticket = match &other {
+                    NetlinkSendRequest::TicketAdd(ticket) => Some(ticket),
+                    _ => None,
+                };
+                let packet = match &other {
+                    NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, *id, *epoch),
+                    NetlinkSendRequest::Deny(id) => build_deny(family_id, *id),
+                    NetlinkSendRequest::TicketAdd(ticket) => {
+                        prepare_ticket_for_dispatch(
                             family_id, ticket, &TICKET_AUDIT_RECORDS, SystemTime::now(),
+                            ticket_transition.load(Ordering::Acquire),
+                            crate::bundle::policy_snapshot().epoch,
                         )
                     }
                     NetlinkSendRequest::SyncEpoch(..)
@@ -1817,6 +1805,9 @@ pub async fn netlink_send_worker_loop(
                             sock.send(packet)
                         };
 
+                        if let Some(ticket) = ticket {
+                            record_ticket_send_result(&TICKET_AUDIT_RECORDS, ticket, result.is_ok());
+                        }
                         if let Err(e) = result {
                             eprintln!(
                                 "{}[ERROR] Netlink Dispatch failure: {:?}",
@@ -1831,7 +1822,7 @@ pub async fn netlink_send_worker_loop(
                     }
 
                     Err(e) => {
-                        eprintln!("{}[ERROR] Netlink packet build: {}", ktime_prefix(), e);
+                        eprintln!("{}[ERROR] Netlink packet build/dispatch skipped: {}", ktime_prefix(), e);
                     }
                 }
             }
@@ -2263,6 +2254,40 @@ fn ticket_wire_expiry(now: SystemTime, ttl_sec: u64) -> Result<u64> {
         .context("Finite TICKET_ADD expiry overflow or unlimited sentinel collision")
 }
 
+/// Check queued requests again at dispatch. Any failure before preparation
+/// is known not sent; do not overwrite prior Prepared/Observed records.
+fn prepare_ticket_for_dispatch(
+    family_id: u16,
+    ticket: &TicketPayload,
+    store: &TicketAuditStore,
+    now: SystemTime,
+    transitioning: bool,
+    current_epoch: u32,
+) -> Result<GuardPacket> {
+    let result = (|| {
+        anyhow::ensure!(!transitioning, "dropping TICKET_ADD during epoch transition");
+        anyhow::ensure!(ticket.epoch == current_epoch,
+            "dropping stale TICKET_ADD epoch={}", ticket.epoch);
+        prepare_ticket_add_at(family_id, ticket, store, now)
+    })();
+    if result.is_err() && ticket.ticket_id != "T-000000000" {
+        if let Some(mut record) = store.get_mut(&ticket_audit_key(ticket.epoch, &ticket.ticket_id)) {
+            record.mark_not_sent(Instant::now());
+        }
+    }
+    result
+}
+
+/// A successful socket send is not confirmation of kernel installation.
+/// Even an error is treated conservatively once send() was attempted.
+fn record_ticket_send_result(store: &TicketAuditStore, ticket: &TicketPayload, sent: bool) {
+    if ticket.ticket_id != "T-000000000" {
+        if let Some(mut record) = store.get_mut(&ticket_audit_key(ticket.epoch, &ticket.ticket_id)) {
+            record.mark_send_result(sent);
+        }
+    }
+}
+
 /// Prepare one wire deadline at TX dispatch, NOT at queue publication.
 /// Record the very same value before socket.send can expose the packet to
 /// the kernel and an immediate INFO. No ACK or install success is implied.
@@ -2281,7 +2306,10 @@ fn prepare_ticket_add_at(
             .context("Missing TICKET_ADD audit record at dispatch")?;
         anyhow::ensure!(record.retired_at.is_none(), "TICKET_ADD audit record already retired");
         anyhow::ensure!(record.wire_expires_at.is_none(), "TICKET_ADD deadline already prepared");
+        anyhow::ensure!(record.dispatch == TicketAuditDispatch::Queued,
+            "TICKET_ADD audit record no longer queued");
         record.wire_expires_at = Some(expires_at);
+        record.dispatch = TicketAuditDispatch::Prepared;
     }
     // Release the audit record guard before dispatch. ID 0 remains exempt.
     Ok(packet)
@@ -4254,6 +4282,134 @@ mod c3e_approval_transition_tests {
         }
         assert!(rx.try_recv().is_err());
         assert_eq!(writer.tx.capacity(), 8);
+    }
+
+    #[test]
+    fn c4d3_known_pre_dispatch_failures_retire_only_the_queued_record() {
+        use crate::types::{sweep_ticket_audit_records, TICKET_AUDIT_GRACE};
+        for (transitioning, epoch, flags) in [
+            (true, OLD, 0),
+            (false, NEW, 0),
+            (false, OLD, TEAL_TICKET_FLG_SESSION_BOUND),
+        ] {
+            let store = TicketAuditStore::new();
+            let ticket = TicketPayload { flags, ..payload(OLD) };
+            let k = key(&ticket);
+            let other = TicketPayload { epoch: NEW, ..ticket.clone() };
+            store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+            store.insert(key(&other), TicketAuditRecord::new(metadata(&other)));
+            let now = UNIX_EPOCH + Duration::from_secs(1000);
+            assert!(prepare_ticket_for_dispatch(32, &ticket, &store, now, transitioning, epoch).is_err());
+            let first = {
+                let record = store.get(&k).unwrap();
+                assert_eq!(record.dispatch, TicketAuditDispatch::NotSent);
+                assert_eq!(record.wire_expires_at, None);
+                record.retired_at.unwrap()
+            };
+            assert!(prepare_ticket_for_dispatch(32, &ticket, &store, now, false, OLD).is_err());
+            assert_eq!(store.get(&k).unwrap().retired_at, Some(first));
+            assert_eq!(sweep_ticket_audit_records(&store, first + TICKET_AUDIT_GRACE, None, TICKET_AUDIT_GRACE)
+                .not_sent_evicted, 1);
+            assert!(!store.contains_key(&k));
+            assert!(store.contains_key(&key(&other)));
+        }
+    }
+
+    #[test]
+    fn c4d3_success_and_error_preserve_wire_deadline_without_claiming_install() {
+        for sent in [true, false] {
+            let store = TicketAuditStore::new();
+            let ticket = payload(OLD);
+            let k = key(&ticket);
+            store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+            let now = UNIX_EPOCH + Duration::from_secs(1000);
+            let expiry = packet_expiry(prepare_ticket_for_dispatch(32, &ticket, &store, now, false, OLD).unwrap());
+            assert_eq!(store.get(&k).unwrap().dispatch, TicketAuditDispatch::Prepared);
+            // Failed repeat preparation must not classify a prepared packet as unsent.
+            assert!(prepare_ticket_for_dispatch(32, &ticket, &store, now, false, OLD).is_err());
+            assert_eq!(store.get(&k).unwrap().dispatch, TicketAuditDispatch::Prepared);
+            record_ticket_send_result(&store, &ticket, sent);
+            let record = store.get(&k).unwrap();
+            assert_eq!(record.dispatch, if sent {
+                TicketAuditDispatch::SentUnconfirmed
+            } else {
+                TicketAuditDispatch::SendOutcomeUnknown
+            });
+            assert_eq!(record.wire_expires_at, Some(expiry));
+            assert!(record.retired_at.is_none());
+        }
+    }
+
+    #[test]
+    fn c4d3_early_info_cannot_be_downgraded_by_send_result() {
+        for sent in [true, false] {
+            let store = TicketAuditStore::new();
+            let ticket = payload(OLD);
+            let k = key(&ticket);
+            store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+            let now = UNIX_EPOCH + Duration::from_secs(1000);
+            prepare_ticket_for_dispatch(32, &ticket, &store, now, false, OLD).unwrap();
+            let first = Instant::now();
+            store.get_mut(&k).unwrap().observe_info(true, first);
+            record_ticket_send_result(&store, &ticket, sent);
+            assert!(prepare_ticket_for_dispatch(32, &ticket, &store, now, true, NEW).is_err());
+            let record = store.get(&k).unwrap();
+            assert_eq!(record.dispatch, TicketAuditDispatch::Observed);
+            assert_eq!(record.retired_at, Some(first));
+        }
+    }
+
+    #[test]
+    fn c4d3_queue_timeout_prevents_late_dispatch_but_preserves_prepared_tickets() {
+        use crate::types::{sweep_ticket_audit_records, TICKET_AUDIT_GRACE, TICKET_AUDIT_QUEUE_TIMEOUT};
+        let store = TicketAuditStore::new();
+        let queued = unique_payload(OLD);
+        let prepared = TicketPayload { expires_in_sec: u64::MAX, ..unique_payload(OLD) };
+        let start = Instant::now();
+        for t in [&queued, &prepared] {
+            let mut record = TicketAuditRecord::new(metadata(t));
+            record.queued_at = start;
+            store.insert(key(t), record);
+        }
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        prepare_ticket_for_dispatch(32, &prepared, &store, now, false, OLD).unwrap();
+        let before = start + TICKET_AUDIT_QUEUE_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(sweep_ticket_audit_records(&store, before, None, TICKET_AUDIT_GRACE)
+            .queue_timeout_evicted, 0);
+        let stats = sweep_ticket_audit_records(&store, start + TICKET_AUDIT_QUEUE_TIMEOUT, None, TICKET_AUDIT_GRACE);
+        assert_eq!(stats.queue_timeout_evicted, 1);
+        assert!(!store.contains_key(&key(&queued)));
+        assert!(prepare_ticket_for_dispatch(32, &queued, &store, now, false, OLD).is_err());
+        record_ticket_send_result(&store, &prepared, false);
+        assert_eq!(sweep_ticket_audit_records(&store, start + TICKET_AUDIT_QUEUE_TIMEOUT * 2, None, TICKET_AUDIT_GRACE)
+            .queue_timeout_evicted, 0);
+        assert_eq!(store.get(&key(&prepared)).unwrap().dispatch, TicketAuditDispatch::SendOutcomeUnknown);
+    }
+
+    #[tokio::test]
+    async fn c4d3_receiver_loss_reclaims_unprepared_publication() {
+        use crate::types::{sweep_ticket_audit_records, TICKET_AUDIT_GRACE, TICKET_AUDIT_QUEUE_TIMEOUT};
+        let store = TicketAuditStore::new();
+        let (writer, rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        assert!(writer.enqueue_ticket_add_in_store(ticket.clone(), Some(metadata(&ticket)), &store, 1)
+            .await.unwrap());
+        drop(rx);
+        let admitted = store.get(&key(&ticket)).unwrap().queued_at;
+        assert_eq!(sweep_ticket_audit_records(&store, admitted + TICKET_AUDIT_QUEUE_TIMEOUT,
+            None, TICKET_AUDIT_GRACE).queue_timeout_evicted, 1);
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn c4d3_id0_remains_outside_audit_dispatch_tracking() {
+        let store = TicketAuditStore::new();
+        let ticket = TicketPayload { ticket_id: "T-000000000".into(), ..payload(OLD) };
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        assert!(prepare_ticket_for_dispatch(32, &ticket, &store, now, false, OLD).is_ok());
+        record_ticket_send_result(&store, &ticket, true);
+        assert!(prepare_ticket_for_dispatch(32, &ticket, &store, now, true, NEW).is_err());
+        assert!(store.is_empty());
     }
 
     #[tokio::test]

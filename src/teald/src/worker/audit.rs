@@ -95,6 +95,8 @@ pub async fn ticket_audit_sweep_loop() {
     let mut previous_skips = 0;
     let mut retired_total = 0u64;
     let mut expiry_unconfirmed_total = 0u64;
+    let mut not_sent_total = 0u64;
+    let mut queue_timeout_total = 0u64;
     loop {
         interval.tick().await;
         match tokio::task::spawn_blocking(|| {
@@ -109,15 +111,19 @@ pub async fn ticket_audit_sweep_loop() {
                 retired_total = retired_total.saturating_add(stats.retired_evicted as u64);
                 expiry_unconfirmed_total = expiry_unconfirmed_total
                     .saturating_add(stats.expiry_unconfirmed_evicted as u64);
+                not_sent_total = not_sent_total.saturating_add(stats.not_sent_evicted as u64);
+                queue_timeout_total = queue_timeout_total.saturating_add(stats.queue_timeout_evicted as u64);
                 if stats.retired_evicted != 0 || stats.expiry_unconfirmed_evicted != 0
+                    || stats.not_sent_evicted != 0 || stats.queue_timeout_evicted != 0
                     || skips != previous_skips
                 {
                     eprintln!(
-                        "{}[INFO] TICKET_AUDIT_SWEEP entries={} capacity={} retired_evicted={} expiry_unconfirmed_evicted={} capacity_skipped={} retired_evicted_total={} expiry_unconfirmed_evicted_total={} capacity_skipped_total={}",
+                        "{}[INFO] TICKET_AUDIT_SWEEP entries={} capacity={} retired_evicted={} expiry_unconfirmed_evicted={} capacity_skipped={} not_sent_evicted={} queue_timeout_evicted={} retired_evicted_total={} expiry_unconfirmed_evicted_total={} capacity_skipped_total={} not_sent_evicted_total={} queue_timeout_evicted_total={}",
                         ktime_prefix(), len, TICKET_AUDIT_MAX_RECORDS,
                         stats.retired_evicted, stats.expiry_unconfirmed_evicted,
-                        skips.saturating_sub(previous_skips), retired_total,
-                        expiry_unconfirmed_total, skips,
+                        skips.saturating_sub(previous_skips), stats.not_sent_evicted,
+                        stats.queue_timeout_evicted, retired_total,
+                        expiry_unconfirmed_total, skips, not_sent_total, queue_timeout_total,
                     );
                 }
                 previous_skips = skips;
@@ -544,14 +550,10 @@ fn ticket_info_metadata(
     expired: bool,
 ) -> Option<TicketAuditMetadata> {
     let key = crate::types::ticket_audit_key(info.epoch, &format!("T-{:09}", info.ticket_id));
-    if expired || info.uses_left == 0 {
-        store.get_mut(&key).map(|mut record| {
-            record.retire(std::time::Instant::now());
-            record.metadata.clone()
-        })
-    } else {
-        store.get(&key).map(|record| record.metadata.clone())
-    }
+    store.get_mut(&key).map(|mut record| {
+        record.observe_info(expired || info.uses_left == 0, std::time::Instant::now());
+        record.metadata.clone()
+    })
 }
 
 /// Fast Path ticket evidence (including delayed INFO for retired records).
@@ -1032,6 +1034,29 @@ mod c4c4_retired_ticket_info_tests {
         assert_eq!(stats.retired_evicted, 1);
         assert!(ticket_info_metadata(&store, &info(15, 7), false).is_none());
         assert_eq!(ticket_info_metadata(&store, &info(16, 1), false).unwrap().object, "/epoch-16");
+    }
+
+    #[test]
+    fn c4d3_info_confirms_exact_generation_without_reactivating_retired_record() {
+        use crate::types::TicketAuditDispatch;
+        let store = store_with_epochs();
+        let old = ticket_audit_key(15, ID);
+        let current = ticket_audit_key(16, ID);
+        {
+            let mut record = store.get_mut(&old).unwrap();
+            record.dispatch = TicketAuditDispatch::SendOutcomeUnknown;
+            record.wire_expires_at = Some(1000);
+        }
+        retire_old_ticket_audit_records(&store, 16);
+        let first = store.get(&old).unwrap().retired_at;
+        assert_eq!(ticket_info_metadata(&store, &info(15, 5), false).unwrap().epoch, 15);
+        {
+            let record = store.get(&old).unwrap();
+            assert_eq!(record.dispatch, TicketAuditDispatch::Observed);
+            assert_eq!(record.retired_at, first);
+            assert_eq!(record.wire_expires_at, Some(1000));
+        }
+        assert_eq!(store.get(&current).unwrap().dispatch, TicketAuditDispatch::Queued);
     }
 
     #[test]
