@@ -16,10 +16,10 @@ use crate::evidence::EvidenceManager;
 use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
 use crate::netlink::{self, TealInfo, TealNetlinkMessage, TealReq, TicketInfo};
 use crate::state::app_state;
-use crate::types::{is_drain, next_audit_ticket_id, ACTIVE_TICKETS};
+use crate::types::{is_drain, next_audit_ticket_id, TICKET_AUDIT_RECORDS};
 use crate::types::{
     EntityId, InternalEvent, KernelEventLog, PendingEntry, PolicyDecision, Request,
-    TicketAuditMetadata, TicketPayload,
+    TicketAuditMetadata, TicketAuditStore, TicketPayload,
 };
 use crate::worker::decision::queue_ticket_for_login_context;
 
@@ -482,33 +482,36 @@ pub async fn handle_kernel_info(info: TealInfo) -> Result<()> {
         TealInfo::TicketConsumed(info) => handle_ticket_info(info, false).await,
         TealInfo::TicketExpired(info) => handle_ticket_info(info, true).await,
         TealInfo::EpochMismatch(event) => {
-            // No policy re-evaluation, ACTIVE_TICKETS lookup or policy-DENY alert.
+            // No policy re-evaluation, TICKET_AUDIT_RECORDS lookup or policy-DENY alert.
             EvidenceManager::log_epoch_mismatch_static(*event).await
         }
     }
 }
 
 /// Look up only the generation actually observed by the kernel. Terminal
-/// events remove that exact key, not a newer ticket with the same numeric ID.
-/// C4c will retain terminal/retired correlation rather than removing it here.
+/// events retire the exact record instead of removing it: earlier INFO may
+/// still be in flight. Retired records never become active again.
 fn ticket_info_metadata(
-    store: &dashmap::DashMap<crate::types::TicketAuditKey, TicketAuditMetadata>,
+    store: &TicketAuditStore,
     info: &TicketInfo,
     expired: bool,
 ) -> Option<TicketAuditMetadata> {
     let key = crate::types::ticket_audit_key(info.epoch, &format!("T-{:09}", info.ticket_id));
     if expired || info.uses_left == 0 {
-        store.remove(&key).map(|(_, metadata)| metadata)
+        store.get_mut(&key).map(|mut record| {
+            record.retire(std::time::Instant::now());
+            record.metadata.clone()
+        })
     } else {
-        store.get(&key).map(|metadata| metadata.clone())
+        store.get(&key).map(|record| record.metadata.clone())
     }
 }
 
-/// Fast Path ticket evidence (existing lifecycle semantics).
+/// Fast Path ticket evidence (including delayed INFO for retired records).
 async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
     let ticket_id = format!("T-{:09}", info.ticket_id);
     let event_name = if expired { "EXPIRED" } else { "CONSUMED" };
-    let target_ticket = ticket_info_metadata(&ACTIVE_TICKETS, &info, expired);
+    let target_ticket = ticket_info_metadata(&TICKET_AUDIT_RECORDS, &info, expired);
 
     // 2. ロックを持たない安全な状態で、重い非同期ログ出力を実行
     if let Some(ticket) = target_ticket {
@@ -811,7 +814,7 @@ pub(super) fn c2c_check_audit_cache(req: &Request, rule: &mut CompiledRule) {
     assert_eq!(metadata.origin_script, req.raw_script);
     assert_eq!(metadata.origin_applet, req.raw_applet);
     assert_eq!(metadata.origin_program_sha256, req.prog_sha256);
-    assert!(!crate::types::active_ticket_metadata_contains_id(&metadata.ticket_id));
+    assert!(!crate::types::ticket_audit_metadata_contains_id(&metadata.ticket_id));
 }
 
 #[cfg(test)]
@@ -904,21 +907,99 @@ mod c4b_ticket_info_generation_tests {
         let store = dashmap::DashMap::new();
         let id = "T-000000042";
         for epoch in [15, 16] {
-            store.insert(crate::types::ticket_audit_key(epoch, id), TicketAuditMetadata {
+            store.insert(crate::types::ticket_audit_key(epoch, id), crate::types::TicketAuditRecord::new(TicketAuditMetadata {
                 epoch, ticket_id: id.into(), object: format!("/epoch-{epoch}"),
                 ..TicketAuditMetadata::default()
-            });
+            }));
         }
         let mut info = TicketInfo { ticket_id: 42, epoch: 15, uses_left: 7, ..Default::default() };
         assert_eq!(ticket_info_metadata(&store, &info, false).unwrap().object, "/epoch-15");
         info.uses_left = 0;
         assert_eq!(ticket_info_metadata(&store, &info, false).unwrap().epoch, 15);
-        assert!(ticket_info_metadata(&store, &info, true).is_none());
+        assert_eq!(ticket_info_metadata(&store, &info, true).unwrap().epoch, 15);
+        assert!(store.get(&crate::types::ticket_audit_key(15, id)).unwrap().retired_at.is_some());
         info.epoch = 16;
         info.uses_left = 7;
         assert_eq!(ticket_info_metadata(&store, &info, false).unwrap().object, "/epoch-16");
         info.epoch = 14;
         assert!(ticket_info_metadata(&store, &info, true).is_none());
         assert!(store.contains_key(&crate::types::ticket_audit_key(16, id)));
+    }
+}
+
+#[cfg(test)]
+mod c4c4_retired_ticket_info_tests {
+    use super::*;
+    use crate::types::{retire_old_ticket_audit_records, ticket_audit_key, TicketAuditRecord};
+    use std::time::{Duration, Instant};
+
+    const ID: &str = "T-000000042";
+
+    fn store_with_epochs() -> TicketAuditStore {
+        let store = TicketAuditStore::new();
+        for epoch in [15, 16] {
+            let metadata = TicketAuditMetadata {
+                ticket_id: ID.into(), epoch, rule_id: format!("rule-{epoch}"),
+                object: format!("/epoch-{epoch}"), ..Default::default()
+            };
+            store.insert(ticket_audit_key(epoch, ID), TicketAuditRecord::new(metadata));
+        }
+        store
+    }
+
+    fn info(epoch: u32, uses_left: u32) -> TicketInfo {
+        TicketInfo { ticket_id: 42, epoch, uses_left, ..Default::default() }
+    }
+
+    #[test]
+    fn c4c4_delayed_info_after_transition_uses_original_metadata() {
+        let store = store_with_epochs();
+        retire_old_ticket_audit_records(&store, 16);
+        let old_key = ticket_audit_key(15, ID);
+        let new_key = ticket_audit_key(16, ID);
+        let retired_at = store.get(&old_key).unwrap().retired_at.unwrap();
+        for (uses, expired) in [(7, false), (0, false), (1, true), (8, false)] {
+            let old = ticket_info_metadata(&store, &info(15, uses), expired).unwrap();
+            assert_eq!(old.epoch, 15);
+            assert_eq!(old.rule_id, "rule-15");
+            assert_eq!(old.object, "/epoch-15");
+        }
+        assert_eq!(store.get(&old_key).unwrap().retired_at, Some(retired_at));
+        assert!(store.get(&new_key).unwrap().retired_at.is_none());
+        assert_eq!(ticket_info_metadata(&store, &info(16, 1), false).unwrap().object, "/epoch-16");
+        assert!(ticket_info_metadata(&store, &info(14, 1), false).is_none());
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn c4c4_terminal_first_does_not_lose_earlier_consumption() {
+        for (uses, expired) in [(0, false), (5, true)] {
+            let store = store_with_epochs();
+            let key = ticket_audit_key(15, ID);
+            assert!(store.get(&key).unwrap().retired_at.is_none());
+            let terminal = ticket_info_metadata(&store, &info(15, uses), expired).unwrap();
+            let first_retirement = store.get(&key).unwrap().retired_at.unwrap();
+            let earlier = ticket_info_metadata(&store, &info(15, 9), false).unwrap();
+            assert_eq!(earlier, terminal);
+            assert_eq!(store.get(&key).unwrap().retired_at, Some(first_retirement));
+        }
+    }
+
+    #[test]
+    fn c4c4_later_transitions_and_terminal_info_do_not_renew_retirement() {
+        let store = store_with_epochs();
+        let old = ticket_audit_key(15, ID);
+        let next = ticket_audit_key(16, ID);
+        // Explicit earlier instant makes the non-renewal check independent of
+        // scheduler timing and clock granularity.
+        let first = Instant::now() - Duration::from_secs(1);
+        store.get_mut(&old).unwrap().retire(first);
+        retire_old_ticket_audit_records(&store, 16);
+        assert!(store.get(&next).unwrap().retired_at.is_none());
+        retire_old_ticket_audit_records(&store, 17);
+        assert!(store.get(&next).unwrap().retired_at.is_some());
+        assert!(ticket_info_metadata(&store, &info(15, 0), false).is_some());
+        assert!(ticket_info_metadata(&store, &info(15, 1), true).is_some());
+        assert_eq!(store.get(&old).unwrap().retired_at, Some(first));
     }
 }

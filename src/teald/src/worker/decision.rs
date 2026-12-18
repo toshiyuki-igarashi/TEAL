@@ -18,7 +18,7 @@ use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::state::app_state;
 use crate::types::{next_audit_ticket_id, to_kernel_dev};
 #[cfg(test)]
-use crate::types::{ApprovedTicket, ACTIVE_TICKETS};
+use crate::types::{ApprovedTicket, TICKET_AUDIT_RECORDS};
 use crate::types::{
     EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, TicketAuditMetadata, TicketPayload,
 };
@@ -1044,7 +1044,7 @@ mod c5e_boundary_tests {
         assert_eq!(payload.epoch, epoch);
         assert_eq!(metadata.epoch, epoch);
         assert_eq!(payload.ticket_id, metadata.ticket_id);
-        assert!(!crate::types::active_ticket_metadata_contains_id(&metadata.ticket_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&metadata.ticket_id));
         r.max_uses = 0;
         assert!(entry.prepare_cache_for_epoch(&r, epoch, epoch, false).unwrap().is_none());
     }
@@ -1208,7 +1208,7 @@ mod c5e_boundary_tests {
         let issued = reply(&req, &mut result, policy_snapshot().epoch, true, true).await.unwrap();
         assert_eq!(issued.uid, B);
         assert_eq!(issued.flags, 0);
-        assert!(crate::types::active_ticket_metadata_contains_id(&issued.ticket_id));
+        assert!(crate::types::ticket_audit_metadata_contains_id(&issued.ticket_id));
 
         // C2b: exercise the real ordinary ALLOW path with initialized
         // policy and a verified login, but a suspended ticket transition gate.
@@ -1223,7 +1223,7 @@ mod c5e_boundary_tests {
         assert!(matches!(rx.try_recv().unwrap(),
             NetlinkSendRequest::Approve(id, e) if id == req.id && e == epoch));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        assert!(!crate::types::active_ticket_metadata_contains_id(&rejected_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&rejected_id));
         drop(transition);
 
         // E3/E4: a completed ALLOW remains valid, but no new cache is issued.
@@ -1235,7 +1235,7 @@ mod c5e_boundary_tests {
         assert_dead_but_registered(LATE).await;
         reply(&req, &mut result, policy_snapshot().epoch, true, false).await;
         assert_eq!(req.pam_session_verified, Some(true));
-        assert!(!crate::types::active_ticket_metadata_contains_id(&suppressed_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&suppressed_id));
 
         // E2: a new request after exit fails before rule authorization.
         let mut req = request(3, "allow", LATE, B);
@@ -1272,7 +1272,7 @@ mod c5e_boundary_tests {
             .fast
             .approved
             .contains_key(&ticket_id));
-        assert!(!crate::types::active_ticket_metadata_contains_id(&ticket_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&ticket_id));
 
         // UID restriction belongs to the rule, not to the draft initiator.
         let restricted_id = approved("uid-mpa").await;
@@ -1286,7 +1286,7 @@ mod c5e_boundary_tests {
             .fast
             .approved
             .contains_key(&restricted_id));
-        assert!(!crate::types::active_ticket_metadata_contains_id(&restricted_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&restricted_id));
 
         let mut req = request(80, "uid-mpa", RESTRICTED, A);
         let mut result = evaluate_live_request(&mut req).await;
@@ -1316,7 +1316,7 @@ mod c5e_boundary_tests {
             (ticket.target_dev, ticket.target_ino),
             (req.target_dev, req.target_ino)
         );
-        assert_eq!(ACTIVE_TICKETS.get(&crate::types::ticket_audit_key(ticket.epoch, &ticket_id)).unwrap().uid, B);
+        assert_eq!(TICKET_AUDIT_RECORDS.get(&crate::types::ticket_audit_key(ticket.epoch, &ticket_id)).unwrap().metadata.uid, B);
         assert!(!app_state()
             .lock()
             .await
@@ -1360,7 +1360,7 @@ mod c5e_boundary_tests {
             .fast
             .approved
             .contains_key(&late_ticket));
-        assert!(!crate::types::active_ticket_metadata_contains_id(&late_ticket));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&late_ticket));
 
         // E11: real Audit evaluation + shared issuance gate, not disk logging.
         super::super::audit::c5e_audit_evaluation_and_gate(
@@ -1379,14 +1379,14 @@ mod c5e_boundary_tests {
         let rejected_id = result.ticket.as_ref().unwrap().ticket_id.clone();
         crate::bundle::advance_epoch(old_epoch).unwrap();
         reply(&req, &mut result, policy_snapshot().epoch, true, false).await;
-        assert!(!crate::types::active_ticket_metadata_contains_id(&rejected_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&rejected_id));
 
         // E12: local evidence survives logout; actual kernel reuse is a VM test.
         live.finish();
         requester.finish();
         assert_dead_but_registered(LIVE).await;
-        assert!(crate::types::active_ticket_metadata_contains_id(&issued.ticket_id));
-        assert!(crate::types::active_ticket_metadata_contains_id(&ticket_id));
+        assert!(crate::types::ticket_audit_metadata_contains_id(&issued.ticket_id));
+        assert!(crate::types::ticket_audit_metadata_contains_id(&ticket_id));
     }
 }
 
@@ -1463,7 +1463,7 @@ mod c2b_reply_cache_tests {
         assert_eq!(result.decision, PolicyDecision::Deny);
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == req.id));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        assert!(!crate::types::active_ticket_metadata_contains_id(id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(id));
     }
 
     #[tokio::test]
@@ -1484,7 +1484,7 @@ mod c2b_reply_cache_tests {
                 assert!(result.ticket.is_none());
                 assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == req.id));
                 assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-                assert!(!crate::types::active_ticket_metadata_contains_id(id));
+                assert!(!crate::types::ticket_audit_metadata_contains_id(id));
             }
         }
     }
@@ -1507,7 +1507,7 @@ mod c2b_reply_cache_tests {
         assert!(matches!(rx.try_recv().unwrap(),
             NetlinkSendRequest::TicketAdd(t) if t.ticket_id == id && t.epoch == EPOCH));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        let (_, metadata) = ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(EPOCH, id)).unwrap();
+        let metadata = TICKET_AUDIT_RECORDS.remove(&crate::types::ticket_audit_key(EPOCH, id)).unwrap().1.metadata;
         assert_eq!(metadata.epoch, EPOCH);
         assert_eq!(metadata.uid, req.uid);
         assert_eq!(metadata.origin_program, req.raw_program);
@@ -1530,8 +1530,8 @@ mod c2b_reply_cache_tests {
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert!(matches!(&result.decision, PolicyDecision::Approved(_)));
         assert_only_approve(&mut rx, &req);
-        assert!(!crate::types::active_ticket_metadata_contains_id(&id));
-        assert!(!crate::types::active_ticket_metadata_contains_id(&wrong_id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&wrong_id));
     }
 
     #[tokio::test]
@@ -1548,13 +1548,13 @@ mod c2b_reply_cache_tests {
         let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(!queue_ticket_for_login_context(&writer, payload.clone(), meta.clone(), None, None)
             .await.unwrap());
-        assert!(!ACTIVE_TICKETS.contains_key(&key));
+        assert!(!TICKET_AUDIT_RECORDS.contains_key(&key));
         assert!(rx.try_recv().is_err());
         assert!(queue_ticket_for_login_context(&writer, payload, meta.clone(),
             Some(u32::MAX), Some(u32::MAX)).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t)
             if t.ticket_id == meta.ticket_id && t.epoch == EPOCH));
-        assert_eq!(ACTIVE_TICKETS.remove(&key).unwrap().1, meta);
+        assert_eq!(TICKET_AUDIT_RECORDS.remove(&key).unwrap().1.metadata, meta);
     }
 
     #[tokio::test]
@@ -1565,7 +1565,7 @@ mod c2b_reply_cache_tests {
         let (writer, rx) = ticket_transition_test_writer(EPOCH);
         drop(rx);
         assert!(reply_to_kernel(&writer, &req, &mut result).await.is_err());
-        assert!(!crate::types::active_ticket_metadata_contains_id(id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(id));
     }
 
     #[tokio::test]
@@ -1621,7 +1621,7 @@ mod c2b_reply_cache_tests {
                 assert_eq!(result.decision, PolicyDecision::Deny);
                 assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(id) if id == req.id));
                 assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-                assert!(!crate::types::active_ticket_metadata_contains_id("T-999999994"));
+                assert!(!crate::types::ticket_audit_metadata_contains_id("T-999999994"));
             }
         }
     }
@@ -1635,7 +1635,7 @@ mod c2b_reply_cache_tests {
         let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert_only_approve(&mut rx, &req);
-        assert!(!crate::types::active_ticket_metadata_contains_id(id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(id));
     }
 
     #[tokio::test]
@@ -1648,7 +1648,7 @@ mod c2b_reply_cache_tests {
         let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
         assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
         assert_only_approve(&mut rx, &req);
-        assert!(!crate::types::active_ticket_metadata_contains_id("T-999999996"));
+        assert!(!crate::types::ticket_audit_metadata_contains_id("T-999999996"));
     }
 
     #[tokio::test]

@@ -33,7 +33,10 @@ use crate::netlink::{
 use crate::peer_identity::PeerProcess;
 use crate::state::app_state;
 use crate::ticket::{draft_from_rule, is_ticketable, preload_silent_directory_tickets};
-use crate::types::{is_enforce, set_daemon_mode, DaemonMode, ACTIVE_TICKETS};
+use crate::types::{
+    is_enforce, retire_old_ticket_audit_records, set_daemon_mode, DaemonMode, TicketAuditStore,
+    TICKET_AUDIT_RECORDS,
+};
 use crate::types::{
     AppState, ApprovedTicket, InternalEvent, MgmtCtlKind, MgmtPendingCtl, MpaState, PendingEntry,
     SignedCmdArgs, TicketAuditMetadata, TicketPayload,
@@ -2865,7 +2868,7 @@ async fn execute_mode_switch(
                 "MODE_SWITCH snapshot commit", old_epoch, new_epoch, &e.to_string(),
             ),
         }
-        invalidate_ephemeral_approvals_locked(&mut state);
+        invalidate_ephemeral_approvals_locked(&mut state, &TICKET_AUDIT_RECORDS, new_epoch);
         if new_mode == 1 {
             state.is_flushed = false;
             set_daemon_mode(DaemonMode::Enforce);
@@ -2955,7 +2958,7 @@ async fn execute_policy_update(
     // Both snapshots are switched while the ticket transition gate is held.
     commit_management(prepared.new_management);
 
-    invalidate_old_approvals().await;
+    invalidate_old_approvals(new_epoch).await;
     // COMMIT closed the kernel decision gate. Open it only after publishing
     // both the new policy and management snapshots and clearing old approvals.
     if let Err(e) = nl_tx
@@ -3126,9 +3129,9 @@ fn commit_policy_snapshot(
     Ok(actual)
 }
 
-async fn invalidate_old_approvals() {
+async fn invalidate_old_approvals(new_epoch: u32) {
     let mut state = app_state().lock().await;
-    invalidate_ephemeral_approvals_locked(&mut state);
+    invalidate_ephemeral_approvals_locked(&mut state, &TICKET_AUDIT_RECORDS, new_epoch);
 }
 
 async fn execute_flush(
@@ -3163,7 +3166,7 @@ async fn execute_flush(
     {
         let mut state = app_state().lock().await;
         state.is_flushed = true;
-        invalidate_ephemeral_approvals_locked(&mut state);
+        invalidate_ephemeral_approvals_locked(&mut state, &TICKET_AUDIT_RECORDS, new_epoch);
     }
     // FLUSH also advances the kernel Epoch and closes READY. Validate that
     // the retained Guard matches this compiled policy before resuming.
@@ -3188,9 +3191,15 @@ async fn execute_flush(
 
 // Caller owns AppState and the transition gate. All approval generations
 // are invalidated together; registered keys and PAM sessions survive.
-fn invalidate_ephemeral_approvals_locked(state: &mut AppState) {
+fn invalidate_ephemeral_approvals_locked(
+    state: &mut AppState,
+    audit_records: &TicketAuditStore,
+    new_epoch: u32,
+) {
     clear_pending_approvals(state);
-    ACTIVE_TICKETS.clear();
+    // Audit metadata has no authorization power. Retain it for delayed
+    // kernel INFO, with the original epoch and first retirement timestamp.
+    retire_old_ticket_audit_records(audit_records, new_epoch);
 }
 
 fn clear_pending_approvals(state: &mut AppState) {
@@ -4150,6 +4159,41 @@ mod management_login_state_invariance_tests {
         assert!(!st.is_flushed);
     }
 
+    #[test]
+    fn c4c4_transition_clears_authorization_but_preserves_audit_records() {
+        use crate::types::{ticket_audit_key, TicketAuditRecord};
+
+        let mut st = state();
+        st.fast.approved.insert(DRAFT.into(), ApprovedTicket {
+            ticket_id: DRAFT.into(), epoch: EPOCH, ..ApprovedTicket::default()
+        });
+        let keys_before = st.slow.registered_keys.clone();
+        let store = TicketAuditStore::new();
+        let id = "T-000000042";
+        // A local store prevents this test from retiring other tests' records.
+        for epoch in [EPOCH - 1, EPOCH, EPOCH + 1] {
+            let metadata = TicketAuditMetadata {
+                ticket_id: id.into(), epoch, object: format!("/epoch-{epoch}"),
+                ..Default::default()
+            };
+            store.insert(ticket_audit_key(epoch, id), TicketAuditRecord::new(metadata));
+        }
+
+        invalidate_ephemeral_approvals_locked(&mut st, &store, EPOCH + 1);
+        assert!(st.fast.drafts.is_empty());
+        assert!(st.fast.approved.is_empty());
+        assert!(st.slow.pending_requests.is_empty());
+        assert!(st.slow.pending_ctl.is_none());
+        assert_eq!(st.slow.registered_keys, keys_before);
+        assert_eq!(store.len(), 3);
+        for epoch in [EPOCH - 1, EPOCH, EPOCH + 1] {
+            let record = store.get(&ticket_audit_key(epoch, id)).unwrap();
+            assert_eq!(record.metadata.epoch, epoch);
+            assert_eq!(record.metadata.object, format!("/epoch-{epoch}"));
+            assert_eq!(record.retired_at.is_some(), epoch < EPOCH + 1);
+        }
+    }
+
     #[tokio::test]
     async fn c3e_delayed_entry_approval_is_rejected_after_switch() {
         let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(ENTRY_EPOCH + 1);
@@ -4209,7 +4253,7 @@ mod management_login_state_invariance_tests {
         drop(rx);
         entry.subject.verified_loginuid_at_request = Some(UID);
         assert!(queue_prepared_entry_cache(&writer, &entry, payload, metadata).await.is_err());
-        assert!(!crate::types::active_ticket_metadata_contains_id(&id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&id));
     }
 
     #[tokio::test]
@@ -4221,13 +4265,13 @@ mod management_login_state_invariance_tests {
         let (writer, mut rx) = crate::netlink::ticket_transition_test_writer(entry.policy_epoch);
         let state = Mutex::new(state());
         queue_final_entry_approval(ENTRY, epoch, &writer, &state, |_| Ok(())).await.unwrap();
-        assert!(!crate::types::active_ticket_metadata_contains_id(&id));
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&id));
         assert!(queue_prepared_entry_cache(&writer, &entry, payload, metadata.clone()).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Approve(ENTRY, e) if e == epoch));
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == epoch && t.ticket_id == id));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        let (_, actual) = ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(epoch, &id)).unwrap();
-        assert_eq!(actual, metadata);
+        let (_, actual) = TICKET_AUDIT_RECORDS.remove(&crate::types::ticket_audit_key(epoch, &id)).unwrap();
+        assert_eq!(actual.metadata, metadata);
     }
 
     #[tokio::test]

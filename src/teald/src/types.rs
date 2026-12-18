@@ -50,14 +50,27 @@ pub fn ticket_audit_key(epoch: u32, ticket_id: &str) -> TicketAuditKey {
     (epoch, ticket_id.to_owned())
 }
 
-pub static ACTIVE_TICKETS: Lazy<DashMap<TicketAuditKey, TicketAuditMetadata>> =
-    Lazy::new(DashMap::new);
+pub(crate) type TicketAuditStore = DashMap<TicketAuditKey, TicketAuditRecord>;
+
+pub(crate) static TICKET_AUDIT_RECORDS: Lazy<TicketAuditStore> = Lazy::new(DashMap::new);
+
+/// Mark all older generations after a verified epoch commit. The caller
+/// holds the ticket transition gate, preventing concurrent old publication.
+/// INFO processing may run concurrently and only retires (never reactivates).
+pub(crate) fn retire_old_ticket_audit_records(store: &TicketAuditStore, current_epoch: u32) {
+    let now = std::time::Instant::now();
+    for mut record in store.iter_mut() {
+        if record.key().0 < current_epoch {
+            record.retire(now);
+        }
+    }
+}
 
 // Preserve the earlier regression assertions that check absence across ALL
-// generations. Production lookup/removal always uses an exact generation.
+// generations. Production INFO lookup always uses an exact generation.
 #[cfg(test)]
-pub(crate) fn active_ticket_metadata_contains_id(id: &str) -> bool {
-    ACTIVE_TICKETS.iter().any(|entry| entry.key().1.as_str() == id)
+pub(crate) fn ticket_audit_metadata_contains_id(id: &str) -> bool {
+    TICKET_AUDIT_RECORDS.iter().any(|entry| entry.key().1.as_str() == id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -769,6 +782,26 @@ pub struct TicketAuditMetadata {
     pub new_object: Option<String>,
     pub new_object_id: Option<EntityId>,
     pub op_mask: u32,
+}
+
+/// Audit-only lifecycle state. Retirement does not confer or revoke
+/// authorization; kernel epoch checks and AppState do that independently.
+/// A retired record remains correlatable until a future retention sweep.
+#[derive(Debug)]
+pub(crate) struct TicketAuditRecord {
+    pub(crate) metadata: TicketAuditMetadata,
+    pub(crate) retired_at: Option<std::time::Instant>,
+}
+
+impl TicketAuditRecord {
+    pub(crate) fn new(metadata: TicketAuditMetadata) -> Self {
+        Self { metadata, retired_at: None }
+    }
+
+    pub(crate) fn retire(&mut self, now: std::time::Instant) {
+        // First retirement wins. Late or duplicate INFO must not renew grace.
+        self.retired_at.get_or_insert(now);
+    }
 }
 
 impl From<&ApprovedTicket> for TicketAuditMetadata {
