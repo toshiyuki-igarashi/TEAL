@@ -790,12 +790,17 @@ pub struct TicketAuditMetadata {
 #[derive(Debug)]
 pub(crate) struct TicketAuditRecord {
     pub(crate) metadata: TicketAuditMetadata,
+    /// Exact Unix-second ExpiresAt prepared for the kernel at TX time.
+    /// None means no dispatch deadline prepared; Some(u64::MAX) is unlimited.
+    /// This is NOT evidence that the socket send or kernel install succeeded.
+    pub(crate) wire_expires_at: Option<u64>,
+    /// Monotonic retirement time, independent of the kernel's wall clock.
     pub(crate) retired_at: Option<std::time::Instant>,
 }
 
 impl TicketAuditRecord {
     pub(crate) fn new(metadata: TicketAuditMetadata) -> Self {
-        Self { metadata, retired_at: None }
+        Self { metadata, wire_expires_at: None, retired_at: None }
     }
 
     pub(crate) fn retire(&mut self, now: std::time::Instant) {

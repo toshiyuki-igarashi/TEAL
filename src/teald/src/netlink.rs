@@ -21,12 +21,13 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::types::{
-    ticket_audit_key, TicketAuditMetadata, TicketAuditRecord, TicketPayload, TICKET_AUDIT_RECORDS,
+    ticket_audit_key, TicketAuditMetadata, TicketAuditRecord, TicketAuditStore, TicketPayload,
+    TICKET_AUDIT_RECORDS,
 };
 use teal_policy_engine::util::ktime_prefix;
 
@@ -1766,7 +1767,9 @@ pub async fn netlink_send_worker_loop(
                     NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, id, epoch),
                     NetlinkSendRequest::Deny(id) => build_deny(family_id, id),
                     NetlinkSendRequest::TicketAdd(ref ticket) => {
-                        build_ticket_add(family_id, ticket)
+                        prepare_ticket_add_at(
+                            family_id, ticket, &TICKET_AUDIT_RECORDS, SystemTime::now(),
+                        )
                     }
                     NetlinkSendRequest::SyncEpoch(..)
                     | NetlinkSendRequest::GuardBegin(..)
@@ -2219,20 +2222,48 @@ fn parse_wire_ticket_id(id: &str) -> Result<u64> {
     Ok(numeric)
 }
 
+/// Match the kernel wire convention: absolute Unix seconds; MAX is the
+/// reserved unlimited value. A finite TTL must never overflow into that value.
+fn ticket_wire_expiry(now: SystemTime, ttl_sec: u64) -> Result<u64> {
+    if ttl_sec == u64::MAX {
+        return Ok(u64::MAX);
+    }
+    let seconds = now.duration_since(UNIX_EPOCH)
+        .context("Invalid wall clock for TICKET_ADD expiry")?.as_secs();
+    seconds.checked_add(ttl_sec).filter(|&expiry| expiry != u64::MAX)
+        .context("Finite TICKET_ADD expiry overflow or unlimited sentinel collision")
+}
+
+/// Prepare one wire deadline at TX dispatch, NOT at queue publication.
+/// Record the very same value before socket.send can expose the packet to
+/// the kernel and an immediate INFO. No ACK or install success is implied.
+fn prepare_ticket_add_at(
+    family_id: u16,
+    ticket: &TicketPayload,
+    store: &TicketAuditStore,
+    now: SystemTime,
+) -> Result<GuardPacket> {
+    let numeric_id = parse_wire_ticket_id(&ticket.ticket_id)?;
+    let expires_at = ticket_wire_expiry(now, ticket.expires_in_sec)?;
+    let packet = build_ticket_add(family_id, ticket, expires_at)?;
+    if numeric_id != 0 {
+        let key = ticket_audit_key(ticket.epoch, &ticket.ticket_id);
+        let mut record = store.get_mut(&key)
+            .context("Missing TICKET_ADD audit record at dispatch")?;
+        anyhow::ensure!(record.retired_at.is_none(), "TICKET_ADD audit record already retired");
+        anyhow::ensure!(record.wire_expires_at.is_none(), "TICKET_ADD deadline already prepared");
+        record.wire_expires_at = Some(expires_at);
+    }
+    // Release the audit record guard before dispatch. ID 0 remains exempt.
+    Ok(packet)
+}
+
 fn build_ticket_add(
     family_id: u16,
     ticket: &TicketPayload,
-) -> Result<Nlmsghdr<u16, Genlmsghdr<TealCmd, TealAttr>>> {
+    expires_at: u64,
+) -> Result<GuardPacket> {
     let flags = ticket_wire_flags(ticket.flags)?;
-    let mut expires_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    expires_at = if ticket.expires_in_sec < u64::MAX {
-        expires_at + ticket.expires_in_sec
-    } else {
-        u64::MAX
-    };
     let numeric_ticket_id = parse_wire_ticket_id(&ticket.ticket_id)?;
 
     let mut attrs = GenlBuffer::new();
@@ -3994,7 +4025,7 @@ mod c3e_approval_transition_tests {
             let bad = TicketPayload { ticket_id: id.into(), ..normal.clone() };
             assert!(writer.send_id0_ticket_add(bad.clone()).await.is_err());
             assert!(writer.send_ticket_add(bad.clone(), metadata(&bad)).await.is_err());
-            assert!(build_ticket_add(writer.family_id, &bad).is_err());
+            assert!(build_ticket_add(writer.family_id, &bad, 0).is_err());
         }
         let id0 = TicketPayload { ticket_id: "T-000000000".into(), ..normal.clone() };
         assert!(writer.send_ticket_add(id0.clone(), metadata(&id0)).await.is_err());
@@ -4003,6 +4034,129 @@ mod c3e_approval_transition_tests {
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.ticket_id == id0.ticket_id));
         assert!(!TICKET_AUDIT_RECORDS.contains_key(&key(&id0)));
         assert!(!TICKET_AUDIT_RECORDS.contains_key(&key(&normal)));
+    }
+
+    fn packet_expiry(packet: GuardPacket) -> u64 {
+        let NlPayload::Payload(genl) = packet.nl_payload else {
+            panic!("expected TICKET_ADD packet");
+        };
+        assert_eq!(genl.cmd, TealCmd::TicketAdd);
+        let attrs = genl.get_attr_handle();
+        let mut expiry = attrs.iter().filter(|attr| attr.nla_type.nla_type == TealAttr::ExpiresAt);
+        let attr = expiry.next().expect("ExpiresAt required");
+        let bytes: &[u8] = attr.nla_payload.as_ref();
+        let value = u64::from_ne_bytes(bytes.try_into().unwrap());
+        assert!(expiry.next().is_none(), "duplicate ExpiresAt");
+        value
+    }
+
+    #[tokio::test]
+    async fn c4d1_expiry_is_prepared_at_dispatch_not_queue_publication() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        let k = key(&ticket);
+        writer.send_ticket_add(ticket.clone(), metadata(&ticket)).await.unwrap();
+        assert!(TICKET_AUDIT_RECORDS.get(&k).unwrap().wire_expires_at.is_none());
+        let NetlinkSendRequest::TicketAdd(queued) = rx.try_recv().unwrap() else {
+            panic!("expected queued ticket");
+        };
+        // Inject a later TX clock; no dependence on elapsed real time.
+        let now = UNIX_EPOCH + Duration::from_secs(10_000) + Duration::from_millis(900);
+        let packet = prepare_ticket_add_at(writer.family_id, &queued, &TICKET_AUDIT_RECORDS, now)
+            .unwrap();
+        let exact = packet_expiry(packet);
+        assert_eq!(exact, 10_000 + ticket.expires_in_sec);
+        let record = TICKET_AUDIT_RECORDS.remove(&k).unwrap().1;
+        assert_eq!(record.wire_expires_at, Some(exact));
+        assert_eq!(record.metadata, metadata(&ticket));
+        assert!(record.retired_at.is_none());
+    }
+
+    #[test]
+    fn c4d1_dispatch_deadline_is_bound_to_exact_epoch() {
+        let store = TicketAuditStore::new();
+        let old = payload(OLD);
+        let new = TicketPayload { epoch: NEW, ..old.clone() };
+        for t in [&old, &new] {
+            store.insert(key(t), TicketAuditRecord::new(metadata(t)));
+        }
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let expiry = packet_expiry(prepare_ticket_add_at(32, &new, &store, now).unwrap());
+        assert!(store.get(&key(&old)).unwrap().wire_expires_at.is_none());
+        assert_eq!(store.get(&key(&new)).unwrap().wire_expires_at, Some(expiry));
+        // A repeated build/dispatch must not refresh the recorded deadline.
+        assert!(prepare_ticket_add_at(32, &new, &store, now + Duration::from_secs(120)).is_err());
+        assert_eq!(store.get(&key(&new)).unwrap().wire_expires_at, Some(expiry));
+        assert_eq!(store.get(&key(&new)).unwrap().metadata, metadata(&new));
+    }
+
+    #[test]
+    fn c4d1_retirement_does_not_change_wire_deadline_or_grace_origin() {
+        let store = TicketAuditStore::new();
+        let ticket = payload(OLD);
+        let k = key(&ticket);
+        store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let expiry = packet_expiry(prepare_ticket_add_at(32, &ticket, &store, now).unwrap());
+        crate::types::retire_old_ticket_audit_records(&store, NEW);
+        let first = store.get(&k).unwrap().retired_at.unwrap();
+        // A different real clock cannot change an already retired record.
+        assert!(prepare_ticket_add_at(32, &ticket, &store, now - Duration::from_secs(500)).is_err());
+        crate::types::retire_old_ticket_audit_records(&store, NEW + 1);
+        let record = store.get(&k).unwrap();
+        assert_eq!(record.wire_expires_at, Some(expiry));
+        assert_eq!(record.retired_at, Some(first));
+    }
+
+    #[test]
+    fn c4d1_infinite_deadline_and_id0_semantics_are_preserved() {
+        let store = TicketAuditStore::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let ticket = TicketPayload { expires_in_sec: u64::MAX, ..payload(OLD) };
+        let k = key(&ticket);
+        store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+        assert_eq!(packet_expiry(prepare_ticket_add_at(32, &ticket, &store, now).unwrap()), u64::MAX);
+        assert_eq!(store.get(&k).unwrap().wire_expires_at, Some(u64::MAX));
+        let id0 = TicketPayload { ticket_id: "T-000000000".into(), ..ticket };
+        assert_eq!(packet_expiry(prepare_ticket_add_at(32, &id0, &store, now).unwrap()), u64::MAX);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn c4d1_invalid_clock_or_finite_overflow_does_not_publish_deadline() {
+        let store = TicketAuditStore::new();
+        let ticket = payload(OLD);
+        let k = key(&ticket);
+        store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+        assert!(prepare_ticket_add_at(32, &ticket, &store, before_epoch).is_err());
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        for ttl in [u64::MAX - 1000, u64::MAX - 999] {
+            let bad = TicketPayload { expires_in_sec: ttl, ..ticket.clone() };
+            assert!(prepare_ticket_add_at(32, &bad, &store, now).is_err());
+            assert!(store.get(&k).unwrap().wire_expires_at.is_none());
+        }
+        assert!(store.get(&k).unwrap().wire_expires_at.is_none());
+        assert_eq!(ticket_wire_expiry(now, 0).unwrap(), 1000);
+        assert_eq!(ticket_wire_expiry(now, 60).unwrap(), 1060);
+    }
+
+    #[test]
+    fn c4d1_missing_retired_or_invalid_record_cannot_prepare_dispatch() {
+        let store = TicketAuditStore::new();
+        let ticket = payload(OLD);
+        let k = key(&ticket);
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        assert!(prepare_ticket_add_at(32, &ticket, &store, now).is_err());
+        store.insert(k.clone(), TicketAuditRecord::new(metadata(&ticket)));
+        let bad = TicketPayload { flags: TEAL_TICKET_FLG_SESSION_BOUND, ..ticket.clone() };
+        assert!(prepare_ticket_add_at(32, &bad, &store, now).is_err());
+        assert!(store.get(&k).unwrap().wire_expires_at.is_none());
+        crate::types::retire_old_ticket_audit_records(&store, NEW);
+        assert!(prepare_ticket_add_at(32, &ticket, &store, now).is_err());
+        let record = store.get(&k).unwrap();
+        assert!(record.wire_expires_at.is_none());
+        assert!(record.retired_at.is_some());
     }
 
     #[tokio::test]
