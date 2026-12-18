@@ -2158,19 +2158,16 @@ async fn queue_prepared_entry_cache(
     {
         return Err("MPA cache identity or epoch mismatch".into());
     }
-    let queued = crate::worker::decision::queue_ticket_for_mpa_entry(
+    crate::worker::decision::queue_ticket_for_mpa_entry(
         writer,
         payload,
+        metadata,
         entry.subject.audit_session_id,
         entry.subject.loginuid,
         entry.subject.verified_loginuid_at_request,
     )
     .await
-    .map_err(|e| e.to_string())?;
-    if queued {
-        writer.publish_active_ticket(metadata);
-    }
-    Ok(queued)
+    .map_err(|e| e.to_string())
 }
 
 async fn finalize_entry_approval(
@@ -4183,7 +4180,8 @@ mod management_login_state_invariance_tests {
         };
         let metadata = TicketAuditMetadata {
             ticket_id, epoch: entry.policy_epoch,
-            rule_id: entry.rule_id.clone().unwrap(), ..TicketAuditMetadata::default()
+            rule_id: entry.rule_id.clone().unwrap(), uid: payload.uid,
+            ..TicketAuditMetadata::default()
         };
         (entry, payload, metadata)
     }

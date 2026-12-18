@@ -270,7 +270,7 @@ pub async fn preload_silent_directory_tickets(nl_tx: &NlWriter) -> Result<()> {
             audit_flags: 1, // Silent
         };
 
-        if let Err(e) = nl_tx.send_ticket_add(payload).await {
+        if let Err(e) = nl_tx.send_id0_ticket_add(payload).await {
             eprintln!(
                 "{}[WARN] Failed to preload directory ticket for {}: {}",
                 ktime_prefix(),

@@ -446,39 +446,35 @@ async fn choose_ticket_cache(req: &Request, flags: u32) -> TicketCacheChoice {
 async fn queue_ticket(
     nl_tx: &NlWriter,
     ticket: TicketPayload,
+    metadata: Option<TicketAuditMetadata>,
     choice: TicketCacheChoice,
 ) -> Result<bool> {
     // Zero-use payloads represent no reusable cache, including MPA.
-    if ticket.uses_left == 0 {
+    if ticket.uses_left == 0 || choice == TicketCacheChoice::NoCache {
         return Ok(false);
     }
-    match choice {
-        TicketCacheChoice::Unbound => {
-            nl_tx.send_ticket_add(ticket).await?;
-            Ok(true)
-        }
-        TicketCacheChoice::VerifiedLogin => {
-            // PAM was verified before issuance, but the cached ticket has
-            // no session flags and is usable without later PAM checks.
-            nl_tx.send_ticket_add(ticket).await?;
-            Ok(true)
-        }
-        TicketCacheChoice::NoCache => Ok(false),
+    // PAM was verified before issuance for VerifiedLogin. The cached
+    // ticket has no session flags and needs no later PAM check.
+    match metadata {
+        Some(meta) => nl_tx.send_ticket_add(ticket, meta).await?,
+        None => nl_tx.send_id0_ticket_add(ticket).await?,
     }
+    Ok(true)
 }
 
-/// Queue a cache ticket from an Audit or MPA/PendingEntry context.
+/// Queue a cache ticket from an Audit context.
 /// `Ok(true)` means queued, not acknowledged by the kernel.
-/// `Ok(false)` means login context was incomplete or not PAM-registered.
-/// No Audit SID, Login UID or PAM status is encoded in issued tickets.
+/// `Ok(false)` means login context was incomplete or not PAM-registered
+/// (or the ticket has no reusable uses).
 pub(crate) async fn queue_ticket_for_login_context(
     nl_tx: &NlWriter,
     ticket: TicketPayload,
+    metadata: TicketAuditMetadata,
     audit_session_id: Option<u32>,
     loginuid: Option<u32>,
 ) -> Result<bool> {
     let choice = choose_ticket_cache_for_ids(audit_session_id, loginuid, ticket.flags).await;
-    queue_ticket(nl_tx, ticket, choice).await
+    queue_ticket(nl_tx, ticket, Some(metadata), choice).await
 }
 
 /// MPA PendingEntry: the original request was PAM-attested when queued.
@@ -503,15 +499,16 @@ fn classify_mpa_ticket_cache(
 pub(crate) async fn queue_ticket_for_mpa_entry(
     nl_tx: &NlWriter,
     ticket: TicketPayload,
+    metadata: TicketAuditMetadata,
     sid: Option<u32>,
     loginuid: Option<u32>,
     verified_loginuid_at_request: Option<u32>,
 ) -> Result<bool> {
     if ticket.flags & (TEAL_TICKET_FLG_SILENT_IO | TEAL_TICKET_FLG_NAMELESS_IPC) != 0 {
-        return queue_ticket(nl_tx, ticket, TicketCacheChoice::Unbound).await;
+        return queue_ticket(nl_tx, ticket, Some(metadata), TicketCacheChoice::Unbound).await;
     }
     let choice = classify_mpa_ticket_cache(sid, loginuid, verified_loginuid_at_request);
-    queue_ticket(nl_tx, ticket, choice).await
+    queue_ticket(nl_tx, ticket, Some(metadata), choice).await
 }
 
 /// Optional cache dispatch after APPROVE has been queued. Never propagate a
@@ -521,10 +518,11 @@ async fn queue_ticket_after_approve(
     nl_tx: &NlWriter,
     req_id: u64,
     ticket: TicketPayload,
+    metadata: Option<TicketAuditMetadata>,
     choice: TicketCacheChoice,
 ) -> bool {
     let epoch = ticket.epoch;
-    match queue_ticket(nl_tx, ticket, choice).await {
+    match queue_ticket(nl_tx, ticket, metadata, choice).await {
         Ok(queued) => queued,
         Err(e) => {
             eprintln!(
@@ -583,6 +581,7 @@ async fn reply_to_kernel(
                     nl_tx,
                     req.id,
                     ticket,
+                    None,
                     TicketCacheChoice::Unbound,
                 )
                 .await)
@@ -618,11 +617,7 @@ async fn reply_to_kernel(
                     );
                     return Ok(false);
                 };
-                let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
-                if queued {
-                    nl_tx.publish_active_ticket(metadata);
-                }
-                Ok(queued)
+                Ok(queue_ticket_after_approve(nl_tx, req.id, ticket, Some(metadata), choice).await)
             } else {
                 nl_tx.send_approve(req.id, decision_epoch).await?;
                 Ok(false)
@@ -662,13 +657,10 @@ async fn reply_to_kernel(
                     return Ok(false);
                 }
 
-                // Like ordinary ALLOW, publish correlation metadata only
-                // after the cache request has been queued successfully.
-                let queued = queue_ticket_after_approve(nl_tx, req.id, ticket, choice).await;
-                if queued {
-                    nl_tx.publish_active_ticket(TicketAuditMetadata::from(approved.as_ref()));
-                }
-                Ok(queued)
+                // Like ordinary ALLOW, publish metadata before exposing the
+                // cache request to TX, under the same epoch gate.
+                let metadata = TicketAuditMetadata::from(approved.as_ref());
+                Ok(queue_ticket_after_approve(nl_tx, req.id, ticket, Some(metadata), choice).await)
             } else {
                 Ok(false)
             }
@@ -1527,6 +1519,45 @@ mod c2b_reply_cache_tests {
     }
 
     #[tokio::test]
+    async fn c4c3_mpa_cache_identity_failure_does_not_deny_approved_request() {
+        let req = request();
+        let id = crate::types::next_audit_ticket_id();
+        let mut result = mpa_result(&req, &id);
+        let wrong_id = crate::types::next_audit_ticket_id();
+        result.ticket.as_mut().unwrap().ticket_id = wrong_id.clone();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
+        // APPROVE is still valid; an inconsistent cache must not be queued.
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert!(matches!(&result.decision, PolicyDecision::Approved(_)));
+        assert_only_approve(&mut rx, &req);
+        assert!(!crate::types::active_ticket_metadata_contains_id(&id));
+        assert!(!crate::types::active_ticket_metadata_contains_id(&wrong_id));
+    }
+
+    #[tokio::test]
+    async fn c4c3_audit_queue_has_metadata_and_obeys_login_gate() {
+        let req = request();
+        let mut payload = build_not_managed_result(&req, EPOCH).ticket.unwrap();
+        payload.ticket_id = crate::types::next_audit_ticket_id();
+        payload.expires_in_sec = 60;
+        let meta = TicketAuditMetadata {
+            ticket_id: payload.ticket_id.clone(), epoch: payload.epoch,
+            uid: payload.uid, ..Default::default()
+        };
+        let key = crate::types::ticket_audit_key(EPOCH, &payload.ticket_id);
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
+        assert!(!queue_ticket_for_login_context(&writer, payload.clone(), meta.clone(), None, None)
+            .await.unwrap());
+        assert!(!ACTIVE_TICKETS.contains_key(&key));
+        assert!(rx.try_recv().is_err());
+        assert!(queue_ticket_for_login_context(&writer, payload, meta.clone(),
+            Some(u32::MAX), Some(u32::MAX)).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t)
+            if t.ticket_id == meta.ticket_id && t.epoch == EPOCH));
+        assert_eq!(ACTIVE_TICKETS.remove(&key).unwrap().1, meta);
+    }
+
+    #[tokio::test]
     async fn closed_receiver_before_approve_is_decision_error() {
         let req = request();
         let id = "T-999999993";
@@ -1627,7 +1658,7 @@ mod c2b_reply_cache_tests {
         for (epoch, uses) in [(0, 1), (EPOCH, 0)] {
             let mut payload = build_not_managed_result(&req, epoch).ticket.unwrap();
             payload.uses_left = uses;
-            assert!(writer.send_ticket_add(payload).await.is_err());
+            assert!(writer.send_id0_ticket_add(payload).await.is_err());
             assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         }
     }

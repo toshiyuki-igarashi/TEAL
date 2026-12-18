@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
-use crate::types::TicketPayload;
+use crate::types::{ticket_audit_key, TicketAuditMetadata, TicketPayload, ACTIVE_TICKETS};
 use teal_policy_engine::util::ktime_prefix;
 
 // Legacy session-bound Fast Path flags are reserved and never transmitted.
@@ -686,15 +686,6 @@ impl NlWriter {
         Ok(false)
     }
 
-    /// Insertion before transition start is covered by the subsequent clear;
-    /// insertion during/after the transition cannot revive old metadata.
-    pub(crate) fn publish_active_ticket(&self, metadata: crate::types::TicketAuditMetadata) -> bool {
-        self.with_current_ticket_epoch(metadata.epoch, || {
-            crate::types::ACTIVE_TICKETS.insert(
-                crate::types::ticket_audit_key(metadata.epoch, &metadata.ticket_id), metadata);
-        }).is_some()
-    }
-
     pub async fn send_approve(&self, trans_id: u64, decision_epoch: u32) -> Result<()> {
         self.tx
             .send(NetlinkSendRequest::Approve(trans_id, decision_epoch))
@@ -709,7 +700,23 @@ impl NlWriter {
             .map_err(|_| anyhow::anyhow!("Failed to queue DENY"))
     }
 
-    pub async fn send_ticket_add(&self, ticket: TicketPayload) -> Result<()> {
+    /// Every nonzero ticket must publish its audit correlation metadata
+    /// before the TX worker can receive the TICKET_ADD.
+    pub(crate) async fn send_ticket_add(
+        &self, ticket: TicketPayload, metadata: TicketAuditMetadata,
+    ) -> Result<()> {
+        self.enqueue_ticket_add(ticket, Some(metadata)).await
+    }
+
+    /// Only the reserved ID 0 (NotManaged / silent directory preload) is
+    /// exempt from correlation. These tickets do not emit Ticket INFO.
+    pub(crate) async fn send_id0_ticket_add(&self, ticket: TicketPayload) -> Result<()> {
+        self.enqueue_ticket_add(ticket, None).await
+    }
+
+    async fn enqueue_ticket_add(
+        &self, ticket: TicketPayload, metadata: Option<TicketAuditMetadata>,
+    ) -> Result<()> {
         anyhow::ensure!(ticket.epoch != 0, "TICKET_ADD requires a nonzero epoch");
         anyhow::ensure!(ticket.uses_left != 0, "TICKET_ADD requires nonzero uses");
         anyhow::ensure!(
@@ -717,11 +724,42 @@ impl NlWriter {
             "TICKET_ADD suspended during epoch transition"
         );
         ticket_wire_flags(ticket.flags)?;
+        let numeric_id = parse_wire_ticket_id(&ticket.ticket_id)?;
+        match &metadata {
+            Some(meta) => anyhow::ensure!(
+                numeric_id != 0 && meta.epoch == ticket.epoch
+                    && meta.ticket_id == ticket.ticket_id && meta.uid == ticket.uid,
+                "TICKET_ADD correlation identity mismatch"
+            ),
+            None => anyhow::ensure!(
+                numeric_id == 0, "TICKET_ADD requires audit metadata for a nonzero ticket ID"
+            ),
+        }
+        // Cancellation, a full queue, or a closed receiver before reservation
+        // cannot leave metadata behind. Do not hold the publication lock
+        // during this await (management must be able to start a transition).
         let permit = self.tx.reserve().await
             .map_err(|_| anyhow::anyhow!("Failed to queue TICKET_ADD"))?;
-        self.with_current_ticket_epoch(ticket.epoch, || {
+        self.with_current_ticket_epoch(ticket.epoch, || -> Result<()> {
+            anyhow::ensure!(!self.tx.is_closed(), "Failed to queue TICKET_ADD");
+            if let Some(meta) = metadata {
+                let key = ticket_audit_key(meta.epoch, &meta.ticket_id);
+                match ACTIVE_TICKETS.entry(key) {
+                    dashmap::mapref::entry::Entry::Occupied(_) => {
+                        anyhow::bail!("Duplicate TICKET_ADD correlation key");
+                    }
+                    dashmap::mapref::entry::Entry::Vacant(entry) => {
+                        // Release the DashMap guard before exposing the message.
+                        drop(entry.insert(meta));
+                    }
+                }
+            }
+            // No await or fallible operation between publishing and sending.
+            // A receiver can still disappear after the is_closed check.
+            // This is queue admission, NOT TX success or a kernel ACK.
             permit.send(NetlinkSendRequest::TicketAdd(ticket));
-        }).ok_or_else(|| anyhow::anyhow!("TICKET_ADD rejected: stale epoch or active transition"))
+            Ok(())
+        }).ok_or_else(|| anyhow::anyhow!("TICKET_ADD rejected: stale epoch or active transition"))?
     }
 
     async fn send_mode_switch(&self, request: ModeSwitchRequest) -> Result<()> {
@@ -2169,6 +2207,16 @@ fn build_deny(
     ))
 }
 
+/// The INFO receiver reconstructs exactly this canonical ID. Never turn
+/// a malformed/noncanonical ID into the uncorrelated reserved ID 0.
+fn parse_wire_ticket_id(id: &str) -> Result<u64> {
+    let numeric: u64 = id.strip_prefix("T-")
+        .ok_or_else(|| anyhow::anyhow!("invalid ticket ID"))?
+        .parse().context("invalid numeric ticket ID")?;
+    anyhow::ensure!(id == format!("T-{:09}", numeric), "noncanonical ticket ID");
+    Ok(numeric)
+}
+
 fn build_ticket_add(
     family_id: u16,
     ticket: &TicketPayload,
@@ -2183,11 +2231,7 @@ fn build_ticket_add(
     } else {
         u64::MAX
     };
-    let numeric_ticket_id: u64 = ticket
-        .ticket_id
-        .trim_start_matches("T-")
-        .parse()
-        .unwrap_or(0);
+    let numeric_ticket_id = parse_wire_ticket_id(&ticket.ticket_id)?;
 
     let mut attrs = GenlBuffer::new();
     attrs.push(Nlattr::new(
@@ -3698,7 +3742,6 @@ mod management_login_ticket_transition_tests {
 #[cfg(test)]
 mod c3e_approval_transition_tests {
     use super::*;
-    use crate::types::{TicketAuditMetadata, ACTIVE_TICKETS};
     use std::future::{poll_fn, Future};
     use std::task::Poll;
 
@@ -3719,6 +3762,23 @@ mod c3e_approval_transition_tests {
             expires_in_sec: 60, flags: 0, uses_left: 1,
             ticket_id: "T-999999981".into(), epoch, audit_flags: 0,
         }
+    }
+
+    fn metadata(ticket: &TicketPayload) -> TicketAuditMetadata {
+        TicketAuditMetadata {
+            ticket_id: ticket.ticket_id.clone(), epoch: ticket.epoch,
+            uid: ticket.uid, op_mask: ticket.op,
+            rule_id: "test-rule".into(), object: "/test/target".into(),
+            ..Default::default()
+        }
+    }
+
+    fn key(ticket: &TicketPayload) -> crate::types::TicketAuditKey {
+        ticket_audit_key(ticket.epoch, &ticket.ticket_id)
+    }
+
+    fn unique_payload(epoch: u32) -> TicketPayload {
+        TicketPayload { ticket_id: crate::types::next_audit_ticket_id(), ..payload(epoch) }
     }
 
     #[tokio::test]
@@ -3753,42 +3813,172 @@ mod c3e_approval_transition_tests {
         for _ in 0..capacity {
             writer.send_deny(99).await.unwrap();
         }
-        let mut pending = Box::pin(writer.send_ticket_add(payload(OLD)));
+        let old = unique_payload(OLD);
+        let old_key = key(&old);
+        let mut pending = Box::pin(writer.send_ticket_add(old.clone(), metadata(&old)));
         poll_fn(|cx| {
             assert!(pending.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         }).await;
+        assert!(!ACTIVE_TICKETS.contains_key(&old_key));
         commit_transition(&writer.clone());
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
         assert!(tokio::time::timeout(Duration::from_secs(5), pending)
             .await.unwrap().is_err());
+        assert!(!ACTIVE_TICKETS.contains_key(&old_key));
         for _ in 1..capacity {
             assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
         }
         assert!(rx.try_recv().is_err());
-        writer.send_ticket_add(payload(NEW)).await.unwrap();
+        let new = unique_payload(NEW);
+        writer.send_ticket_add(new.clone(), metadata(&new)).await.unwrap();
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == NEW));
+        assert!(ACTIVE_TICKETS.remove(&key(&new)).is_some());
     }
 
-    #[test]
-    fn c3e_old_metadata_cannot_be_republished_during_or_after_switch() {
-        let (writer, _rx) = ticket_transition_test_writer(OLD);
-        let id = "T-999999982";
-        let old = TicketAuditMetadata {
-            ticket_id: id.into(), epoch: OLD, ..TicketAuditMetadata::default()
-        };
-        assert!(writer.publish_active_ticket(old.clone()));
+    #[tokio::test]
+    async fn c3e_old_metadata_cannot_be_republished_during_or_after_switch() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let old = unique_payload(OLD);
+        let new = TicketPayload { epoch: NEW, ..old.clone() };
+        writer.send_ticket_add(old.clone(), metadata(&old)).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == OLD));
         let guard = writer.begin_ticket_transition().unwrap();
         // Simulate the actual lifecycle invalidation for this isolated ID.
-        ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(OLD, id));
-        assert!(!writer.publish_active_ticket(old.clone()));
+        assert!(ACTIVE_TICKETS.remove(&key(&old)).is_some());
+        assert!(writer.send_ticket_add(old.clone(), metadata(&old)).await.is_err());
         writer.test_epoch.as_ref().unwrap().store(NEW, Ordering::Release);
-        assert!(!writer.publish_active_ticket(TicketAuditMetadata { epoch: NEW, ..old.clone() }));
+        assert!(writer.send_ticket_add(new.clone(), metadata(&new)).await.is_err());
         drop(guard);
-        assert!(!writer.publish_active_ticket(old.clone()));
-        assert!(!crate::types::active_ticket_metadata_contains_id(id));
-        assert!(writer.publish_active_ticket(TicketAuditMetadata { epoch: NEW, ..old }));
-        assert_eq!(ACTIVE_TICKETS.remove(&crate::types::ticket_audit_key(NEW, id)).unwrap().1.epoch, NEW);
+        assert!(writer.send_ticket_add(old.clone(), metadata(&old)).await.is_err());
+        assert!(!crate::types::active_ticket_metadata_contains_id(&old.ticket_id));
+        assert!(rx.try_recv().is_err());
+        writer.send_ticket_add(new.clone(), metadata(&new)).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.epoch == NEW));
+        assert_eq!(ACTIVE_TICKETS.remove(&key(&new)).unwrap().1.epoch, NEW);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c4c3_metadata_available_at_first_tx_receive() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        let meta = metadata(&ticket);
+        let k = key(&ticket);
+        let sent_meta = meta.clone();
+        let send = tokio::spawn(async move {
+            writer.send_ticket_add(ticket, sent_meta).await
+        });
+        // Check immediately at TX receipt, before waiting for producer return.
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await.unwrap().unwrap();
+        assert!(matches!(message, NetlinkSendRequest::TicketAdd(t) if key(&t) == k));
+        assert_eq!(ACTIVE_TICKETS.remove(&k).unwrap().1, meta);
+        send.await.unwrap().unwrap();
+        assert!(!ACTIVE_TICKETS.contains_key(&k));
+    }
+
+    #[tokio::test]
+    async fn c4c3_waiting_for_capacity_is_cancellable_without_metadata() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        let k = key(&ticket);
+        let capacity = writer.tx.capacity();
+        for _ in 0..capacity {
+            writer.send_deny(99).await.unwrap();
+        }
+        let mut pending = Box::pin(writer.send_ticket_add(ticket.clone(), metadata(&ticket)));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        assert!(!ACTIVE_TICKETS.contains_key(&k));
+        drop(pending);
+        for _ in 0..capacity {
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(99)));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(writer.tx.capacity(), capacity);
+        assert!(!ACTIVE_TICKETS.contains_key(&k));
+    }
+
+    #[tokio::test]
+    async fn c4c3_closed_receiver_does_not_publish_metadata() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        let k = key(&ticket);
+        for _ in 0..writer.tx.capacity() {
+            writer.send_deny(99).await.unwrap();
+        }
+        let mut pending = Box::pin(writer.send_ticket_add(ticket.clone(), metadata(&ticket)));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        rx.close();
+        assert!(tokio::time::timeout(Duration::from_secs(5), pending)
+            .await.unwrap().is_err());
+        assert!(!ACTIVE_TICKETS.contains_key(&k));
+        assert!(writer.send_ticket_add(ticket.clone(), metadata(&ticket)).await.is_err());
+        assert!(!ACTIVE_TICKETS.contains_key(&k));
+    }
+
+    #[tokio::test]
+    async fn c4c3_duplicate_key_does_not_overwrite_or_queue_again() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        let k = key(&ticket);
+        let meta = metadata(&ticket);
+        writer.send_ticket_add(ticket.clone(), meta.clone()).await.unwrap();
+        let mut conflicting = meta.clone();
+        conflicting.object = "/different".into();
+        assert!(writer.clone().send_ticket_add(ticket.clone(), conflicting).await.is_err());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if key(&t) == k));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ACTIVE_TICKETS.remove(&k).unwrap().1, meta);
+    }
+
+    #[tokio::test]
+    async fn c4c3_mismatched_metadata_or_invalid_payload_never_queues() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let ticket = unique_payload(OLD);
+        let meta = metadata(&ticket);
+        for wrong in [
+            TicketAuditMetadata { epoch: OLD + 1, ..meta.clone() },
+            TicketAuditMetadata { ticket_id: crate::types::next_audit_ticket_id(), ..meta.clone() },
+            TicketAuditMetadata { uid: meta.uid + 1, ..meta.clone() },
+        ] {
+            assert!(writer.send_ticket_add(ticket.clone(), wrong).await.is_err());
+        }
+        for bad in [
+            TicketPayload { epoch: 0, ..ticket.clone() },
+            TicketPayload { uses_left: 0, ..ticket.clone() },
+            TicketPayload { flags: TEAL_TICKET_FLG_SESSION_BOUND, ..ticket.clone() },
+        ] {
+            assert!(writer.send_ticket_add(bad.clone(), metadata(&bad)).await.is_err());
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(!ACTIVE_TICKETS.contains_key(&key(&ticket)));
+        assert_eq!(writer.tx.capacity(), 8);
+    }
+
+    #[tokio::test]
+    async fn c4c3_only_canonical_id0_is_exempt_from_correlation() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let normal = unique_payload(OLD);
+        assert!(writer.send_id0_ticket_add(normal.clone()).await.is_err());
+        for id in ["0", "T-0", "T-invalid", "T-0000000000", "T-000000001x"] {
+            let bad = TicketPayload { ticket_id: id.into(), ..normal.clone() };
+            assert!(writer.send_id0_ticket_add(bad.clone()).await.is_err());
+            assert!(writer.send_ticket_add(bad.clone(), metadata(&bad)).await.is_err());
+            assert!(build_ticket_add(writer.family_id, &bad).is_err());
+        }
+        let id0 = TicketPayload { ticket_id: "T-000000000".into(), ..normal.clone() };
+        assert!(writer.send_ticket_add(id0.clone(), metadata(&id0)).await.is_err());
+        assert!(rx.try_recv().is_err());
+        writer.send_id0_ticket_add(id0.clone()).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if t.ticket_id == id0.ticket_id));
+        assert!(!ACTIVE_TICKETS.contains_key(&key(&id0)));
+        assert!(!ACTIVE_TICKETS.contains_key(&key(&normal)));
     }
 
     #[tokio::test]

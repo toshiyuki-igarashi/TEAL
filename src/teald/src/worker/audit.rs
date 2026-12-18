@@ -197,18 +197,16 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
     if let Some(payload) = eval_result.ticket_to_send {
         let result = if !payload.is_cacheable_for_epoch(eval_result.epoch) {
             Ok(false)
-        } else if payload.ticket_id == "T-000000000" {
-            nl_tx.send_ticket_add(payload).await.map(|_| true)
-        } else {
-            queue_ticket_for_login_context(&nl_tx, payload, req.audit_session_id, req.loginuid)
+        } else if let Some(metadata) = eval_result.ticket_metadata {
+            queue_ticket_for_login_context(&nl_tx, payload, metadata, req.audit_session_id, req.loginuid)
                 .await
+        } else {
+            // The writer rejects missing metadata for every nonzero ID.
+            nl_tx.send_id0_ticket_add(payload).await.map(|_| true)
         };
         match result {
             Ok(true) => {
                 is_cache_issued = true;
-                if let Some(metadata) = eval_result.ticket_metadata {
-                    nl_tx.publish_active_ticket(metadata);
-                }
             }
             Ok(false) => {
                 issued_ticket_id = "0".to_string();
@@ -736,9 +734,14 @@ pub(super) async fn c5e_audit_evaluation_and_gate(
     assert!(live_result.ticket_to_send.is_none());
     assert_eq!(ordinary_payload.flags, 0);
     let (writer, mut rx) = netlink::ticket_transition_test_writer(ordinary_payload.epoch);
+    let metadata = TicketAuditMetadata {
+        ticket_id: ordinary_payload.ticket_id.clone(), epoch: ordinary_payload.epoch,
+        uid: ordinary_payload.uid, ..Default::default()
+    };
     assert!(!queue_ticket_for_login_context(
         &writer,
         ordinary_payload,
+        metadata,
         dead.audit_session_id,
         dead.loginuid
     )
@@ -882,11 +885,11 @@ mod c3f_audit_req_epoch_tests {
         let req = request(Some(37));
         let payload = build_audit_not_managed_result(&req, 37).ticket_to_send.unwrap();
         let (writer, mut rx) = netlink::ticket_transition_test_writer(38);
-        assert!(writer.send_ticket_add(payload).await.is_err());
+        assert!(writer.send_id0_ticket_add(payload).await.is_err());
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         let req = request(Some(38));
         let payload = build_audit_not_managed_result(&req, 38).ticket_to_send.unwrap();
-        writer.send_ticket_add(payload).await.unwrap();
+        writer.send_id0_ticket_add(payload).await.unwrap();
         assert!(matches!(rx.try_recv().unwrap(),
             netlink::NetlinkSendRequest::TicketAdd(t) if t.epoch == 38));
     }
