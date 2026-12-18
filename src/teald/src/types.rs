@@ -73,6 +73,14 @@ pub(crate) fn ticket_audit_capacity_skips() -> u64 {
     TICKET_AUDIT_CAPACITY_SKIPS.load(Ordering::Relaxed)
 }
 
+// INFO delivery/processing counters are diagnostic, not proof of complete
+// kernel delivery. Metadata misses count accepted observations, not lost INFO.
+pub(crate) static INFO_PARSE_FAILED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static INFO_AUDIT_QUEUE_FAILED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TICKET_INFO_METADATA_MISSING: AtomicU64 = AtomicU64::new(0);
+pub(crate) static INFO_PROCESS_FAILED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static INFO_WRITE_FAILED: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct TicketAuditSweepStats {
     pub(crate) retired_evicted: usize,
@@ -1701,8 +1709,8 @@ pub struct KernelEventLog {
     pub ticket_id: u64, // <TICKET_ID>
     pub uid: u32,       // <UID>
     pub uses_left: u32, // <USES_LEFT>
-    //    pub org_dev: u64,           // <ORG_DEV>
-    //    pub org_ino: u64,           // <ORG_INO>
+    pub prog_dev: u32,
+    pub prog_ino: u64,
     pub obj_dev: u64,             // <OBJ_DEV>
     pub obj_ino: u64,             // <OBJ_INO>
     pub new_obj_dev: Option<u64>, // <NEW_OBJ_DEV>

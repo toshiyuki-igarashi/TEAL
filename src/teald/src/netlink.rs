@@ -1297,7 +1297,10 @@ pub async fn init_socket() -> Result<(
                             },
                             TealCmd::Info => match parse_info_msg(&genl) {
                                 Ok(info) => Incoming::Information(info),
-                                Err(e) => Incoming::Error(format!("INFO parse failed: {e}")),
+                                Err(e) => {
+                                    crate::types::INFO_PARSE_FAILED.fetch_add(1, Ordering::Relaxed);
+                                    Incoming::Error(format!("INFO parse failed: {e}"))
+                                }
                             },
                             _ => Incoming::Ignore,
                         },
@@ -1319,6 +1322,7 @@ pub async fn init_socket() -> Result<(
                 }
                 Incoming::Information(info) => {
                     if tx_audit.blocking_send(TealNetlinkMessage::Info(info)).is_err() {
+                        crate::types::INFO_AUDIT_QUEUE_FAILED.fetch_add(1, Ordering::Relaxed);
                         eprintln!("{}[ERROR] INFO audit channel closed", ktime_prefix());
                     }
                 }

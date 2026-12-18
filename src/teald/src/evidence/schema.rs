@@ -276,6 +276,21 @@ pub struct IssuedTicketInfo {
     pub ttl_sec: u64,      // 3600 など
 }
 
+/// Correlation describes teald's metadata lookup, not an authorization verdict.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketCorrelationStatus {
+    Matched,
+    MetadataMissing,
+}
+
+/// Program identity supplied by the kernel ticket INFO, not a path lookup.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KernelProgramIdentity {
+    pub device_id: u32,
+    pub inode: u64,
+}
+
 /// チケット参照 (Ticket Reference)
 /// Fast Path において、承認の根拠となったチケット情報を記録する。
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -291,6 +306,14 @@ pub struct TicketRef {
     /// 適用されているポリシー名 (または "cached")
     /// ※ チケット発行時に決定されたルール名
     pub policy_rule: String,
+
+    /// Absent in legacy logs; do not infer a successful correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_status: Option<TicketCorrelationStatus>,
+
+    /// The kernel's program identity, independent of issuance metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_program: Option<KernelProgramIdentity>,
 }
 
 // 過去の実ログと同一構造を使い、JSONLの互換性を確認する回帰テスト。
@@ -392,6 +415,8 @@ mod auth_info_compatibility_tests {
         match entry.auth_info {
             AuthInfo::FastPath { ticket_context } => {
                 assert_eq!(ticket_context.ticket_id, "T-000000001");
+                assert_eq!(ticket_context.correlation_status, None);
+                assert_eq!(ticket_context.kernel_program, None);
             }
             _ => panic!("expected FastPath"),
         }

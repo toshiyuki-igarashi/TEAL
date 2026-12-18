@@ -24,7 +24,7 @@ use teal_policy_engine::raw::{
     RawRule, RawSubject, RawTicketProfile,
 };
 use teal_policy_engine::types::{Action, AuditLevel, Effect, RuleType, SystemType};
-use teald::evidence::schema::{AuditLogEntry, AuthInfo, LogType};
+use teald::evidence::schema::{AuditLogEntry, AuthInfo, LogType, TicketCorrelationStatus};
 
 /// ユーザー入力を相対時間 ("15m", "2h") または 絶対時間 (RFC3339) として解釈するパーサー
 fn parse_time(s: &str) -> std::result::Result<DateTime<Utc>, String> {
@@ -241,9 +241,18 @@ fn extract_rule_id(entry: &AuditLogEntry) -> &str {
     }
 }
 
+/// An explicit metadata miss differs from an older log without this field.
+fn ticket_metadata_missing(entry: &AuditLogEntry) -> bool {
+    matches!(&entry.auth_info, AuthInfo::FastPath { ticket_context }
+        if ticket_context.correlation_status == Some(TicketCorrelationStatus::MetadataMissing))
+}
+
 fn extract_result(entry: &AuditLogEntry) -> String {
     match &entry.auth_info {
         // Fast Path の場合: チケットを使用して実行された＝自動的に許可(キャッシュヒット)
+        AuthInfo::FastPath { .. } if ticket_metadata_missing(entry) => {
+            "FAST PATH (METADATA MISSING)".to_string()
+        }
         AuthInfo::FastPath { .. } => "FAST PATH".to_string(),
         AuthInfo::KernelRejection { .. } => "DENY".to_string(),
         // Slow Path の場合: ポリシーエンジンによる判定結果（Effect::Allow または Deny）を返す
@@ -678,6 +687,12 @@ fn collect_profile_events(
 
         // 2. deny-only フィルタ (--deny-only)
         if deny_only && extract_result(&entry) != "DENY" {
+            continue;
+        }
+
+        // Evidence without concrete issuance context cannot generate a policy
+        // rule, including anti-storm rules.
+        if ticket_metadata_missing(&entry) {
             continue;
         }
 
@@ -1267,6 +1282,11 @@ fn resolve_target_path(entry: &AuditLogEntry, index: &TicketIndex) -> (String, O
     let object = &entry.syscall_context.object;
     if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired) {
         if let AuthInfo::FastPath { ref ticket_context } = entry.auth_info {
+            if ticket_metadata_missing(entry) {
+                // Do not silently equate a parent approval or matcher with
+                // the actual request when teald explicitly lacked metadata.
+                return ("UNKNOWN (Metadata Missing)".to_string(), None);
+            }
             let parent = index.get(&(entry.epoch, ticket_context.ticket_id.clone()));
             // Prefer the issuance REQ saved in this record. The parent is
             // only a compatibility fallback for incomplete older records.
@@ -1695,5 +1715,61 @@ mod c4c2_actual_path_tests {
             assert_eq!(resolve_target_path(&entry, &index),
                 ("tcp://192.0.2.1:443".into(), None));
         }
+    }
+}
+
+#[cfg(test)]
+mod c4d4_missing_ticket_metadata_tests {
+    use super::*;
+
+    fn missing_info(log_type: &str) -> String {
+        serde_json::json!({
+            "ver":"1.5", "id":"unknown-info", "type":log_type,
+            "ts":"2026-12-17T07:00:00Z", "host":"test", "epoch":15,
+            "syscall_context":{
+                "uid":1001,"user":"test","pid":0,"action":"-",
+                "subject":{"path":"-","hash":"HASH_NOT_CALCULATED"},
+                "object":{"kind":"unknown","path":"-","inode":123,"device_id":10}
+            },
+            "ticket_context":{
+                "ticket_id":"T-000000042","uses_left":3,"policy_rule":"-",
+                "correlation_status":"metadata_missing",
+                "kernel_program":{"device_id":0,"inode":456}
+            }
+        }).to_string()
+    }
+
+    #[test]
+    fn c4d4_missing_metadata_remains_visible_without_parent_path_fabrication() {
+        let mut index = TicketIndex::new();
+        index.insert((15, "T-000000042".into()), TicketMetadata {
+            original_path: "/parent/from".into(), new_path: Some("/parent/to".into()),
+        });
+        index.insert((16, "T-000000042".into()), TicketMetadata {
+            original_path: "/other/epoch".into(), new_path: None,
+        });
+        for kind in ["TICKET_CONSUMED", "TICKET_EXPIRED"] {
+            let entry = process_log_line(&missing_info(kind), &mut index).unwrap();
+            assert_eq!(extract_log_type(&entry), kind);
+            assert_eq!(extract_result(&entry), "FAST PATH (METADATA MISSING)");
+            assert_eq!(extract_ticket_id(&entry), "T-000000042");
+            assert_eq!(extract_rule_id(&entry), "-");
+            assert_eq!(entry.epoch, 15);
+            assert_eq!(resolve_target_path(&entry, &index),
+                ("UNKNOWN (Metadata Missing)".into(), None));
+        }
+        assert!(index.contains_key(&(16, "T-000000042".into())));
+    }
+
+    #[test]
+    fn c4d4_profile_never_generates_rules_from_uncorrelated_info() {
+        let path = std::env::temp_dir().join(format!("teal-c4d4-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("{}\n{}\n", missing_info("TICKET_CONSUMED"),
+            missing_info("TICKET_EXPIRED"))).unwrap();
+        let allow = collect_profile_events(&path, None, ProfileTarget::AllowDraft, false, None);
+        let storm = collect_profile_events(&path, None, ProfileTarget::AntiStorm, false, None);
+        std::fs::remove_file(path).unwrap();
+        assert!(allow.unwrap().is_empty());
+        assert!(storm.unwrap().is_empty());
     }
 }

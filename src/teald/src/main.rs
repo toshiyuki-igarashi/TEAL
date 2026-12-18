@@ -267,7 +267,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "c3f-test-hold")]
     eprintln!("{}[WARN] C3F_TEST_BUILD: lab only; opt in with TEAL_C3F_TEST_HOLD=1", ktime_prefix());
 
-    // Until kernel mode and Guard are verified, discard audit traffic.
+    // Until kernel mode and Guard are verified, discard AUDIT REQs, not INFO.
     // Kernel ENFORCE, if previously set, remains active throughout.
     set_daemon_mode(DaemonMode::Drain);
 

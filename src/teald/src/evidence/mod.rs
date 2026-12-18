@@ -32,7 +32,7 @@ use teal_policy_engine::util::{ktime_prefix, u32_to_str, uid_to_name};
 
 use self::schema::{
     AuditLogEntry, AuthInfo, IssuedTicketInfo, LogType, ObjectInfo, PolicyEvalResult, SubjectInfo,
-    SyscallContext, TicketRef, KernelRejectionInfo,
+    SyscallContext, TicketRef, KernelRejectionInfo, KernelProgramIdentity, TicketCorrelationStatus,
 };
 use crate::ai::collector::{collect_ai_event, run_ai_analysis_worker, AiCollector};
 use crate::ai::types::AiEvent;
@@ -80,6 +80,9 @@ impl EvidenceManager {
         let writer_handle = task::spawn(async move {
             while let Some(entry) = rx.recv().await {
                 if let Err(e) = storage::write_log(&entry) {
+                    if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired | LogType::EpochMismatch) {
+                        crate::types::INFO_WRITE_FAILED.fetch_add(1, Ordering::Relaxed);
+                    }
                     eprintln!("{}[ERROR] Log Write Error: {}", ktime_prefix(), e);
                     continue;
                 }
@@ -157,8 +160,7 @@ impl EvidenceManager {
     /// Disk persistence is performed by the existing evidence writer.
     pub async fn log_epoch_mismatch_static(event: crate::netlink::EpochMismatchEvent) -> anyhow::Result<()> {
         let entry = Self::epoch_mismatch_entry(event)?;
-        Self::instance().send_entry(entry).await;
-        Ok(())
+        Self::instance().send_entry_checked(entry).await
     }
 
     fn epoch_mismatch_entry(event: crate::netlink::EpochMismatchEvent) -> anyhow::Result<AuditLogEntry> {
@@ -225,48 +227,62 @@ impl EvidenceManager {
     pub async fn log_fast_path_static(
         log_type: LogType,
         event_log: &KernelEventLog,
-        ticket: &TicketAuditMetadata,
-    ) -> anyhow::Result<()> {
-        // グローバルインスタンス経由で送信
-        Self::instance()
-            .enqueue_fast_path(log_type, event_log, ticket)
-            .await
-    }
-
-    /// Fast Path (チケット消費時) のログ記録
-    /// 軽量化のため args は無し、TicketID参照のみ
-    async fn enqueue_fast_path(
-        &self,
-        log_type: LogType,
-        event_log: &KernelEventLog,
-        ticket: &TicketAuditMetadata,
+        ticket: Option<&TicketAuditMetadata>,
     ) -> anyhow::Result<()> {
         let entry = Self::fast_path_entry(log_type, event_log, ticket)?;
-        self.send_entry(entry).await;
-        Ok(())
+        Self::instance().send_entry_checked(entry).await
     }
 
+    /// The INFO itself is evidence even when its issuance metadata has been
+    /// evicted or lost on restart. Never fabricate a path, rule or operation.
     fn fast_path_entry(
         log_type: LogType,
         event_log: &KernelEventLog,
-        ticket: &TicketAuditMetadata,
+        ticket: Option<&TicketAuditMetadata>,
     ) -> anyhow::Result<AuditLogEntry> {
         anyhow::ensure!(
-            event_log.epoch != 0 && ticket.epoch == event_log.epoch &&
-            event_log.ticket_id != 0 &&
-            ticket.ticket_id == format!("T-{:09}", event_log.ticket_id),
-            "ticket INFO correlation identity mismatch"
+            matches!(log_type, LogType::TicketConsumed | LogType::TicketExpired),
+            "invalid ticket INFO log type"
         );
+        anyhow::ensure!(event_log.epoch != 0 && event_log.ticket_id != 0,
+            "invalid ticket INFO identity");
+        let ticket_id = format!("T-{:09}", event_log.ticket_id);
+        if let Some(ticket) = ticket {
+            anyhow::ensure!(
+                ticket.epoch == event_log.epoch && ticket.ticket_id == ticket_id,
+                "ticket INFO correlation identity mismatch"
+            );
+        }
         let ts = chrono::DateTime::<Utc>::from_timestamp(
             (event_log.event_time_ns / 1_000_000_000) as i64,
             (event_log.event_time_ns % 1_000_000_000) as u32,
         ).ok_or_else(|| anyhow::anyhow!("invalid ticket INFO event timestamp"))?;
 
-        // Hash取得
-        let hash = ticket
-            .origin_program_sha256
-            .clone()
-            .unwrap_or_else(|| "HASH_NOT_CALCULATED".to_string());
+        let subject = match ticket {
+            Some(ticket) => SubjectInfo {
+                path: ticket.origin_program.clone(),
+                hash: ticket.origin_program_sha256.clone()
+                    .unwrap_or_else(|| "HASH_NOT_CALCULATED".to_string()),
+                applet: ticket.origin_applet.clone(),
+                script_path: ticket.origin_script.clone(),
+                args: None,
+                session_tty: None,
+            },
+            None => SubjectInfo {
+                path: "-".into(),
+                hash: "HASH_NOT_CALCULATED".into(),
+                applet: None,
+                script_path: None,
+                args: None,
+                session_tty: None,
+            },
+        };
+
+        let correlation_status = if ticket.is_some() {
+            TicketCorrelationStatus::Matched
+        } else {
+            TicketCorrelationStatus::MetadataMissing
+        };
 
         Ok(AuditLogEntry {
             ver: "1.5".to_string(),
@@ -278,42 +294,33 @@ impl EvidenceManager {
             transaction_id: None,
             syscall_context: SyscallContext {
                 uid: event_log.uid,
-                user: uid_to_name(event_log.uid).unwrap_or_else(|_| "".to_string()),
-                pid: 0,                  // pid: u32 => TODO: INFO より
-                action: "-".to_string(), // [TODO] INFOより
-                subject: SubjectInfo {
-                    path: ticket.origin_program.to_string(),
-                    hash,
-                    applet: ticket.origin_applet.clone(),
-                    script_path: ticket.origin_script.clone(),
-                    args: None,
-                    session_tty: None,
-                },
+                user: uid_to_name(event_log.uid).unwrap_or_else(|_| event_log.uid.to_string()),
+                pid: 0,                  // unavailable from ticket INFO
+                action: "-".to_string(), // unavailable from ticket INFO
+                subject,
                 object: ObjectInfo {
-                    kind: u32_to_str(ticket.op_mask),
-                    path: ticket.object.clone(),
-
-                    // ソース (移動元) --- 物理的な実体 (Reality) ---
+                    kind: ticket.map(|t| u32_to_str(t.op_mask)).unwrap_or_else(|| "unknown".into()),
+                    path: ticket.map(|t| t.object.clone()).unwrap_or_else(|| "-".into()),
                     inode: event_log.obj_ino,
                     device_id: event_log.obj_dev,
-
-                    // 移動先についても event_log が情報を持っていれば優先する
-                    // (なければ ticket の情報をセカンダリとして使う)
-                    new_path: ticket.new_object.clone(),
-                    new_inode: event_log
-                        .new_obj_ino
-                        .or(ticket.new_object_id.map(|e| e.ino)),
-                    new_device_id: event_log
-                        .new_obj_dev
-                        .or(ticket.new_object_id.map(|e| e.dev)),
+                    new_path: ticket.and_then(|t| t.new_object.clone()),
+                    new_inode: event_log.new_obj_ino
+                        .or_else(|| ticket.and_then(|t| t.new_object_id.map(|e| e.ino))),
+                    new_device_id: event_log.new_obj_dev
+                        .or_else(|| ticket.and_then(|t| t.new_object_id.map(|e| e.dev))),
                 },
             },
             environment_context: None,
             auth_info: AuthInfo::FastPath {
                 ticket_context: TicketRef {
-                    ticket_id: format!("T-{:09}", event_log.ticket_id),
+                    ticket_id,
                     uses_left: event_log.uses_left,
-                    policy_rule: "cached".to_string(),
+                    policy_rule: if ticket.is_some() { "cached".into() } else { "-".into() },
+                    correlation_status: Some(correlation_status),
+                    kernel_program: Some(KernelProgramIdentity {
+                        device_id: event_log.prog_dev,
+                        inode: event_log.prog_ino,
+                    }),
                 },
             },
         })
@@ -664,28 +671,19 @@ impl EvidenceManager {
 
     /// 共通の送信ロジック
     async fn send_entry(&self, entry: AuditLogEntry) {
-        let tx = match self.tx.lock() {
-            Ok(guard) => guard.clone(),
-            Err(_) => {
-                eprintln!("{}[ERROR] EvidenceManager lock poisoned", ktime_prefix());
-                return;
-            }
-        };
-
-        if let Some(tx) = tx {
-            if let Err(e) = tx.send(entry).await {
-                eprintln!(
-                    "{}[ERROR] Evidence: Failed to send log: {}",
-                    ktime_prefix(),
-                    e
-                );
-            }
-        } else {
-            eprintln!(
-                "{}[ERROR] Audit event produced after logger shutdown",
-                ktime_prefix()
-            );
+        if let Err(e) = self.send_entry_checked(entry).await {
+            eprintln!("{}[ERROR] Evidence: Failed to send log: {}", ktime_prefix(), e);
         }
+    }
+
+    /// Success means queue admission, not persistence or fsync.
+    async fn send_entry_checked(&self, entry: AuditLogEntry) -> anyhow::Result<()> {
+        let tx = self.tx.lock()
+            .map_err(|_| anyhow::anyhow!("EvidenceManager lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Audit event produced after logger shutdown"))?;
+        tx.send(entry).await
+            .map_err(|_| anyhow::anyhow!("Evidence writer channel closed"))
     }
 
     pub async fn shutdown_global() -> std::io::Result<()> {
@@ -1136,20 +1134,20 @@ mod c4b_fast_path_evidence_tests {
         };
         let mut info = KernelEventLog {
             ticket_id: 42, epoch: 15, event_time_ns: 1_765_000_000_123_456_789,
-            uid: 1001, uses_left: 1, obj_dev: 10, obj_ino: 123,
+            uid: 1001, uses_left: 1, prog_dev: 3, prog_ino: 9, obj_dev: 10, obj_ino: 123,
             new_obj_dev: None, new_obj_ino: None,
         };
         for kind in [LogType::TicketConsumed, LogType::TicketExpired] {
-            let entry = EvidenceManager::fast_path_entry(kind, &info, &ticket).unwrap();
+            let entry = EvidenceManager::fast_path_entry(kind, &info, Some(&ticket)).unwrap();
             assert_eq!(entry.epoch, 15);
             assert_eq!(entry.ts.timestamp_nanos_opt(), Some(1_765_000_000_123_456_789));
             assert_eq!(entry.syscall_context.object.path, "/tmp/test");
         }
         info.epoch = 16;
-        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &ticket).is_err());
+        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, Some(&ticket)).is_err());
         info.epoch = 15;
         info.ticket_id = 43;
-        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &ticket).is_err());
+        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, Some(&ticket)).is_err());
     }
 }
 
@@ -1176,10 +1174,10 @@ mod c4c1_audit_metadata_tests {
         };
         let mut info = KernelEventLog {
             ticket_id: 42, epoch: 15, event_time_ns: 1_765_000_000_123_456_789,
-            uid: 1002, uses_left: 2, obj_dev: 10, obj_ino: 123,
+            uid: 1002, uses_left: 2, prog_dev: 3, prog_ino: 9, obj_dev: 10, obj_ino: 123,
             new_obj_dev: Some(99), new_obj_ino: Some(100),
         };
-        let entry = EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, &metadata).unwrap();
+        let entry = EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, Some(&metadata)).unwrap();
         assert_eq!(entry.syscall_context.uid, 1002);
         assert_eq!(entry.syscall_context.subject.path, "/usr/bin/mv");
         assert_eq!(entry.syscall_context.subject.hash, "hash");
@@ -1196,7 +1194,7 @@ mod c4c1_audit_metadata_tests {
         assert_eq!(ticket_context.uses_left, 2);
         info.new_obj_dev = None;
         info.new_obj_ino = None;
-        let terminal = EvidenceManager::fast_path_entry(LogType::TicketExpired, &info, &metadata).unwrap();
+        let terminal = EvidenceManager::fast_path_entry(LogType::TicketExpired, &info, Some(&metadata)).unwrap();
         assert_eq!(terminal.syscall_context.object.new_device_id, Some(7));
         assert_eq!(terminal.syscall_context.object.new_inode, Some(8));
     }
@@ -1233,5 +1231,103 @@ mod c4c1_audit_metadata_tests {
         assert_eq!(policy_eval.decision, Effect::Deny);
         assert!(policy_eval.issued_ticket.is_none());
         assert_eq!(mpa_proof.threshold, 1);
+    }
+}
+
+#[cfg(test)]
+mod c4d4_ticket_info_evidence_tests {
+    use super::*;
+
+    fn wire_info() -> KernelEventLog {
+        KernelEventLog {
+            epoch: 15, ticket_id: 42, event_time_ns: 1_765_000_000_123_456_789,
+            uid: 1002, uses_left: 7, prog_dev: 4, prog_ino: 123,
+            obj_dev: 10, obj_ino: 456, new_obj_dev: Some(0), new_obj_ino: Some(789),
+        }
+    }
+
+    #[test]
+    fn c4d4_missing_metadata_preserves_wire_facts_without_inventing_context() {
+        let info = wire_info();
+        for kind in [LogType::TicketConsumed, LogType::TicketExpired] {
+            let entry = EvidenceManager::fast_path_entry(kind.clone(), &info, None).unwrap();
+            let json = serde_json::to_value(entry).unwrap();
+            assert_eq!(json["ticket_context"]["correlation_status"], "metadata_missing");
+            assert_eq!(json["ticket_context"]["policy_rule"], "-");
+            assert!(json.get("policy_eval").is_none());
+            assert!(json.get("mpa_proof").is_none());
+            let restored: AuditLogEntry = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.log_type, kind);
+            assert_eq!(restored.epoch, info.epoch);
+            assert_eq!(restored.ts.timestamp_nanos_opt(), Some(info.event_time_ns as i64));
+            let ctx = &restored.syscall_context;
+            assert_eq!(ctx.uid, info.uid);
+            assert_eq!(ctx.pid, 0);
+            assert_eq!(ctx.action, "-");
+            assert_eq!(ctx.subject.path, "-");
+            assert_eq!(ctx.subject.hash, "HASH_NOT_CALCULATED");
+            assert!(ctx.subject.applet.is_none() && ctx.subject.script_path.is_none());
+            assert_eq!(ctx.object.path, "-");
+            assert_eq!(ctx.object.kind, "unknown");
+            assert_eq!(ctx.object.device_id, info.obj_dev);
+            assert_eq!(ctx.object.inode, info.obj_ino);
+            assert!(ctx.object.new_path.is_none());
+            assert_eq!(ctx.object.new_device_id, Some(0));
+            assert_eq!(ctx.object.new_inode, Some(789));
+            assert!(collect_ai_event(&restored).is_none());
+            let AuthInfo::FastPath { ticket_context } = restored.auth_info else {
+                panic!("expected ticket evidence");
+            };
+            assert_eq!(ticket_context.ticket_id, "T-000000042");
+            assert_eq!(ticket_context.uses_left, 7);
+            assert_eq!(ticket_context.kernel_program, Some(KernelProgramIdentity {
+                device_id: info.prog_dev, inode: info.prog_ino,
+            }));
+        }
+    }
+
+    #[test]
+    fn c4d4_matched_info_preserves_existing_context_and_labels_correlation() {
+        let info = wire_info();
+        let metadata = TicketAuditMetadata {
+            epoch: 15, ticket_id: "T-000000042".into(),
+            origin_program: "/usr/bin/mv".into(), object: "/actual/source".into(),
+            new_object: Some("/actual/destination".into()),
+            ..Default::default()
+        };
+        let entry = EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, Some(&metadata)).unwrap();
+        assert_eq!(entry.syscall_context.subject.path, metadata.origin_program);
+        assert_eq!(entry.syscall_context.object.path, metadata.object);
+        assert_eq!(entry.syscall_context.object.new_path, metadata.new_object);
+        let AuthInfo::FastPath { ticket_context } = entry.auth_info else { panic!("expected FastPath") };
+        assert_eq!(ticket_context.correlation_status, Some(TicketCorrelationStatus::Matched));
+        assert_eq!(ticket_context.policy_rule, "cached");
+    }
+
+    #[test]
+    fn c4d4_missing_metadata_does_not_bypass_wire_identity_checks() {
+        let mut info = wire_info();
+        assert!(EvidenceManager::fast_path_entry(LogType::AccessDenied, &info, None).is_err());
+        info.ticket_id = 0;
+        assert!(EvidenceManager::fast_path_entry(LogType::TicketConsumed, &info, None).is_err());
+        info.ticket_id = 42;
+        info.epoch = 0;
+        assert!(EvidenceManager::fast_path_entry(LogType::TicketExpired, &info, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn c4d4_evidence_admission_reports_queue_failure() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let manager = EvidenceManager {
+            tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None),
+        };
+        let entry = || EvidenceManager::fast_path_entry(LogType::TicketConsumed, &wire_info(), None).unwrap();
+        manager.send_entry_checked(entry()).await.unwrap();
+        let queued = rx.recv().await.unwrap();
+        assert_eq!(queued.epoch, 15);
+        drop(rx);
+        assert!(manager.send_entry_checked(entry()).await.is_err());
+        manager.tx.lock().unwrap().take();
+        assert!(manager.send_entry_checked(entry()).await.is_err());
     }
 }

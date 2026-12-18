@@ -6,6 +6,7 @@
  */
 use anyhow::Result;
 use std::fs;
+use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 
 use crate::bundle::{policy_snapshot, PolicySnapshot};
@@ -44,9 +45,10 @@ pub async fn audit_worker_loop(
             // A) カーネルから直接飛んできた AUDIT要求 や INFOログ
             // --------------------------------------------------------
             Some(msg) = rx_audit.recv() => {
-                // ドレインモード中なら、重い処理 (spawn / handle_audit_req) を一切行わず即破棄！
-                if is_drain() {
-                    continue;   // バッファから読み出すだけで即座に捨てる
+                // DRAIN suppresses policy evaluation of boot-storm REQs, not
+                // already-confirmed kernel INFO evidence.
+                if suppress_drain_request(&msg, is_drain()) {
+                    continue;
                 }
 
                 match msg {
@@ -61,6 +63,7 @@ pub async fn audit_worker_loop(
                         // カーネルで確定した事実の通知（INFO）
                         tokio::spawn(async move {
                             if let Err(e) = handle_kernel_info(nl_info).await {
+                                crate::types::INFO_PROCESS_FAILED.fetch_add(1, Ordering::Relaxed);
                                 eprintln!("[ERROR] Info processing failed: {}", e);
                             }
                         });
@@ -80,6 +83,22 @@ pub async fn audit_worker_loop(
     }
 }
 
+fn suppress_drain_request(msg: &TealNetlinkMessage, draining: bool) -> bool {
+    draining && matches!(msg, TealNetlinkMessage::Req(_))
+}
+
+fn info_health_counters() -> [u64; 5] {
+    use crate::types::{
+        INFO_PARSE_FAILED, INFO_AUDIT_QUEUE_FAILED, TICKET_INFO_METADATA_MISSING,
+        INFO_PROCESS_FAILED, INFO_WRITE_FAILED,
+    };
+    [INFO_PARSE_FAILED.load(Ordering::Relaxed),
+        INFO_AUDIT_QUEUE_FAILED.load(Ordering::Relaxed),
+        TICKET_INFO_METADATA_MISSING.load(Ordering::Relaxed),
+        INFO_PROCESS_FAILED.load(Ordering::Relaxed),
+        INFO_WRITE_FAILED.load(Ordering::Relaxed)]
+}
+
 /// Run independently of AUDIT/ENFORCE/Drain and off the async I/O path.
 /// Log bounded aggregate diagnostics instead of a warning for every skipped
 /// cache at capacity. Counters are per teald process.
@@ -97,8 +116,17 @@ pub async fn ticket_audit_sweep_loop() {
     let mut expiry_unconfirmed_total = 0u64;
     let mut not_sent_total = 0u64;
     let mut queue_timeout_total = 0u64;
+    let mut previous_info = [0u64; 5];
     loop {
         interval.tick().await;
+        let info = info_health_counters();
+        if info != previous_info {
+            eprintln!(
+                "{}[INFO] INFO_AUDIT_HEALTH parse_failed_total={} audit_queue_failed_total={} ticket_metadata_missing_total={} processing_failed_total={} write_failed_total={}",
+                ktime_prefix(), info[0], info[1], info[2], info[3], info[4],
+            );
+            previous_info = info;
+        }
         match tokio::task::spawn_blocking(|| {
             let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
             let stats = sweep_ticket_audit_records(
@@ -550,61 +578,44 @@ fn ticket_info_metadata(
     expired: bool,
 ) -> Option<TicketAuditMetadata> {
     let key = crate::types::ticket_audit_key(info.epoch, &format!("T-{:09}", info.ticket_id));
-    store.get_mut(&key).map(|mut record| {
+    store.get_mut(&key).and_then(|mut record| {
+        if record.metadata.epoch != info.epoch || record.metadata.ticket_id != key.1 {
+            return None;
+        }
         record.observe_info(expired || info.uses_left == 0, std::time::Instant::now());
-        record.metadata.clone()
+        Some(record.metadata.clone())
     })
 }
 
 /// Fast Path ticket evidence (including delayed INFO for retired records).
 async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
-    let ticket_id = format!("T-{:09}", info.ticket_id);
-    let event_name = if expired { "EXPIRED" } else { "CONSUMED" };
-    let target_ticket = ticket_info_metadata(&TICKET_AUDIT_RECORDS, &info, expired);
-
-    // 2. ロックを持たない安全な状態で、重い非同期ログ出力を実行
-    if let Some(ticket) = target_ticket {
-        // EvidenceManager に渡すための互換構造体 (KernelEventLog) に詰め替える
-        let event_log = KernelEventLog {
-            epoch: info.epoch,
-            event_time_ns: info.event_time_ns,
-            ticket_id: info.ticket_id,
-            uid: info.uid,
-            uses_left: info.uses_left,
-            obj_dev: info.target_dev as u64,
-            obj_ino: info.target_ino,
-            new_obj_dev: if info.new_target_dev != 0 {
-                Some(info.new_target_dev as u64)
-            } else {
-                None
-            },
-            new_obj_ino: if info.new_target_ino != 0 {
-                Some(info.new_target_ino)
-            } else {
-                None
-            },
-        };
-
-        match event_name {
-            "EXPIRED" => {
-                EvidenceManager::log_fast_path_static(LogType::TicketExpired, &event_log, &ticket)
-                    .await?;
-            }
-            "CONSUMED" => {
-                EvidenceManager::log_fast_path_static(LogType::TicketConsumed, &event_log, &ticket)
-                    .await?;
-            }
-            _ => {}
-        }
-    } else {
-        eprintln!(
-            "{}[WARN] Received kernel event for unknown ticket id: {} epoch={} event={}",
-            ktime_prefix(),
-            ticket_id, info.epoch, event_name
-        );
+    let ticket = ticket_info_metadata(&TICKET_AUDIT_RECORDS, &info, expired);
+    if ticket.is_none() {
+        crate::types::TICKET_INFO_METADATA_MISSING.fetch_add(1, Ordering::Relaxed);
     }
+    // The lookup guard has been released before asynchronous evidence admission.
+    let log_type = if expired { LogType::TicketExpired } else { LogType::TicketConsumed };
+    let event_log = ticket_event_log(&info);
+    EvidenceManager::log_fast_path_static(log_type, &event_log, ticket.as_ref()).await
+}
 
-    Ok(())
+/// A zero device number can be meaningful if a nonzero inode is supplied.
+/// Only the all-zero pair is the wire convention for no destination.
+fn ticket_event_log(info: &TicketInfo) -> KernelEventLog {
+    let has_destination = info.new_target_dev != 0 || info.new_target_ino != 0;
+    KernelEventLog {
+        epoch: info.epoch,
+        event_time_ns: info.event_time_ns,
+        ticket_id: info.ticket_id,
+        uid: info.uid,
+        uses_left: info.uses_left,
+        prog_dev: info.prog_dev,
+        prog_ino: info.prog_ino,
+        obj_dev: info.target_dev as u64,
+        obj_ino: info.target_ino,
+        new_obj_dev: has_destination.then_some(info.new_target_dev as u64),
+        new_obj_ino: has_destination.then_some(info.new_target_ino),
+    }
 }
 
 async fn process_resolved_event(
@@ -1089,5 +1100,63 @@ mod c4c4_retired_ticket_info_tests {
         assert!(ticket_info_metadata(&store, &info(15, 0), false).is_some());
         assert!(ticket_info_metadata(&store, &info(15, 1), true).is_some());
         assert_eq!(store.get(&old).unwrap().retired_at, Some(first));
+    }
+}
+
+#[cfg(test)]
+mod c4d4_ticket_info_worker_tests {
+    use super::*;
+    use crate::types::{ticket_audit_key, TicketAuditRecord};
+
+    #[test]
+    fn c4d4_drain_suppresses_req_but_preserves_all_info_subtypes() {
+        let req = TealNetlinkMessage::Req(Box::new(TealReq::default()));
+        assert!(suppress_drain_request(&req, true));
+        assert!(!suppress_drain_request(&req, false));
+        for info in [
+            TealInfo::TicketConsumed(TicketInfo::default()),
+            TealInfo::TicketExpired(TicketInfo::default()),
+            TealInfo::EpochMismatch(Box::new(crate::netlink::EpochMismatchEvent {
+                req: TealReq::default(), decision_epoch: 15, kernel_epoch: 16, event_time_ns: 1,
+            })),
+        ] {
+            let msg = TealNetlinkMessage::Info(info);
+            assert!(!suppress_drain_request(&msg, true));
+            assert!(!suppress_drain_request(&msg, false));
+        }
+    }
+
+    #[test]
+    fn c4d4_wire_destination_preserves_partial_zero_identity() {
+        let mut info = TicketInfo {
+            epoch: 15, ticket_id: 42, event_time_ns: 123, uid: 1002,
+            prog_dev: 10, prog_ino: 20, target_dev: 30, target_ino: 40,
+            new_target_dev: 0, new_target_ino: 50, ..Default::default()
+        };
+        let event = ticket_event_log(&info);
+        assert_eq!((event.prog_dev, event.prog_ino), (10, 20));
+        assert_eq!((event.obj_dev, event.obj_ino), (30, 40));
+        assert_eq!((event.new_obj_dev, event.new_obj_ino), (Some(0), Some(50)));
+        info.new_target_dev = 60;
+        info.new_target_ino = 0;
+        let event = ticket_event_log(&info);
+        assert_eq!((event.new_obj_dev, event.new_obj_ino), (Some(60), Some(0)));
+        info.new_target_dev = 0;
+        let event = ticket_event_log(&info);
+        assert_eq!((event.new_obj_dev, event.new_obj_ino), (None, None));
+    }
+
+    #[test]
+    fn c4d4_mismatched_metadata_is_not_used_or_observed() {
+        let store = TicketAuditStore::new();
+        let key = ticket_audit_key(15, "T-000000042");
+        store.insert(key.clone(), TicketAuditRecord::new(TicketAuditMetadata {
+            epoch: 16, ticket_id: "T-000000042".into(), ..Default::default()
+        }));
+        let info = TicketInfo { epoch: 15, ticket_id: 42, uses_left: 0, ..Default::default() };
+        assert!(ticket_info_metadata(&store, &info, true).is_none());
+        let record = store.get(&key).unwrap();
+        assert!(record.retired_at.is_none());
+        assert_eq!(record.dispatch, crate::types::TicketAuditDispatch::Queued);
     }
 }
