@@ -9,6 +9,7 @@ use tokio::fs::File;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -53,6 +54,73 @@ pub fn ticket_audit_key(epoch: u32, ticket_id: &str) -> TicketAuditKey {
 pub(crate) type TicketAuditStore = DashMap<TicketAuditKey, TicketAuditRecord>;
 
 pub(crate) static TICKET_AUDIT_RECORDS: Lazy<TicketAuditStore> = Lazy::new(DashMap::new);
+
+// Initial lab defaults, to be tuned from workload measurements. This bounds
+// record count, not the exact byte size of variable-length audit metadata.
+pub(crate) const TICKET_AUDIT_MAX_RECORDS: usize = 65_536;
+pub(crate) const TICKET_AUDIT_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const TICKET_AUDIT_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+static TICKET_AUDIT_CAPACITY_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_ticket_audit_capacity_skip() {
+    TICKET_AUDIT_CAPACITY_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn ticket_audit_capacity_skips() -> u64 {
+    TICKET_AUDIT_CAPACITY_SKIPS.load(Ordering::Relaxed)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TicketAuditSweepStats {
+    pub(crate) retired_evicted: usize,
+    pub(crate) expiry_unconfirmed_evicted: usize,
+}
+
+/// Best-effort audit retention only; neither authorization revocation nor
+/// proof of kernel deletion. Sweep under shard locks so a concurrent INFO
+/// either copies the metadata or finds it evicted, without a check/remove race.
+pub(crate) fn sweep_ticket_audit_records(
+    store: &TicketAuditStore,
+    now: Instant,
+    wall_seconds: Option<u64>,
+    grace: Duration,
+) -> TicketAuditSweepStats {
+    let mut stats = TicketAuditSweepStats::default();
+    let elapsed = |since: Instant| {
+        now.checked_duration_since(since).is_some_and(|age| age >= grace)
+    };
+    store.retain(|_, record| {
+        if let Some(retired_at) = record.retired_at {
+            if elapsed(retired_at) {
+                stats.retired_evicted += 1;
+                return false;
+            }
+            return true;
+        }
+
+        // Kernel expiry is strictly now > expires_at (not >=).
+        // No deadline yet (queued/unsent), unlimited or insufficient wall
+        // clock evidence cannot enter the expiry fallback. C4d3 handles
+        // confirmed TX failure separately. Recheck every sweep; a rollback
+        // observed at or before the deadline cancels this grace candidate.
+        let expired = matches!((record.wire_expires_at, wall_seconds),
+            (Some(expiry), Some(wall)) if expiry != u64::MAX && wall > expiry);
+        if !expired {
+            record.expiry_observed_at = None;
+            return true;
+        }
+
+        // A wall clock observation is not a terminal INFO. Do not set
+        // retired_at or claim the kernel deleted the ticket.
+        let observed = *record.expiry_observed_at.get_or_insert(now);
+        if elapsed(observed) {
+            stats.expiry_unconfirmed_evicted += 1;
+            return false;
+        }
+        true
+    });
+    stats
+}
 
 /// Mark all older generations after a verified epoch commit. The caller
 /// holds the ticket transition gate, preventing concurrent old publication.
@@ -794,18 +862,22 @@ pub(crate) struct TicketAuditRecord {
     /// None means no dispatch deadline prepared; Some(u64::MAX) is unlimited.
     /// This is NOT evidence that the socket send or kernel install succeeded.
     pub(crate) wire_expires_at: Option<u64>,
+    /// First monotonic observation of wall-clock expiry without terminal INFO.
+    /// Reset if a later sweep observes that expiry no longer holds.
+    pub(crate) expiry_observed_at: Option<Instant>,
     /// Monotonic retirement time, independent of the kernel's wall clock.
     pub(crate) retired_at: Option<std::time::Instant>,
 }
 
 impl TicketAuditRecord {
     pub(crate) fn new(metadata: TicketAuditMetadata) -> Self {
-        Self { metadata, wire_expires_at: None, retired_at: None }
+        Self { metadata, wire_expires_at: None, expiry_observed_at: None, retired_at: None }
     }
 
     pub(crate) fn retire(&mut self, now: std::time::Instant) {
         // First retirement wins. Late or duplicate INFO must not renew grace.
         self.retired_at.get_or_insert(now);
+        self.expiry_observed_at = None;
     }
 }
 
@@ -1770,5 +1842,112 @@ mod c4c1_audit_metadata_tests {
         assert_eq!(metadata.object, "/tmp/from");
         assert_eq!(approved.ttl_sec, 120);
         assert_eq!(approved.max_uses, 100);
+    }
+}
+
+#[cfg(test)]
+mod c4d2_ticket_audit_sweep_tests {
+    use super::*;
+
+    const ID: &str = "T-000000042";
+    const WALL_EXPIRY: u64 = 1000;
+    const GRACE: Duration = TICKET_AUDIT_GRACE;
+
+    fn insert(store: &TicketAuditStore, epoch: u32, wire: Option<u64>) -> TicketAuditKey {
+        let key = ticket_audit_key(epoch, ID);
+        let mut record = TicketAuditRecord::new(TicketAuditMetadata {
+            epoch, ticket_id: ID.into(), object: format!("/epoch-{epoch}"),
+            ..Default::default()
+        });
+        record.wire_expires_at = wire;
+        store.insert(key.clone(), record);
+        key
+    }
+
+    #[test]
+    fn c4d2_retired_grace_is_monotonic_and_exact_key_only() {
+        let store = TicketAuditStore::new();
+        let start = Instant::now();
+        let old = insert(&store, 15, Some(u64::MAX));
+        let live = insert(&store, 16, Some(u64::MAX));
+        store.get_mut(&old).unwrap().retire(start);
+        // A later retirement cannot renew the grace period.
+        store.get_mut(&old).unwrap().retire(start + Duration::from_secs(30));
+        let just_before = start + GRACE - Duration::from_millis(1);
+        assert_eq!(sweep_ticket_audit_records(&store, just_before, None, GRACE),
+            TicketAuditSweepStats::default());
+        assert!(store.contains_key(&old));
+        let stats = sweep_ticket_audit_records(&store, start + GRACE, None, GRACE);
+        assert_eq!(stats.retired_evicted, 1);
+        assert_eq!(stats.expiry_unconfirmed_evicted, 0);
+        assert!(!store.contains_key(&old));
+        assert!(store.contains_key(&live));
+    }
+
+    #[test]
+    fn c4d2_deadline_fallback_waits_for_observed_expiry_and_full_grace() {
+        let store = TicketAuditStore::new();
+        let start = Instant::now();
+        let finite = insert(&store, 15, Some(WALL_EXPIRY));
+        let future = insert(&store, 16, Some(WALL_EXPIRY + 10_000));
+        let queued = insert(&store, 17, None);
+        let unlimited = insert(&store, 18, Some(u64::MAX));
+        // Kernel's strict '>' comparison: equality is still valid.
+        sweep_ticket_audit_records(&store, start, Some(WALL_EXPIRY), GRACE);
+        assert!(store.get(&finite).unwrap().expiry_observed_at.is_none());
+
+        let first = start + Duration::from_secs(10);
+        sweep_ticket_audit_records(&store, first, Some(WALL_EXPIRY + 1), GRACE);
+        assert_eq!(store.get(&finite).unwrap().expiry_observed_at, Some(first));
+        assert!(store.get(&finite).unwrap().retired_at.is_none());
+        let before = first + GRACE - Duration::from_secs(1);
+        assert_eq!(sweep_ticket_audit_records(&store, before, Some(WALL_EXPIRY + 500), GRACE),
+            TicketAuditSweepStats::default());
+        let stats = sweep_ticket_audit_records(&store, first + GRACE, Some(WALL_EXPIRY + 501), GRACE);
+        assert_eq!(stats.expiry_unconfirmed_evicted, 1);
+        assert_eq!(stats.retired_evicted, 0);
+        assert!(!store.contains_key(&finite));
+        for key in [future, queued, unlimited] {
+            let record = store.get(&key).unwrap();
+            assert!(record.expiry_observed_at.is_none());
+            assert!(record.retired_at.is_none());
+        }
+    }
+
+    #[test]
+    fn c4d2_wall_clock_rollback_or_unavailable_sample_resets_expiry_wait() {
+        for wall in [Some(WALL_EXPIRY), Some(WALL_EXPIRY - 1), None] {
+            let store = TicketAuditStore::new();
+            let start = Instant::now();
+            let key = insert(&store, 15, Some(WALL_EXPIRY));
+            sweep_ticket_audit_records(&store, start, Some(WALL_EXPIRY + 1), GRACE);
+            let later = start + GRACE;
+            assert_eq!(sweep_ticket_audit_records(&store, later, wall, GRACE),
+                TicketAuditSweepStats::default());
+            assert!(store.get(&key).unwrap().expiry_observed_at.is_none());
+            let again = later + Duration::from_secs(1);
+            sweep_ticket_audit_records(&store, again, Some(WALL_EXPIRY + 1), GRACE);
+            assert_eq!(store.get(&key).unwrap().expiry_observed_at, Some(again));
+            assert!(store.contains_key(&key));
+            let stats = sweep_ticket_audit_records(&store, again + GRACE, Some(WALL_EXPIRY + 121), GRACE);
+            assert_eq!(stats.expiry_unconfirmed_evicted, 1);
+        }
+    }
+
+    #[test]
+    fn c4d2_terminal_or_epoch_retirement_starts_independent_grace() {
+        let store = TicketAuditStore::new();
+        let start = Instant::now();
+        let key = insert(&store, 15, Some(WALL_EXPIRY));
+        sweep_ticket_audit_records(&store, start, Some(WALL_EXPIRY + 1), GRACE);
+        let retired = start + Duration::from_secs(119);
+        store.get_mut(&key).unwrap().retire(retired);
+        assert!(store.get(&key).unwrap().expiry_observed_at.is_none());
+        assert_eq!(sweep_ticket_audit_records(&store, start + GRACE, Some(WALL_EXPIRY + 200), GRACE),
+            TicketAuditSweepStats::default());
+        assert!(store.contains_key(&key));
+        let stats = sweep_ticket_audit_records(&store, retired + GRACE, Some(WALL_EXPIRY - 1), GRACE);
+        assert_eq!(stats.retired_evicted, 1);
+        assert_eq!(stats.expiry_unconfirmed_evicted, 0);
     }
 }

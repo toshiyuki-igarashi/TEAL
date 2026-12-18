@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::types::{
-    ticket_audit_key, TicketAuditMetadata, TicketAuditRecord, TicketAuditStore, TicketPayload,
-    TICKET_AUDIT_RECORDS,
+    count_ticket_audit_capacity_skip, ticket_audit_key, TicketAuditMetadata, TicketAuditRecord,
+    TicketAuditStore, TicketPayload, TICKET_AUDIT_MAX_RECORDS, TICKET_AUDIT_RECORDS,
 };
 use teal_policy_engine::util::ktime_prefix;
 
@@ -623,6 +623,8 @@ pub struct NlWriter {
     ticket_publication: Arc<StdMutex<()>>,
     #[cfg(test)]
     test_epoch: Option<Arc<AtomicU32>>,
+    #[cfg(test)]
+    test_audit_capacity: Option<usize>,
 }
 
 /// RAII: all cloned NlWriter instances share this transition gate.
@@ -704,22 +706,38 @@ impl NlWriter {
     }
 
     /// Every nonzero ticket must publish its audit correlation metadata
-    /// before the TX worker can receive the TICKET_ADD.
+    /// before TX can receive TICKET_ADD. Ok(false) means the audit store
+    /// was full and optional cache admission was skipped.
     pub(crate) async fn send_ticket_add(
         &self, ticket: TicketPayload, metadata: TicketAuditMetadata,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.enqueue_ticket_add(ticket, Some(metadata)).await
     }
 
     /// Only the reserved ID 0 (NotManaged / silent directory preload) is
     /// exempt from correlation. These tickets do not emit Ticket INFO.
     pub(crate) async fn send_id0_ticket_add(&self, ticket: TicketPayload) -> Result<()> {
-        self.enqueue_ticket_add(ticket, None).await
+        self.enqueue_ticket_add(ticket, None).await.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_audit_capacity(&mut self, limit: usize) {
+        self.test_audit_capacity = Some(limit);
     }
 
     async fn enqueue_ticket_add(
         &self, ticket: TicketPayload, metadata: Option<TicketAuditMetadata>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let limit = TICKET_AUDIT_MAX_RECORDS;
+        #[cfg(test)]
+        let limit = self.test_audit_capacity.unwrap_or(limit);
+        self.enqueue_ticket_add_in_store(ticket, metadata, &TICKET_AUDIT_RECORDS, limit).await
+    }
+
+    async fn enqueue_ticket_add_in_store(
+        &self, ticket: TicketPayload, metadata: Option<TicketAuditMetadata>,
+        store: &TicketAuditStore, limit: usize,
+    ) -> Result<bool> {
         anyhow::ensure!(ticket.epoch != 0, "TICKET_ADD requires a nonzero epoch");
         anyhow::ensure!(ticket.uses_left != 0, "TICKET_ADD requires nonzero uses");
         anyhow::ensure!(
@@ -743,11 +761,20 @@ impl NlWriter {
         // during this await (management must be able to start a transition).
         let permit = self.tx.reserve().await
             .map_err(|_| anyhow::anyhow!("Failed to queue TICKET_ADD"))?;
-        self.with_current_ticket_epoch(ticket.epoch, || -> Result<()> {
+        self.with_current_ticket_epoch(ticket.epoch, || -> Result<bool> {
             anyhow::ensure!(!self.tx.is_closed(), "Failed to queue TICKET_ADD");
             if let Some(meta) = metadata {
                 let key = ticket_audit_key(meta.epoch, &meta.ticket_id);
-                match TICKET_AUDIT_RECORDS.entry(key) {
+                // The single production NlWriter and its clones serialize
+                // all insertions under this publication lock. Sweeps only
+                // remove entries. Check len BEFORE taking a DashMap entry
+                // lock (len itself reads the shards).
+                if store.len() >= limit {
+                    anyhow::ensure!(!store.contains_key(&key), "Duplicate TICKET_ADD correlation key");
+                    count_ticket_audit_capacity_skip();
+                    return Ok(false);
+                }
+                match store.entry(key) {
                     dashmap::mapref::entry::Entry::Occupied(_) => {
                         anyhow::bail!("Duplicate TICKET_ADD correlation key");
                     }
@@ -761,7 +788,7 @@ impl NlWriter {
             // A receiver can still disappear after the is_closed check.
             // This is queue admission, NOT TX success or a kernel ACK.
             permit.send(NetlinkSendRequest::TicketAdd(ticket));
-            Ok(())
+            Ok(true)
         }).ok_or_else(|| anyhow::anyhow!("TICKET_ADD rejected: stale epoch or active transition"))?
     }
 
@@ -1229,6 +1256,8 @@ pub async fn init_socket() -> Result<(
         ticket_publication: Arc::new(StdMutex::new(())),
         #[cfg(test)]
         test_epoch: None,
+        #[cfg(test)]
+        test_audit_capacity: None,
     };
 
     let worker_sock = Arc::clone(&tx_sock);
@@ -3698,6 +3727,7 @@ pub(crate) fn ticket_transition_test_writer(epoch: u32) -> (NlWriter, mpsc::Rece
         ticket_transition: Arc::new(AtomicBool::new(false)),
         ticket_publication: Arc::new(StdMutex::new(())),
         test_epoch: Some(Arc::new(AtomicU32::new(epoch))),
+        test_audit_capacity: None,
     };
     (writer, rx)
 }
@@ -4157,6 +4187,73 @@ mod c3e_approval_transition_tests {
         let record = store.get(&k).unwrap();
         assert!(record.wire_expires_at.is_none());
         assert!(record.retired_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn c4d2_capacity_skip_preserves_records_and_id0_then_recovers_after_sweep() {
+        use crate::types::{sweep_ticket_audit_records, TICKET_AUDIT_GRACE};
+        let store = TicketAuditStore::new();
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let old = unique_payload(OLD);
+        let live = unique_payload(OLD);
+        let next = unique_payload(OLD);
+        for t in [&old, &live] {
+            assert!(writer.enqueue_ticket_add_in_store(t.clone(), Some(metadata(t)), &store, 2)
+                .await.unwrap());
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(p) if key(&p) == key(t)));
+        }
+        let first = std::time::Instant::now();
+        store.get_mut(&key(&old)).unwrap().retire(first);
+        let skips_before = crate::types::ticket_audit_capacity_skips();
+        assert!(!writer.enqueue_ticket_add_in_store(next.clone(), Some(metadata(&next)), &store, 2)
+            .await.unwrap());
+        assert!(crate::types::ticket_audit_capacity_skips() > skips_before);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get(&key(&old)).unwrap().metadata, metadata(&old));
+        assert_eq!(store.get(&key(&live)).unwrap().metadata, metadata(&live));
+        assert!(writer.enqueue_ticket_add_in_store(live.clone(), Some(metadata(&live)), &store, 2)
+            .await.is_err());
+        let id0 = TicketPayload { ticket_id: "T-000000000".into(), ..next.clone() };
+        assert!(writer.enqueue_ticket_add_in_store(id0, None, &store, 2).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(p) if p.ticket_id == "T-000000000"));
+        assert_eq!(store.len(), 2);
+        assert_eq!(sweep_ticket_audit_records(&store, first + TICKET_AUDIT_GRACE, None, TICKET_AUDIT_GRACE)
+            .retired_evicted, 1);
+        assert!(writer.enqueue_ticket_add_in_store(next.clone(), Some(metadata(&next)), &store, 2)
+            .await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(p) if key(&p) == key(&next)));
+        assert_eq!(store.len(), 2);
+        assert!(store.contains_key(&key(&live)));
+        assert!(store.contains_key(&key(&next)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c4d2_concurrent_writer_clones_cannot_exceed_capacity() {
+        let store = Arc::new(TicketAuditStore::new());
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let writer = writer.clone();
+            let store = Arc::clone(&store);
+            tasks.push(tokio::spawn(async move {
+                let t = unique_payload(OLD);
+                writer.enqueue_ticket_add_in_store(t.clone(), Some(metadata(&t)), &store, 3)
+                    .await.unwrap()
+            }));
+        }
+        let mut accepted = 0;
+        for task in tasks {
+            if task.await.unwrap() { accepted += 1; }
+        }
+        assert_eq!(accepted, 3);
+        assert_eq!(store.len(), 3);
+        for _ in 0..accepted {
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(p)
+                if store.contains_key(&key(&p))));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(writer.tx.capacity(), 8);
     }
 
     #[tokio::test]

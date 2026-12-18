@@ -233,6 +233,7 @@ pub async fn run_workers(
     tokio::select! {
         _ = signal::ctrl_c() => {},
         _ = terminate.recv() => {},
+        _ = teald::worker::audit::ticket_audit_sweep_loop() => {},
         res = async { tokio::try_join!(audit_handle, decision_handle, admin_handle, pam_handle) } => {
             if let Err(e) = res {
                 eprintln!("{}[ERROR] A worker panicked: {}", ktime_prefix(), e);

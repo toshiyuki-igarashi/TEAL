@@ -80,6 +80,53 @@ pub async fn audit_worker_loop(
     }
 }
 
+/// Run independently of AUDIT/ENFORCE/Drain and off the async I/O path.
+/// Log bounded aggregate diagnostics instead of a warning for every skipped
+/// cache at capacity. Counters are per teald process.
+pub async fn ticket_audit_sweep_loop() {
+    use crate::types::{
+        sweep_ticket_audit_records, ticket_audit_capacity_skips,
+        TICKET_AUDIT_GRACE, TICKET_AUDIT_MAX_RECORDS, TICKET_AUDIT_SWEEP_INTERVAL,
+    };
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let mut interval = tokio::time::interval(TICKET_AUDIT_SWEEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous_skips = 0;
+    let mut retired_total = 0u64;
+    let mut expiry_unconfirmed_total = 0u64;
+    loop {
+        interval.tick().await;
+        match tokio::task::spawn_blocking(|| {
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
+            let stats = sweep_ticket_audit_records(
+                &TICKET_AUDIT_RECORDS, Instant::now(), wall, TICKET_AUDIT_GRACE,
+            );
+            (stats, TICKET_AUDIT_RECORDS.len())
+        }).await {
+            Ok((stats, len)) => {
+                let skips = ticket_audit_capacity_skips();
+                retired_total = retired_total.saturating_add(stats.retired_evicted as u64);
+                expiry_unconfirmed_total = expiry_unconfirmed_total
+                    .saturating_add(stats.expiry_unconfirmed_evicted as u64);
+                if stats.retired_evicted != 0 || stats.expiry_unconfirmed_evicted != 0
+                    || skips != previous_skips
+                {
+                    eprintln!(
+                        "{}[INFO] TICKET_AUDIT_SWEEP entries={} capacity={} retired_evicted={} expiry_unconfirmed_evicted={} capacity_skipped={} retired_evicted_total={} expiry_unconfirmed_evicted_total={} capacity_skipped_total={}",
+                        ktime_prefix(), len, TICKET_AUDIT_MAX_RECORDS,
+                        stats.retired_evicted, stats.expiry_unconfirmed_evicted,
+                        skips.saturating_sub(previous_skips), retired_total,
+                        expiry_unconfirmed_total, skips,
+                    );
+                }
+                previous_skips = skips;
+            }
+            Err(e) => eprintln!("{}[WARN] TICKET_AUDIT_SWEEP failed: {}", ktime_prefix(), e),
+        }
+    }
+}
+
 // =========================================================================
 // イベントとREQのハンドラ
 // =========================================================================
@@ -969,6 +1016,22 @@ mod c4c4_retired_ticket_info_tests {
         assert_eq!(ticket_info_metadata(&store, &info(16, 1), false).unwrap().object, "/epoch-16");
         assert!(ticket_info_metadata(&store, &info(14, 1), false).is_none());
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn c4d2_delayed_info_correlates_until_grace_eviction_only() {
+        use crate::types::{sweep_ticket_audit_records, TICKET_AUDIT_GRACE};
+        let store = store_with_epochs();
+        retire_old_ticket_audit_records(&store, 16);
+        let key = ticket_audit_key(15, ID);
+        let first = store.get(&key).unwrap().retired_at.unwrap();
+        sweep_ticket_audit_records(&store, first + Duration::from_secs(119), None, TICKET_AUDIT_GRACE);
+        assert_eq!(ticket_info_metadata(&store, &info(15, 0), false).unwrap().object, "/epoch-15");
+        assert_eq!(store.get(&key).unwrap().retired_at, Some(first));
+        let stats = sweep_ticket_audit_records(&store, first + TICKET_AUDIT_GRACE, None, TICKET_AUDIT_GRACE);
+        assert_eq!(stats.retired_evicted, 1);
+        assert!(ticket_info_metadata(&store, &info(15, 7), false).is_none());
+        assert_eq!(ticket_info_metadata(&store, &info(16, 1), false).unwrap().object, "/epoch-16");
     }
 
     #[test]

@@ -2227,7 +2227,7 @@ async fn finalize_entry_approval(
                             ticket_id = candidate_id;
                         }
                         Ok(false) => eprintln!(
-                            "{}[WARN] MPA TICKET_ADD skipped: requester login context was not attested (sid={:?}, loginuid={:?})",
+                            "{}[WARN] MPA TICKET_ADD skipped: login context or audit cache admission (sid={:?}, loginuid={:?})",
                             ktime_prefix(), entry.subject.audit_session_id, entry.subject.loginuid,
                         ),
                         Err(e) => eprintln!(

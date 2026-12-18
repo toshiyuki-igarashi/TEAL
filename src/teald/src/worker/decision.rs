@@ -456,16 +456,15 @@ async fn queue_ticket(
     // PAM was verified before issuance for VerifiedLogin. The cached
     // ticket has no session flags and needs no later PAM check.
     match metadata {
-        Some(meta) => nl_tx.send_ticket_add(ticket, meta).await?,
-        None => nl_tx.send_id0_ticket_add(ticket).await?,
+        Some(meta) => nl_tx.send_ticket_add(ticket, meta).await,
+        None => nl_tx.send_id0_ticket_add(ticket).await.map(|_| true),
     }
-    Ok(true)
 }
 
 /// Queue a cache ticket from an Audit context.
 /// `Ok(true)` means queued, not acknowledged by the kernel.
 /// `Ok(false)` means login context was incomplete or not PAM-registered
-/// (or the ticket has no reusable uses).
+/// (or the ticket has no reusable uses, or the audit store is full).
 pub(crate) async fn queue_ticket_for_login_context(
     nl_tx: &NlWriter,
     ticket: TicketPayload,
@@ -1532,6 +1531,31 @@ mod c2b_reply_cache_tests {
         assert_only_approve(&mut rx, &req);
         assert!(!crate::types::ticket_audit_metadata_contains_id(&id));
         assert!(!crate::types::ticket_audit_metadata_contains_id(&wrong_id));
+    }
+
+    #[tokio::test]
+    async fn c4d2_capacity_skip_preserves_mpa_approval_and_audit_result() {
+        let req = request();
+        let id = crate::types::next_audit_ticket_id();
+        let mut result = mpa_result(&req, &id);
+        let (mut writer, mut rx) = ticket_transition_test_writer(EPOCH);
+        writer.set_test_audit_capacity(0);
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert!(matches!(&result.decision, PolicyDecision::Approved(_)));
+        assert_only_approve(&mut rx, &req);
+        assert!(!crate::types::ticket_audit_metadata_contains_id(&id));
+
+        let mut payload = build_not_managed_result(&req, EPOCH).ticket.unwrap();
+        payload.ticket_id = crate::types::next_audit_ticket_id();
+        let meta = TicketAuditMetadata {
+            ticket_id: payload.ticket_id.clone(), epoch: EPOCH, uid: payload.uid,
+            ..Default::default()
+        };
+        let k = crate::types::ticket_audit_key(EPOCH, &payload.ticket_id);
+        assert!(!queue_ticket_for_login_context(&writer, payload, meta,
+            Some(u32::MAX), Some(u32::MAX)).await.unwrap());
+        assert!(rx.try_recv().is_err());
+        assert!(!TICKET_AUDIT_RECORDS.contains_key(&k));
     }
 
     #[tokio::test]
