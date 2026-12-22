@@ -257,7 +257,7 @@ fn action_name_for_event(event_type: i32) -> Option<&'static str> {
         EVENT_WRITE   => Some("WRITE"),
         EVENT_EXECUTE => Some("EXECUTE"),
         EVENT_DELETE  => Some("DELETE"),    // rmdir用
-        EVENT_UNLINK  => Some("DELETE"),    // unlink用
+        EVENT_UNLINK  => Some("UNLINK"),    // unlink用
         EVENT_RENAME  => Some("RENAME"),
         EVENT_CHMOD   => Some("CHMOD"),
         EVENT_CHOWN   => Some("CHOWN"),
