@@ -149,8 +149,8 @@ fn header_output(mode: OutputMode) {
 }
 
 fn format_output(entry: &AuditLogEntry, index: &TicketIndex, mode: OutputMode) {
-    // resolve_target_path を使って、タプルで両方受け取る
-    let (target_path, new_target_opt) = resolve_target_path(entry, index);
+    // View keeps a matched pathless CONNECT distinct from missing metadata.
+    let (target_path, new_target_opt) = resolve_view_target_path(entry, index);
 
     // NEW_TARGET が無い場合(None)は "-" を出力する
     let new_target_str = new_target_opt.unwrap_or_else(|| "-".to_string());
@@ -1321,6 +1321,30 @@ fn resolve_target_path(entry: &AuditLogEntry, index: &TicketIndex) -> (String, O
     }
 }
 
+/// A matched CONNECT can legitimately lack a filesystem target. Keep the
+/// recorded "-" in view output without claiming an address family that older
+/// INFO records did not carry. Never infer this from an uncorrelated record.
+/// This is deliberately view-only: "-" has SubjectOnly semantics in profile
+/// rule generation, which must not change as a side effect of display logic.
+fn resolve_view_target_path(entry: &AuditLogEntry, index: &TicketIndex) -> (String, Option<String>) {
+    let object = &entry.syscall_context.object;
+    if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired)
+        && matches!(&entry.auth_info, AuthInfo::FastPath { ticket_context }
+            if ticket_context.correlation_status == Some(TicketCorrelationStatus::Matched))
+        && object.kind == "CONNECT"
+        && object.path == "-"
+        && object.inode == 0
+        && object.device_id == 0
+        && matches!(object.new_path.as_deref(), None | Some("-"))
+        && object.new_inode.unwrap_or(0) == 0
+        && object.new_device_id.unwrap_or(0) == 0
+    {
+        return ("-".to_string(), None);
+    }
+
+    resolve_target_path(entry, index)
+}
+
 /// --object オプションによるパスの柔軟な照合を行うヘルパー関数
 fn is_object_match(filter: &str, target_path: &str) -> bool {
     if let Some(prefix) = filter.strip_prefix("prefix:") {
@@ -1418,7 +1442,7 @@ fn main() -> Result<()> {
                         // --- 3. path フィルタリング ---
                         if let Some(ref filter_path) = path {
                             // 1. 操作対象(Object)のパスを解決
-                            let (target_path, new_path_opt) = resolve_target_path(&entry, &index);
+                            let (target_path, new_path_opt) = resolve_view_target_path(&entry, &index);
 
                             // 2. 実行バイナリ(Subject)のパス
                             let subject_path = extract_subject_path(&entry);
@@ -1771,5 +1795,91 @@ mod c4d4_missing_ticket_metadata_tests {
         std::fs::remove_file(path).unwrap();
         assert!(allow.unwrap().is_empty());
         assert!(storm.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod c5b5c_pathless_connect_view_tests {
+    use super::*;
+
+    fn info(log_type: &str) -> serde_json::Value {
+        serde_json::json!({
+            "ver":"1.5", "id":"test-connect", "type":log_type,
+            "ts":"2026-12-23T12:59:04Z", "host":"test", "epoch":13,
+            "syscall_context":{
+                "uid":1001,"user":"tealadmin","pid":0,"action":"-",
+                "subject":{"path":"/usr/local/bin/c5b5c-ipc-test","hash":"HASH_NOT_CALCULATED"},
+                "object":{"kind":"CONNECT","path":"-","inode":0,"device_id":0,"new_path":"-"}
+            },
+            "ticket_context":{
+                "ticket_id":"T-000000110","uses_left":99,"policy_rule":"cached",
+                "correlation_status":"matched"
+            }
+        })
+    }
+
+    #[test]
+    fn c5b5c_view_preserves_matched_pathless_connect_even_after_expiry() {
+        for kind in ["TICKET_CONSUMED", "TICKET_EXPIRED"] {
+            for new_path in [serde_json::json!("-"), serde_json::Value::Null] {
+                let mut json = info(kind);
+                json["syscall_context"]["object"]["new_path"] = new_path;
+                let mut index = TicketIndex::new();
+                let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+                assert_eq!(resolve_view_target_path(&entry, &index), ("-".into(), None));
+                assert_eq!(extract_result(&entry), "FAST PATH");
+                // Keep a display-only change from producing SubjectOnly drafts.
+                assert_eq!(resolve_target_path(&entry, &index).0, "UNKNOWN (Expired or Lost)");
+                index.insert((13, "T-000000110".into()), TicketMetadata {
+                    original_path: "/parent".into(), new_path: Some("/not-a-destination".into()),
+                });
+                assert_eq!(resolve_view_target_path(&entry, &index), ("-".into(), None));
+            }
+        }
+    }
+
+    #[test]
+    fn c5b5c_view_does_not_hide_missing_or_legacy_metadata() {
+        let mut json = info("TICKET_CONSUMED");
+        let mut index = TicketIndex::new();
+        json["ticket_context"]["correlation_status"] = serde_json::json!("metadata_missing");
+        let missing = process_log_line(&json.to_string(), &mut index).unwrap();
+        assert_eq!(resolve_view_target_path(&missing, &index).0, "UNKNOWN (Metadata Missing)");
+        json["ticket_context"].as_object_mut().unwrap().remove("correlation_status");
+        let legacy = process_log_line(&json.to_string(), &mut index).unwrap();
+        assert_eq!(resolve_view_target_path(&legacy, &index).0, "UNKNOWN (Expired or Lost)");
+        index.insert((12, "T-000000110".into()), TicketMetadata {
+            original_path: "/old-epoch".into(), new_path: None,
+        });
+        assert_eq!(resolve_view_target_path(&legacy, &index).0, "UNKNOWN (Expired or Lost)");
+        index.insert((13, "T-000000110".into()), TicketMetadata {
+            original_path: "/same-epoch".into(), new_path: None,
+        });
+        assert_eq!(resolve_view_target_path(&legacy, &index).0, "/same-epoch");
+    }
+
+    #[test]
+    fn c5b5c_view_preserves_concrete_paths_and_rejects_other_placeholders() {
+        for path in ["/run/example.sock", "127.0.0.1:18443", "[::1]:18444"] {
+            let mut json = info("TICKET_CONSUMED");
+            json["syscall_context"]["object"]["path"] = serde_json::json!(path);
+            let mut index = TicketIndex::new();
+            let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+            assert_eq!(resolve_view_target_path(&entry, &index).0, path);
+        }
+        for (field, value) in [
+            ("kind", serde_json::json!("READ")),
+            ("inode", serde_json::json!(123)),
+            ("device_id", serde_json::json!(10)),
+            ("new_path", serde_json::json!("/unexpected")),
+            ("new_inode", serde_json::json!(123)),
+            ("new_device_id", serde_json::json!(10)),
+        ] {
+            let mut json = info("TICKET_CONSUMED");
+            json["syscall_context"]["object"][field] = value;
+            let mut index = TicketIndex::new();
+            let entry = process_log_line(&json.to_string(), &mut index).unwrap();
+            assert_eq!(resolve_view_target_path(&entry, &index).0, "UNKNOWN (Expired or Lost)");
+        }
     }
 }
