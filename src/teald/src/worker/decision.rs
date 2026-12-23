@@ -16,6 +16,7 @@ use crate::decide::request_to_ctx;
 use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
 use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::state::app_state;
+use crate::ticket::{cache_op_mask, cache_wire_flags, CONNECT_MASK};
 use crate::types::{next_audit_ticket_id, to_kernel_dev};
 #[cfg(test)]
 use crate::types::{ApprovedTicket, TICKET_AUDIT_RECORDS};
@@ -173,10 +174,18 @@ async fn process_policy_decision(
 // 2. 対象外パス (NotManaged) 用の処理
 // ============================================================================
 fn build_not_managed_result(req: &Request, current_epoch: u32) -> PolicyResult {
+    if crate::types::str_to_mask(&req.raw_action) == CONNECT_MASK {
+        return PolicyResult {
+            decision: PolicyDecision::NotManaged,
+            rule_id: None,
+            ticket: None,
+            current_epoch,
+        };
+    }
     let payload = TicketPayload {
         ticket_id: "T-000000000".to_string(), // 予約値0
         uid: req.uid,
-        op: 0xFFFFFFFF, // Alpha版: 対象外は全操作許可マスク
+        op: u32::MAX & !CONNECT_MASK, // Never seed a CONNECT cache from ID 0.
         prog_dev: req.prog_dev,
         prog_ino: req.prog_ino,
         script_dev: req.script_dev,
@@ -228,6 +237,7 @@ async fn apply_matched_rule(r: &CompiledRule, req: &Request, current_epoch: u32)
     match decision_kind {
         PolicyDecision::Allow
             if r.pre_approval.ttl_sec > 0
+                && cache_op_mask(r, crate::types::str_to_mask(&req.raw_action), &req.raw_target) != 0
                 && (r.max_uses > 0 || r.ticket_profile.is_silent_io()) =>
         {
             // チケット発行に必要な「次のシーケンス番号」だけを、一瞬のロックで取得
@@ -267,7 +277,8 @@ fn generate_allow_ticket(
     ticket_seq: String,
     current_epoch: u32,
 ) -> TicketPayload {
-    let mut flags = r.ticket_profile.flags;
+    let op = cache_op_mask(r, crate::types::str_to_mask(&req.raw_action), &req.raw_target);
+    let mut flags = cache_wire_flags(r.ticket_profile.flags, op);
     let mut target_dev = req.target_dev;
     let mut target_ino = req.target_ino;
     let mut uses_left = r.max_uses;
@@ -302,7 +313,7 @@ fn generate_allow_ticket(
     TicketPayload {
         ticket_id: ticket_seq,
         uid: req.uid,
-        op: r.action_match.to_u32(),
+        op,
         prog_dev: req.prog_dev,
         prog_ino: req.prog_ino,
         script_dev: req.script_dev,
@@ -346,7 +357,7 @@ async fn process_need_approval(
         let payload = TicketPayload {
             ticket_id: approved.ticket_id.clone(),
             uid: req.uid,
-            op: approved.op_mask,
+            op: approved.op_mask & cache_op_mask(r, crate::types::str_to_mask(&req.raw_action), &req.raw_target),
             prog_dev: req.prog_dev,
             prog_ino: req.prog_ino,
             script_dev: req.script_dev,
@@ -367,7 +378,9 @@ async fn process_need_approval(
         PolicyResult {
             decision: PolicyDecision::Approved(Box::new(approved)),
             rule_id: Some(r.id.clone()),
-            ticket: Some(payload),
+            // MPA authorization remains valid for this request, but CONNECT
+            // requires a fresh approval instead of an unbound cache.
+            ticket: (payload.op != 0).then_some(payload),
             current_epoch,
         }
     } else {
@@ -1175,6 +1188,44 @@ mod c5e_boundary_tests {
     }
 
     #[tokio::test]
+    async fn c5b5c_connect_cache_scope() {
+        let mut req = request(500, "connect", LIVE, B);
+        req.raw_action = "CONNECT".into();
+        req.target_dev = 0;
+        req.target_ino = 0;
+        let mut r = rule("connect", Effect::Allow, Some(B), false, 0);
+        r.action_match = ActionMatcher::OneOf(HashSet::from([Action::NetConnect]));
+
+        for flags in [0, TEAL_TICKET_FLG_SILENT_IO, TEAL_TICKET_FLG_NAMELESS_IPC] {
+            r.ticket_profile.flags = flags;
+            let result = apply_matched_rule(&r, &req, 37).await;
+            assert_eq!(result.decision, PolicyDecision::Allow);
+            assert!(result.ticket.is_none());
+            assert_eq!(cache_op_mask(&r, CONNECT_MASK, "-"), 0);
+            super::super::audit::c5b5c_check_audit_connect(&req, &r);
+        }
+        assert!(build_not_managed_result(&req, 37).ticket.is_none());
+
+        r.rule_type = RuleType::SubjectOnly;
+        r.object = None;
+        assert!(apply_matched_rule(&r, &req, 37).await.ticket.is_none());
+        req.raw_target = "-".into();
+        r.ticket_profile.flags = 0;
+        assert!(apply_matched_rule(&r, &req, 37).await.ticket.is_none());
+        r.ticket_profile.flags = TEAL_TICKET_FLG_NAMELESS_IPC;
+        let payload = apply_matched_rule(&r, &req, 37).await.ticket.unwrap();
+        assert_eq!(payload.op, CONNECT_MASK);
+        assert_ne!(payload.flags & crate::ticket::TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT, 0);
+        r.effect = Effect::NeedApproval;
+        assert_eq!(cache_op_mask(&r, CONNECT_MASK, "-"), 0);
+        r.effect = Effect::Allow;
+        r.action_match = ActionMatcher::Any;
+        assert_eq!(cache_op_mask(&r, Action::Write.to_mask(), "/file") & CONNECT_MASK, 0);
+        req.raw_action = "READ".into();
+        assert_eq!(build_not_managed_result(&req, 37).ticket.unwrap().op & CONNECT_MASK, 0);
+    }
+
+    #[tokio::test]
     async fn c3f_stale_enforce_req_cannot_consume_current_mpa_or_seed_cache() {
         let current = PolicySnapshot { epoch: 38, bundle: Arc::new(fixture()) };
         // No global APP_STATE or BUNDLE: a stale REQ must return before
@@ -1648,6 +1699,20 @@ mod c2b_reply_cache_tests {
                 assert!(!crate::types::ticket_audit_metadata_contains_id("T-999999994"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn c5b5c_approved_connect_sends_only_approve() {
+        let mut req = request();
+        let id = "T-999999975";
+        let mut result = mpa_result(&req, id);
+        req.raw_action = "CONNECT".into();
+        req.raw_target = "/test/target.sock".into();
+        result.ticket = None;
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
+        assert!(!reply_to_kernel(&writer, &req, &mut result).await.unwrap());
+        assert_only_approve(&mut rx, &req);
+        assert!(!crate::types::ticket_audit_metadata_contains_id(id));
     }
 
     #[tokio::test]

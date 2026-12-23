@@ -24,7 +24,7 @@ use std::os::unix::fs::MetadataExt;
 use uuid::Uuid;
 
 use teal_policy_engine::ir::{ActionMatcher, CompiledRule, PathMatcher};
-use teal_policy_engine::raw::{TEAL_TICKET_FLG_PARENT_MATCH, TEAL_TICKET_FLG_SILENT_IO};
+use teal_policy_engine::raw::{TEAL_TICKET_FLG_NAMELESS_IPC, TEAL_TICKET_FLG_PARENT_MATCH, TEAL_TICKET_FLG_SILENT_IO};
 use teal_policy_engine::types::Action;
 use teal_policy_engine::types::RuleType;
 use teal_policy_engine::util::ktime_prefix;
@@ -34,6 +34,48 @@ use crate::netlink::NlWriter;
 use crate::types::next_audit_ticket_id;
 use crate::types::TicketPayload;
 use crate::types::{EntityId, MpaState, PendingEntry, PreApprovalDraft, TicketAuditMetadata};
+
+// Internal wire capability, not a configurable ticket_profile flag.
+// The kernel accepts this only for an AF_UNIX abstract-address cache.
+pub(crate) const TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT: u32 = 1 << 7;
+pub(crate) const CONNECT_MASK: u32 = Action::NetConnect.to_mask();
+
+/// CONNECT has no destination identity in the existing dev/inode wire format.
+/// Only object-independent SubjectOnly ALLOW with an explicit high-volume
+/// anonymous IPC privilege may seed an abstract IPC cache, and only from
+/// a CONNECT observation with no pathname. The
+/// kernel independently checks the actual address family and address bytes.
+/// Non-CONNECT operations must never seed a CONNECT cache via a mixed mask.
+pub(crate) fn cache_op_mask(rule: &CompiledRule, action: u32, target: &str) -> u32 {
+    let mask = rule.action_match.to_u32();
+    if action == CONNECT_MASK {
+        if rule.rule_type == RuleType::SubjectOnly
+            && rule.object.is_none()
+            && rule.effect.as_str() == "allow"
+            && rule.ticket_profile.flags & (TEAL_TICKET_FLG_NAMELESS_IPC | TEAL_TICKET_FLG_SILENT_IO) != 0
+            && rule.subject.origin_script.is_none()
+            && rule.subject.origin_applet.is_none()
+            && rule.subject.login_context.is_none()
+            && rule.time_constraints.is_empty()
+            && target == "-"
+        {
+            mask & CONNECT_MASK
+        } else {
+            0
+        }
+    } else {
+        mask & !CONNECT_MASK
+    }
+}
+
+pub(crate) fn cache_wire_flags(flags: u32, op: u32) -> u32 {
+    let flags = flags & !TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT;
+    if op == CONNECT_MASK {
+        flags | TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT
+    } else {
+        flags
+    }
+}
 
 // ==================================
 //  Ticketable 判定と Draft 生成
@@ -199,7 +241,7 @@ pub async fn preload_silent_directory_tickets(nl_tx: &NlWriter) -> Result<()> {
         }
 
         // 2. 対象アクションにファイル操作が含まれていること
-        let op_mask = rule.action_match.to_u32();
+        let op_mask = rule.action_match.to_u32() & !CONNECT_MASK;
         if (op_mask & Action::file_ops_mask()) == 0 {
             continue;
         }

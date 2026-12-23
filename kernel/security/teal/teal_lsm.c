@@ -175,7 +175,7 @@ enum teal_nl_attrs {
     TEAL_ATTR_GUARD_COMMIT_VERSION = 56, // u16 REGISTER capability
     TEAL_ATTR_RUNTIME_MODE = 57,        // u32 REGISTER/STATUS mode; MODE_SWITCH expected old mode
     TEAL_ATTR_RECOVERY_STATE = 58,      // u8 STATUS: 0=RECOVERING, 1=READY
-    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: v7 requires ticket INFO epoch/time
+    TEAL_ATTR_READY_VERSION = 59,       // u16 REGISTER: v8 requires scoped CONNECT cache (plus v7 INFO)
 
     TEAL_ATTR_KERNEL_EPOCH = 60, /* u32: epoch at decision commit */
     TEAL_ATTR_EVENT_TIME_NS = 61, /* u64: CLOCK_REALTIME at evidence point */
@@ -653,6 +653,9 @@ struct teal_log_entry {
 /* Reserved: deprecated session-bound tickets must fail closed on TICKET_ADD. */
 #define TEAL_TICKET_FLG_SESSION_BOUND   (1U << 5)
 #define TEAL_TICKET_FLG_LOGIN_REQUIRED  (1U << 6)
+/* READY v8: explicit object-independent abstract AF_UNIX CONNECT cache.
+ * Not a Self-Baking flag and never inferred from an obj==0 cache key. */
+#define TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT (1U << 7)
 
 // per-task exec meta（task->security 直置き）
 #define TEAL_TASK_META_MAGIC 0x5445414Cull /* 'TEAL' */
@@ -2012,6 +2015,25 @@ static int teal_mode_switch_status(const struct teal_mode_switch_request *req,
     return 0;
 }
 
+/* A pathname (including a relative pathname) requires Slow Path.
+ * Only a nonempty, bounded abstract address can use anonymous IPC privileges.
+ * No textual placeholder from teal_sockaddr_to_string is used here. */
+static bool teal_is_abstract_unix_connect(const struct sockaddr *address,
+                                          int addrlen)
+{
+    const struct sockaddr_un *sun;
+    const size_t offset = offsetof(struct sockaddr_un, sun_path);
+
+    if (!address || addrlen < (int)sizeof(address->sa_family) ||
+        address->sa_family != AF_UNIX ||
+        addrlen <= (int)(offset + 1) ||
+        addrlen > (int)sizeof(struct sockaddr_un))
+        return false;
+
+    sun = (const struct sockaddr_un *)address;
+    return sun->sun_path[0] == '\0';
+}
+
 #if IS_ENABLED(CONFIG_KUNIT)
 static void teal_approve_epoch_status_kunit(struct kunit *test)
 {
@@ -2289,7 +2311,32 @@ static void teal_c4b_ticket_info_snapshot_kunit(struct kunit *test)
     KUNIT_EXPECT_EQ(test, log.uses_left_snapshot, 6U);
 }
 
+static void teal_c5b5c_abstract_scope_kunit(struct kunit *test)
+{
+    struct sockaddr_un sun = { .sun_family = AF_UNIX };
+    struct sockaddr_in inet = { .sin_family = AF_INET };
+    struct sockaddr_in6 inet6 = { .sin6_family = AF_INET6 };
+    const int offset = offsetof(struct sockaddr_un, sun_path);
+    struct sockaddr *addr = (struct sockaddr *)&sun;
+
+    sun.sun_path[1] = 'x';
+    KUNIT_EXPECT_TRUE(test, teal_is_abstract_unix_connect(addr, offset + 2));
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(addr, offset + 1));
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(addr, offset));
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(addr, sizeof(sun) + 1));
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(NULL, sizeof(sun)));
+    sun.sun_path[0] = '/';
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(addr, offset + 2));
+    sun.sun_path[0] = '.';
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(addr, offset + 2));
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(
+                       (struct sockaddr *)&inet, sizeof(inet)));
+    KUNIT_EXPECT_FALSE(test, teal_is_abstract_unix_connect(
+                       (struct sockaddr *)&inet6, sizeof(inet6)));
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c5b5c_abstract_scope_kunit),
     KUNIT_CASE(teal_c4b_ticket_info_snapshot_kunit),
     KUNIT_CASE(teal_approve_epoch_status_kunit),
     KUNIT_CASE(teal_c3f_req_ready_epoch_kunit),
@@ -2826,7 +2873,7 @@ static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch)
         ret = nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE,
                           (u32)atomic_read(&teal_runtime_mode));
     if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 7);
+        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 8);
     if (ret) {
         genlmsg_cancel(reply, hdr);
         nlmsg_free(reply);
@@ -3203,6 +3250,21 @@ static int teal_nl_recv_ticket_add(struct sk_buff *skb, struct genl_info *info)
         info->attrs[TEAL_ATTR_LOGINUID]) {
         rc = -EINVAL;
         goto err_free_ticket;
+    }
+
+    /* No destination-specific CONNECT can be represented by the legacy
+     * inode-keyed cache. Only explicitly scoped abstract IPC is cacheable. */
+    if ((ticket->op & TEAL_EVENT_CONNECT) ||
+        (ticket->flags & TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT)) {
+        if (ticket->op != TEAL_EVENT_CONNECT ||
+            !(ticket->flags & TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT) ||
+            !(ticket->flags & (TEAL_TICKET_FLG_SILENT_IO |
+                               TEAL_TICKET_FLG_NAMELESS_IPC)) ||
+            !ticket->ticket_id || ticket->obj.dev || ticket->obj.ino ||
+            ticket->new_obj.dev || ticket->new_obj.ino) {
+            rc = -EINVAL;
+            goto err_free_ticket;
+        }
     }
 
     return handle_ticket_add(ticket);
@@ -4502,6 +4564,10 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
     u64 now;
     bool match = false;
 
+    if (!sock || !sock->sk || sock->sk->sk_family != AF_UNIX ||
+        !teal_is_abstract_unix_connect(address, addrlen))
+        return false;
+
     meta = teal_task_meta_current();
     if (!meta) return false;
     org_id = &meta->program_id;
@@ -4509,7 +4575,7 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
     now = ktime_get_real_seconds();
 
     // ==========================================================
-    //  キャッシュキーの設定 (Network / SubjectOnly用)
+    //  キャッシュキーの設定 (abstract UNIX IPC / SubjectOnly用)
     // ==========================================================
     // 現在のアーキテクチャでは、Mozc等のローカルIPCは SubjectOnly ルールとして
     // 評価され、teald は target_dev=0, target_ino=0 でチケットを発行しています。
@@ -4534,6 +4600,9 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
 
         if (!atomic_read(&teal_daemon_ready) || current_epoch == 0 ||
             READ_ONCE(ticket->epoch) != current_epoch)
+            continue;
+
+        if (!(ticket->flags & TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT))
             continue;
 
         if (!teal_ticket_uid_matches(ticket))
@@ -4642,16 +4711,17 @@ static int teal_socket_connect(struct socket *sock, struct sockaddr *address, in
     // ==========================================================
     if (!management_socket && sock && sock->sk &&
         sock->sk->sk_family == AF_UNIX &&
+        teal_is_abstract_unix_connect(address, addrlen) &&
         teal_baked_allows(TEAL_TICKET_FLG_NAMELESS_IPC |
                           TEAL_TICKET_FLG_SILENT_IO))
         return 0;
 
     // ==========================================================
-    // 3. キャッシュ判定 (Fast Path) & フラグの自己上書き (Self-Baking)
+    // 3. 明示的な abstract AF_UNIX Ticket のみを照合
     // ==========================================================
-    // teald から発行された「dev=0, ino=0 (SubjectOnly)」のチケットが
-    // キャッシュに存在するかどうかを確認します。
+    // 名前付きソケットや IP 接続では dev=0/ino=0 を認可に使わない。
     if (!management_socket &&
+        teal_is_abstract_unix_connect(address, addrlen) &&
         teal_check_socket_ticket_match(sock, address, addrlen,
                                        TEAL_EVENT_CONNECT)) {
         return 0;

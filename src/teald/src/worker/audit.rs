@@ -23,6 +23,7 @@ use crate::types::{
     TicketAuditMetadata, TicketAuditStore, TicketPayload,
 };
 use crate::worker::decision::queue_ticket_for_login_context;
+use crate::ticket::{cache_op_mask, cache_wire_flags, CONNECT_MASK};
 
 use teal_policy_engine::eval::evaluate;
 use teal_policy_engine::ir::{CompiledRule, Decision};
@@ -374,6 +375,16 @@ async fn evaluate_audit_request(
 }
 
 fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult {
+    if crate::types::str_to_mask(&req.raw_action) == CONNECT_MASK {
+        return AuditEvalResult {
+            effect: Effect::Allow,
+            rule: None,
+            ticket_to_send: None,
+            ticket_metadata: None,
+            issued_ticket_id: "0".to_string(),
+            epoch,
+        };
+    }
     let payload = create_not_managed_ticket(req, epoch);
 
     AuditEvalResult {
@@ -410,7 +421,9 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
         _ => Effect::Deny,
     };
 
+    let op = cache_op_mask(&r, crate::types::str_to_mask(&req.raw_action), &req.raw_target);
     if (effect == Effect::Allow || effect == Effect::AuditOnly)
+        && op != 0
         && r.ticket_profile.flags != 0
         && r.pre_approval.ttl_sec > 0
         && r.max_uses > 0
@@ -431,7 +444,7 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
             (req.new_target_dev, req.new_target_ino)
         };
 
-        let mut safe_flags = r.ticket_profile.flags;
+        let mut safe_flags = cache_wire_flags(r.ticket_profile.flags, op);
         if (safe_flags & TEAL_TICKET_FLG_INHERIT) != 0
             && (safe_flags & TEAL_TICKET_FLG_SILENT_IO) == 0
         {
@@ -442,7 +455,7 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
         ticket_to_send = Some(TicketPayload {
             ticket_id: ticket_id.clone(),
             uid: req.uid,
-            op: r.action_match.to_u32(),
+            op,
             prog_dev: req.prog_dev,
             prog_ino: req.prog_ino,
             script_dev: req.script_dev,
@@ -475,7 +488,7 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
             } else {
                 None
             },
-            op_mask: r.action_match.to_u32(),
+            op_mask: op,
         };
 
         ticket_metadata = Some(metadata);
@@ -538,7 +551,7 @@ fn create_not_managed_ticket(req: &Request, epoch: u32) -> TicketPayload {
     TicketPayload {
         ticket_id: "T-000000000".to_string(),
         uid: req.uid,
-        op: 0xFFFFFFFF, // 全操作許可
+        op: u32::MAX & !CONNECT_MASK, // No CONNECT in ID 0.
         prog_dev: req.prog_dev,
         prog_ino: req.prog_ino,
         script_dev: req.script_dev,
@@ -650,6 +663,10 @@ async fn process_resolved_event(
         // NeedApproval means the *current syscall* was rejected because no
         // approved MPA ticket exists. Record and notify the actual denial.
         PolicyDecision::NeedApproval => (Effect::Deny, LogType::AccessDenied),
+        // A CONNECT approval can now authorize only a Slow Path request.
+        // Record that permission decision without claiming a cache issuance.
+        PolicyDecision::Approved(_) if crate::types::str_to_mask(&req.raw_action) == CONNECT_MASK
+            && ticket_id.is_none() => (Effect::Allow, LogType::AccessAllowed),
         PolicyDecision::Approved(_) => {
             return Ok(());
         }
@@ -855,6 +872,17 @@ mod c1c_epoch_tests {
             assert_eq!(payload.flags, 0);
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn c5b5c_check_audit_connect(req: &Request, rule: &CompiledRule) {
+    let result = build_audit_matched_result(req, rule.clone(), 37);
+    assert_eq!(result.effect, Effect::Allow);
+    assert!(result.ticket_to_send.is_none());
+    assert!(result.ticket_metadata.is_none());
+    let pass = build_audit_not_managed_result(req, 37);
+    assert!(pass.ticket_to_send.is_none());
+    assert!(pass.ticket_metadata.is_none());
 }
 
 #[cfg(test)]

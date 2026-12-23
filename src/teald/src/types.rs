@@ -1364,6 +1364,10 @@ impl PendingEntry {
             return Err("MPA cache rule mismatch".into());
         }
 
+        let op = crate::ticket::cache_op_mask(rule, self.op, &self.object.path);
+        if op == 0 {
+            return Ok(None);
+        }
         if rule.pre_approval.ttl_sec > 0 && rule.max_uses > 0 {
             match is_ticketable(rule) {
                 Ok(_) => (),
@@ -1378,7 +1382,8 @@ impl PendingEntry {
                     rule.id
                 ));
             }
-            let metadata = audit_metadata_from_entry(rule, self);
+            let mut metadata = audit_metadata_from_entry(rule, self);
+            metadata.op_mask = op;
 
             // スクリプトパスが無い場合は dev/ino を 0 にする
             let (script_dev, script_ino) = if self.subject.script_path.is_some() {
@@ -1407,7 +1412,7 @@ impl PendingEntry {
             // Netlink 送信用の構造体 (TicketPayload) を組み立てる
             let payload = TicketPayload {
                 uid: self.subject.uid,
-                op: rule.action_match.to_u32(),
+                op,
                 prog_dev: self.subject.prog_dev,
                 prog_ino: self.subject.prog_ino,
                 script_dev,
@@ -1418,7 +1423,7 @@ impl PendingEntry {
                 new_target_dev,
                 new_target_ino,
                 expires_in_sec: rule.pre_approval.ttl_sec,
-                flags: rule.ticket_profile.flags,
+                flags: crate::ticket::cache_wire_flags(rule.ticket_profile.flags, op),
                 uses_left: rule.max_uses,
                 ticket_id: metadata.ticket_id.clone(),
                 epoch: self.policy_epoch,

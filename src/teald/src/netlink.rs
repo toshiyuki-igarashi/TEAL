@@ -52,12 +52,13 @@ static KERNEL_GUARD_VERSION: AtomicU32 = AtomicU32::new(0);
 static KERNEL_GUARD_COMMIT_VERSION: AtomicU32 = AtomicU32::new(0);
 // u32::MAX = not yet negotiated. Never assume AUDIT on missing data.
 static KERNEL_RUNTIME_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+// v8 requires scoped abstract-only CONNECT cache.
 // v7 requires immutable ticket epoch and event time in CONSUMED/EXPIRED INFO.
 // v6 requires the immutable READY epoch on each REQ.
 // v5 requires the epoch-bound MODE_SWITCH compare-and-commit contract.
 // v4 requires decision Epoch on APPROVE and typed INFO rejection evidence.
 // v3 was the superseded draft with a separate rejection command.
-const READY_PROTOCOL_VERSION: u16 = 7;
+const READY_PROTOCOL_VERSION: u16 = 8;
 static KERNEL_READY_VERSION: AtomicU32 = AtomicU32::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1000);
 
@@ -119,7 +120,7 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
             let value = u16::from_ne_bytes(attr.nla_payload.as_ref().try_into()?);
             anyhow::ensure!(
                 value == READY_PROTOCOL_VERSION,
-                "unsupported kernel READY handshake version={value}; expected {READY_PROTOCOL_VERSION} (ticket INFO epoch/time, REQ admission epoch, epoch-bound MODE_SWITCH required)"
+                "unsupported kernel READY handshake version={value}; expected {READY_PROTOCOL_VERSION} (scoped CONNECT cache required)"
             );
             version = Some(value);
         }
@@ -130,7 +131,7 @@ fn parse_register_ready_version(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<u
 fn ensure_ready_supported() -> Result<()> {
     anyhow::ensure!(
         KERNEL_READY_VERSION.load(Ordering::Acquire) == u32::from(READY_PROTOCOL_VERSION),
-        "kernel does not advertise READY handshake v7 (ticket INFO epoch/time, REQ admission epoch, epoch-bound MODE_SWITCH required)"
+        "kernel does not advertise READY handshake v8 (scoped CONNECT cache required)"
     );
     Ok(())
 }
@@ -746,6 +747,20 @@ impl NlWriter {
         );
         ticket_wire_flags(ticket.flags)?;
         let numeric_id = parse_wire_ticket_id(&ticket.ticket_id)?;
+        // Protect every producer, including ID 0 and directory preload.
+        let connect = crate::ticket::CONNECT_MASK;
+        let abstract_flag = crate::ticket::TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT;
+        if ticket.op & connect != 0 || ticket.flags & abstract_flag != 0 {
+            anyhow::ensure!(
+                ticket.op == connect && ticket.flags & abstract_flag != 0
+                    && ticket.flags & (teal_policy_engine::raw::TEAL_TICKET_FLG_SILENT_IO
+                        | teal_policy_engine::raw::TEAL_TICKET_FLG_NAMELESS_IPC) != 0
+                    && numeric_id != 0 && ticket.target_dev == 0 && ticket.target_ino == 0
+                    && ticket.new_target_dev == 0 && ticket.new_target_ino == 0
+                    && metadata.as_ref().is_some_and(|meta| meta.object == "-"),
+                "CONNECT cache requires explicit abstract IPC scope"
+            );
+        }
         match &metadata {
             Some(meta) => anyhow::ensure!(
                 numeric_id != 0 && meta.epoch == ticket.epoch
@@ -2618,8 +2633,8 @@ mod guard_staging_wire_tests {
         }
         assert!(parse_register_ready_version(&reply(None)).is_err());
         assert_eq!(
-            parse_register_ready_version(&reply(Some(&7u16.to_ne_bytes()))).unwrap(),
-            7
+            parse_register_ready_version(&reply(Some(&8u16.to_ne_bytes()))).unwrap(),
+            8
         );
         assert!(parse_register_ready_version(&reply(Some(&1u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&2u16.to_ne_bytes()))).is_err());
@@ -2627,13 +2642,14 @@ mod guard_staging_wire_tests {
         assert!(parse_register_ready_version(&reply(Some(&4u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&5u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&6u16.to_ne_bytes()))).is_err());
-        assert!(parse_register_ready_version(&reply(Some(&8u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&7u16.to_ne_bytes()))).is_err());
+        assert!(parse_register_ready_version(&reply(Some(&9u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&0u16.to_ne_bytes()))).is_err());
         assert!(parse_register_ready_version(&reply(Some(&[1u8]))).is_err());
         let mut attrs = GenlBuffer::new();
         for _ in 0..2 {
             attrs.push(Nlattr::new(false, false, TealAttr::ReadyVersion,
-                                  7u16.to_ne_bytes().as_ref()).unwrap());
+                                  8u16.to_ne_bytes().as_ref()).unwrap());
         }
         let duplicate = Genlmsghdr::new(TealCmd::Register, 1, attrs);
         assert!(parse_register_ready_version(&duplicate).is_err());
@@ -4052,6 +4068,36 @@ mod c3e_approval_transition_tests {
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t) if key(&t) == k));
         assert!(rx.try_recv().is_err());
         assert_eq!(TICKET_AUDIT_RECORDS.remove(&k).unwrap().1.metadata, meta);
+    }
+
+    #[tokio::test]
+    async fn c5b5c_reject_unscoped_connect_cache() {
+        let (writer, mut rx) = ticket_transition_test_writer(OLD);
+        let connect = crate::ticket::CONNECT_MASK;
+        let flag = crate::ticket::TEAL_TICKET_FLG_UNIX_ABSTRACT_CONNECT
+            | teal_policy_engine::raw::TEAL_TICKET_FLG_NAMELESS_IPC;
+        let ticket = unique_payload(OLD);
+        let base = TicketPayload { op: connect, target_dev: 0, target_ino: 0, ..ticket };
+        for bad in [
+            base.clone(),
+            TicketPayload { flags: flag, op: connect | 1, ..base.clone() },
+            TicketPayload { flags: flag, target_ino: 1, ..base.clone() },
+            TicketPayload { flags: flag, op: 1, ..base.clone() },
+        ] {
+            assert!(writer.send_ticket_add(bad.clone(), metadata(&bad)).await.is_err());
+            assert!(!TICKET_AUDIT_RECORDS.contains_key(&key(&bad)));
+        }
+        let id0 = TicketPayload {
+            ticket_id: "T-000000000".into(), flags: flag, ..base.clone()
+        };
+        assert!(writer.send_id0_ticket_add(id0).await.is_err());
+        assert!(rx.try_recv().is_err());
+        let valid = TicketPayload { flags: flag, ..base };
+        let meta = TicketAuditMetadata { object: "-".into(), ..metadata(&valid) };
+        assert!(writer.send_ticket_add(valid.clone(), meta).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::TicketAdd(t)
+            if key(&t) == key(&valid)));
+        TICKET_AUDIT_RECORDS.remove(&key(&valid));
     }
 
     #[tokio::test]
