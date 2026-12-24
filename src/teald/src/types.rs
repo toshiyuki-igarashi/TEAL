@@ -630,6 +630,14 @@ impl SessionWatchRegistry {
         Ok(generation)
     }
 
+    /// Process shutdown only, after all session readers and PAM ingress
+    /// have drained. Drop registry-owned pidfds without resetting generation.
+    pub(crate) fn clear_for_shutdown(&mut self) -> usize {
+        let count = self.watches.len();
+        self.watches.clear();
+        count
+    }
+
     // A delayed exit notification must never remove a replacement watch.
     pub(crate) fn remove_if_matches(
         &mut self,

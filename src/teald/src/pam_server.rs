@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 
 use teal_common::{
@@ -30,6 +30,7 @@ use teal_common::{
 use teal_policy_engine::ir::{LoginSessionKind, RegisteredSession};
 
 use crate::peer_identity::{PamPeerIdentity, PeerLifetime, PeerProcess};
+use crate::shutdown::worker::{AdmissionError, WorkerGate, WorkerProgress};
 use crate::state::app_state;
 use crate::types::AppState;
 
@@ -48,13 +49,55 @@ static PAM_EVENT_LOCK: Mutex<()> = Mutex::const_new(());
 // PAM_EVENT_LOCK -> watches -> AppState. Never await task completion while holding AppState.
 struct PamWatchState {
     tasks: HashMap<u32, JoinHandle<()>>,
+    // Only the tracked listener retains naturally completed handles for join.
+    // Reap before processing the next event; no new watch can be published
+    // behind an unreaped handle. Legacy listener behavior remains unchanged.
+    tracked: bool,
+    retired: Vec<JoinHandle<()>>,
+    failures: u64,
 }
 
 impl PamWatchState {
     fn new() -> Self {
         Self {
             tasks: HashMap::new(),
+            tracked: false,
+            retired: Vec::new(),
+            failures: 0,
         }
+    }
+
+    fn record_join(&mut self, result: Result<(), JoinError>, expected_abort: bool) {
+        match result {
+            Err(err) if expected_abort && err.is_cancelled() => {}
+            Err(err) => {
+                self.failures = self.failures.saturating_add(1);
+                eprintln!("[ERROR] teald-PAM: session watch join failed: {err}");
+            }
+            Ok(()) if expected_abort => {
+                self.failures = self.failures.saturating_add(1);
+                eprintln!("[ERROR] teald-PAM: watch exited without retirement");
+            }
+            Ok(()) => {}
+        }
+    }
+
+    // These tasks have passed expiry's state mutation and will never acquire
+    // PAM_EVENT_LOCK again. Join with the existing LOGIN deadline; retain the
+    // handle on timeout or cancellation. No AppState guard is held.
+    async fn reap_retired(&mut self, budget: &PamLockBudget) -> io::Result<()> {
+        while let Some(task) = self.retired.last_mut() {
+            let result = match budget.deadline {
+                Some(deadline) => timeout_at(deadline, task)
+                    .await
+                    .map_err(|_| budget.timed_out("RETIRED_WATCH_JOIN"))?,
+                None => task.await,
+            };
+            self.retired.pop();
+            self.record_join(result, false);
+            budget.check("RETIRED_WATCH_JOIN")?;
+        }
+        Ok(())
     }
 }
 
@@ -76,6 +119,7 @@ fn watch_error(err: impl std::fmt::Debug) -> io::Error {
     )
 }
 
+#[cfg(test)]
 async fn expire_watch(
     event_lock: &Mutex<()>,
     watches: &Mutex<PamWatchState>,
@@ -84,9 +128,24 @@ async fn expire_watch(
     loginuid: u32,
     generation: u64,
 ) {
+    expire_watch_with_result(event_lock, watches, state, sid, loginuid, generation, false).await;
+}
+
+async fn expire_watch_with_result(
+    event_lock: &Mutex<()>,
+    watches: &Mutex<PamWatchState>,
+    state: &Mutex<AppState>,
+    sid: u32,
+    loginuid: u32,
+    generation: u64,
+    wait_failed: bool,
+) {
     let _event = event_lock.lock().await;
     {
         let mut watches = watches.lock().await;
+        if watches.tracked && wait_failed {
+            watches.failures = watches.failures.saturating_add(1);
+        }
         let mut state = state.lock().await;
         if state
             .slow
@@ -96,8 +155,13 @@ async fn expire_watch(
         {
             return;
         }
-        // Dropping our own JoinHandle detaches it; it does not abort this task.
-        watches.tasks.remove(&sid);
+        // Retain our own handle only on the tracked path. It is joined by
+        // a later event or the shutdown owner, never by this task itself.
+        if let Some(task) = watches.tasks.remove(&sid) {
+            if watches.tracked {
+                watches.retired.push(task);
+            }
+        }
         if state
             .slow
             .active_login_sessions
@@ -398,6 +462,220 @@ pub async fn run_pam_listener(pam: PamListener) {
     }
 }
 
+/// Tracked PAM ingress. Closing the control stops admission only; existing
+/// authenticated session watchers must stay alive until their consumers drain.
+pub struct PamWorkerLifecycle {
+    connections: WorkerGate,
+}
+
+#[derive(Clone)]
+pub struct PamWorkerControl {
+    connections: WorkerGate,
+}
+
+impl PamWorkerControl {
+    pub fn close(&self) -> bool {
+        self.connections.close()
+    }
+
+    pub fn snapshot(&self) -> WorkerProgress {
+        self.connections.snapshot()
+    }
+}
+
+/// Returned only after the listener and every admitted connection have exited.
+/// The supervisor must retain this owner until Decision/Admin and any other
+/// session readers have stopped, then explicitly finish session monitoring.
+#[must_use = "PAM session monitoring requires a separate shutdown phase"]
+pub struct PamIngressDrained {
+    pub connections: WorkerProgress,
+    pub connection_join_failures: u64,
+    watches: Arc<Mutex<PamWatchState>>,
+}
+
+impl PamIngressDrained {
+    pub fn is_clean(&self) -> bool {
+        self.connections.is_clean() && self.connection_join_failures == 0
+    }
+
+    /// Call only AFTER all authorization/session readers have stopped.
+    /// This is process-local disposal, not a LOGOUT and not a mode change.
+    pub async fn finish_session_monitoring(self) -> PamSessionShutdownReport {
+        finish_session_monitoring(&PAM_EVENT_LOCK, &self.watches, app_state()).await
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PamSessionShutdownReport {
+    pub active_watch_tasks: usize,
+    pub retired_watch_tasks: usize,
+    pub released_sessions: usize,
+    pub released_registry_watches: usize,
+    pub watch_failures: u64,
+}
+
+impl PamSessionShutdownReport {
+    pub fn is_clean(self) -> bool {
+        self.watch_failures == 0
+    }
+}
+
+impl Default for PamWorkerLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PamWorkerLifecycle {
+    pub fn new() -> Self {
+        Self {
+            connections: WorkerGate::new(),
+        }
+    }
+
+    pub fn control(&self) -> PamWorkerControl {
+        PamWorkerControl {
+            connections: self.connections.clone(),
+        }
+    }
+
+    pub async fn run(self, pam: PamListener) -> PamIngressDrained {
+        let PamListener { listener, watches } = pam;
+        watches.lock().await.tracked = true;
+        let handler_watches = Arc::clone(&watches);
+        let failures = run_tracked_pam_ingress(listener, &self.connections, move |stream| {
+            let watches = Arc::clone(&handler_watches);
+            async move { handle_pam_connection(stream, &watches).await }
+        })
+        .await;
+        PamIngressDrained {
+            connections: self.connections.snapshot(),
+            connection_join_failures: failures,
+            watches,
+        }
+    }
+}
+
+// Admission is at connection acceptance (not at JSON parsing). An admitted
+// peer may finish its bounded read, authentication, update and reply after
+// close. The semaphore retains the existing concurrent-connection limit.
+async fn run_tracked_pam_ingress<F, Fut>(
+    listener: UnixListener,
+    gate: &WorkerGate,
+    handler: F,
+) -> u64
+where
+    F: Fn(UnixStream) -> Fut,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PAM_CONNECTIONS));
+    let mut tasks = JoinSet::new();
+    let mut failures = 0u64;
+    let mut accept = Box::pin(accept_pam_stream(&listener));
+    loop {
+        tokio::select! {
+            biased;
+            _ = gate.wait_closed() => break,
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(err)) = result {
+                    failures = failures.saturating_add(1);
+                    eprintln!("[ERROR] teald-PAM: connection task failed: {err}");
+                }
+            }
+            stream = &mut accept => {
+                // Retain the same accept future across child joins so EMFILE
+                // retry backoff and recovery episode accounting are preserved.
+                accept = Box::pin(accept_pam_stream(&listener));
+                let Ok(slot) = Arc::clone(&limit).try_acquire_owned() else {
+                    eprintln!("[WARN] teald-PAM: concurrent connection limit reached");
+                    continue;
+                };
+                let permit = match gate.try_admit() {
+                    Ok(permit) => permit,
+                    Err(AdmissionError::Closed) => break,
+                    Err(AdmissionError::CounterExhausted) => {
+                        gate.close();
+                        break;
+                    }
+                };
+                let future = handler(stream);
+                tasks.spawn(async move {
+                    let _slot = slot;
+                    if future.await {
+                        permit.complete();
+                    } else {
+                        permit.fail();
+                    }
+                });
+            }
+        }
+    }
+    gate.close();
+    drop(accept);
+    drop(listener);
+    while let Some(result) = tasks.join_next().await {
+        if let Err(err) = result {
+            failures = failures.saturating_add(1);
+            eprintln!("[ERROR] teald-PAM: connection task failed: {err}");
+        }
+    }
+    failures
+}
+
+async fn finish_session_monitoring(
+    event_lock: &Mutex<()>,
+    watches: &Mutex<PamWatchState>,
+    state: &Mutex<AppState>,
+) -> PamSessionShutdownReport {
+    // No handlers can publish a new watch: ingress was joined. Serialize
+    // with natural expiry. Abort active watches while holding the event lock
+    // so none can subsequently perform expiry against disposed state.
+    let (active, retired, mut report) = {
+        let _event = event_lock.lock().await;
+        let mut watches = watches.lock().await;
+        let mut state = state.lock().await;
+        let active = std::mem::take(&mut watches.tasks);
+        let retired = std::mem::take(&mut watches.retired);
+        let report = PamSessionShutdownReport {
+            active_watch_tasks: active.len(),
+            retired_watch_tasks: retired.len(),
+            released_sessions: state.slow.active_login_sessions.len(),
+            released_registry_watches: state.slow.session_watches.clear_for_shutdown(),
+            watch_failures: watches.failures,
+        };
+        state.slow.active_login_sessions.clear();
+        for task in active.values() {
+            task.abort();
+        }
+        (active, retired, report)
+    };
+    // Never await a watcher while holding AppState or the registry lock.
+    // Cancelled active watches are intentional; a panic is not.
+    for task in active.into_values() {
+        match task.await {
+            Err(err) if err.is_cancelled() => {}
+            Err(err) => {
+                report.watch_failures = report.watch_failures.saturating_add(1);
+                eprintln!("[ERROR] teald-PAM: active watch shutdown failed: {err}");
+            }
+            Ok(()) => {
+                // A naturally completed watcher must have retired its own
+                // handle. An already completed task still in active is an
+                // inconsistent watcher lifecycle, not a successful abort.
+                report.watch_failures = report.watch_failures.saturating_add(1);
+                eprintln!("[ERROR] teald-PAM: watch exited without retirement");
+            }
+        }
+    }
+    for task in retired {
+        if let Err(err) = task.await {
+            report.watch_failures = report.watch_failures.saturating_add(1);
+            eprintln!("[ERROR] teald-PAM: retired watch shutdown failed: {err}");
+        }
+    }
+    report
+}
+
 /// 8 KiB を超える入力や、2 秒以内に完了しない入力を拒否する。
 /// pam_teal.so は JSON と LF を送信後、送信方向のみを閉じる。
 async fn read_pam_payload(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
@@ -431,14 +709,28 @@ async fn read_pam_payload(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn handle_pam_connection(mut stream: UnixStream, watches: &Arc<Mutex<PamWatchState>>) {
-    let result = authenticate_and_process_pam(&mut stream, watches).await;
+async fn handle_pam_connection(mut stream: UnixStream, watches: &Arc<Mutex<PamWatchState>>) -> bool {
+    let mut verified = false;
+    let result = authenticate_and_process_pam(&mut stream, watches, &mut verified).await;
+    finish_pam_connection(&mut stream, result, verified).await
+}
+
+async fn finish_pam_connection(
+    stream: &mut UnixStream,
+    result: io::Result<()>,
+    verified: bool,
+) -> bool {
     if let Err(err) = &result {
         eprintln!("[WARN] teald-PAM: notification rejected: {err}");
     }
-    if let Err(err) = write_pam_reply(&mut stream, &result).await {
+    if let Err(err) = write_pam_reply(stream, &result).await {
         eprintln!("[WARN] teald-PAM: notification result not delivered: {err}");
+        return false;
     }
+    // A rejected unauthenticated/malformed input with an ERR reply is
+    // handled. A failure after peer/event verification is conservatively
+    // counted as unsuccessful processing (including a conflicting update).
+    !verified || result.is_ok()
 }
 
 async fn write_pam_reply(stream: &mut UnixStream, result: &io::Result<()>) -> io::Result<()> {
@@ -452,6 +744,7 @@ async fn write_pam_reply(stream: &mut UnixStream, result: &io::Result<()>) -> io
 async fn authenticate_and_process_pam(
     stream: &mut UnixStream,
     watches: &Arc<Mutex<PamWatchState>>,
+    verified: &mut bool,
 ) -> io::Result<()> {
     let peer_process = PeerProcess::from_socket(stream).map_err(|err| {
         eprintln!("[SECURITY] teald-PAM: cannot establish peer process: {err}");
@@ -501,6 +794,7 @@ async fn authenticate_and_process_pam(
                 "[TEAL-AUDIT] PAM_PEER action={} peer_pid={} sid={:?} loginuid={:?} service={:?}",
                 event.action, pid, event.audit_session_id, event.loginuid, event.pam_service
             );
+            *verified = true;
             process_pam_event(event, &peer_process, &peer, watches).await
         }
         Err(err) => {
@@ -535,16 +829,18 @@ async fn process_pam_event(
             tokio::spawn(async move {
                 let result = lifetime.wait_for_exit().await;
                 drop(lifetime);
+                let wait_failed = result.is_err();
                 if let Err(err) = result {
                     eprintln!("[WARN] teald-PAM: lifetime wait failed sid={sid}: {err}");
                 }
-                expire_watch(
+                expire_watch_with_result(
                     &PAM_EVENT_LOCK,
                     &watches,
                     app_state(),
                     sid,
                     loginuid,
                     generation,
+                    wait_failed,
                 )
                 .await;
             })
@@ -703,6 +999,9 @@ async fn process_pam_event_with_budget(
     };
 
     let mut watches = budget.lock(watches, "PAM_WATCHES").await?;
+    if watches.tracked {
+        watches.reap_retired(&budget).await?;
+    }
     let mut stopped_task = None;
     // PAM_EVENT_LOCK serializes inspection, publication and revocation.
     // Never replace an existing login's attributes. Exact duplicates are no-ops.
@@ -809,7 +1108,10 @@ async fn process_pam_event_with_budget(
     // for another LOGIN. The task cannot own PAM_EVENT_LOCK at this point.
     if let Some(task) = stopped_task {
         task.abort();
-        let _ = task.await;
+        let result = task.await;
+        if watches.tracked {
+            watches.record_join(result, true);
+        }
     }
 
     if let Some(session) = candidate {
@@ -3242,4 +3544,346 @@ mod tests {
             .active_login_sessions
             .contains_key(&sid));
     }
+    // C5c5b4: real Unix socket admission and isolated session state.
+    // No test modifies the running daemon or sends Netlink messages.
+    const C5C5B4_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn c5c5b4_closed_ingress_never_dispatches_queued_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pam.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let _client = UnixStream::connect(&path).await.unwrap();
+        let gate = WorkerGate::new();
+        gate.close();
+        let joins = run_tracked_pam_ingress(listener, &gate, |_| async {
+            panic!("connection admitted after close");
+        }).await;
+        assert_eq!(joins, 0);
+        assert_eq!(gate.snapshot().admitted, 0);
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_ingress_close_drains_admitted_read_and_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pam.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        let gate = WorkerGate::new();
+        let other_gate = gate.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let child_entered = Arc::clone(&entered);
+        let task = tokio::spawn(async move {
+            run_tracked_pam_ingress(listener, &other_gate, move |mut stream| {
+                let entered = Arc::clone(&child_entered);
+                async move {
+                    entered.notify_one();
+                    assert_eq!(read_pam_payload(&mut stream).await.unwrap(), b"event");
+                    finish_pam_connection(&mut stream, Ok(()), true).await
+                }
+            }).await
+        });
+        timeout(C5C5B4_TIMEOUT, entered.notified()).await.unwrap();
+        gate.close();
+        assert_eq!(gate.snapshot().in_flight(), 1);
+        assert!(!gate.snapshot().is_drained());
+        client.write_all(b"event").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        timeout(C5C5B4_TIMEOUT, client.read_to_end(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(reply, b"OK\n");
+        assert_eq!(timeout(C5C5B4_TIMEOUT, task).await.unwrap().unwrap(), 0);
+        assert!(gate.snapshot().is_clean());
+        assert_eq!(gate.snapshot().completed, 1);
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_failed_connection_does_not_stop_other_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pam.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = WorkerGate::new();
+        let other_gate = gate.clone();
+        let task = tokio::spawn(async move {
+            run_tracked_pam_ingress(listener, &other_gate, |mut stream| async move {
+                let good = stream.read_u8().await.unwrap() == 1;
+                stream.write_all(b"done").await.unwrap();
+                good
+            }).await
+        });
+        for input in [0u8, 1] {
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            client.write_all(&[input]).await.unwrap();
+            let mut reply = Vec::new();
+            timeout(C5C5B4_TIMEOUT, client.read_to_end(&mut reply)).await.unwrap().unwrap();
+            assert_eq!(reply, b"done");
+        }
+        gate.close();
+        assert_eq!(timeout(C5C5B4_TIMEOUT, task).await.unwrap().unwrap(), 0);
+        let progress = gate.snapshot();
+        assert_eq!(progress.completed, 1);
+        assert_eq!(progress.failed, 1);
+        assert!(progress.is_drained());
+        assert!(!progress.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_connection_panic_is_abandoned_and_join_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pam.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = WorkerGate::new();
+        let child_gate = gate.clone();
+        let _client = UnixStream::connect(&path).await.unwrap();
+        let task = tokio::spawn(async move {
+            let close_gate = gate.clone();
+            run_tracked_pam_ingress(listener, &gate, move |_| {
+                let gate = close_gate.clone();
+                async move {
+                    gate.close();
+                    panic!("test PAM connection panic");
+                }
+            }).await
+        });
+        assert_eq!(timeout(C5C5B4_TIMEOUT, task).await.unwrap().unwrap(), 1);
+        assert_eq!(child_gate.snapshot().abandoned, 1);
+        assert!(!child_gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_reply_outcomes_distinguish_rejection_and_processing_failure() {
+        for verified in [false, true] {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            let result = Err(io::Error::new(io::ErrorKind::PermissionDenied, "test rejection"));
+            assert_eq!(finish_pam_connection(&mut server, result, verified).await, !verified);
+            let mut bytes = [0; 4];
+            client.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"ERR\n");
+        }
+        let (mut server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        assert!(!finish_pam_connection(&mut server, Ok(()), true).await);
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_ingress_owner_preserves_monitoring_until_explicit_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("pam.sock")).unwrap();
+        let watches = Arc::new(test_watches());
+        let handle = test_lifetime().unwrap();
+        let weak = Arc::downgrade(&handle);
+        let request = event("login", None);
+        let state = isolated_state(42, Some(login_session(&request).unwrap()));
+        state.lock().await.slow.session_watches.insert(42, 1000, 123, Arc::clone(&handle)).unwrap();
+        watches.lock().await.tasks.insert(42, test_watch(42, 1000, 1, handle));
+        let lifecycle = PamWorkerLifecycle::new();
+        let control = lifecycle.control();
+        control.close();
+        let drained = lifecycle.run(PamListener { listener, watches: Arc::clone(&watches) }).await;
+        assert!(drained.is_clean());
+        assert!(drained.watches.lock().await.tracked);
+        assert!(weak.upgrade().is_some());
+        assert!(state.lock().await.slow.active_login_sessions.contains_key(&42));
+        let lock = Mutex::new(());
+        let report = timeout(C5C5B4_TIMEOUT, finish_session_monitoring(&lock, &drained.watches, &state)).await.unwrap();
+        assert!(report.is_clean());
+        assert_eq!(report.active_watch_tasks, 1);
+        assert_eq!(report.released_registry_watches, 1);
+        assert_eq!(report.released_sessions, 2);
+        assert!(weak.upgrade().is_none());
+        let state = state.lock().await;
+        assert!(state.slow.active_login_sessions.is_empty());
+        assert_eq!(state.slow.registered_keys.get(&1000).map(String::as_str), Some("test-key"));
+        assert!(state.slow.session_watches.get(42).is_none());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_natural_expiry_retains_join_and_preserves_other_sessions() {
+        let fixture = C6Fixture::new(2);
+        fixture.watches.lock().await.tracked = true;
+        let request = event("login", None);
+        let handle = test_lifetime().unwrap();
+        let weak = Arc::downgrade(&handle);
+        let generation = {
+            let mut state = fixture.state.lock().await;
+            state.slow.active_login_sessions.insert(42, login_session(&request).unwrap());
+            state.slow.active_login_sessions.insert(43, login_session(&request).unwrap());
+            state.slow.session_watches.insert(42, 1000, 123, handle).unwrap()
+        };
+        let lock = Arc::clone(&fixture.lock);
+        let watches = Arc::clone(&fixture.watches);
+        let state = Arc::clone(&fixture.state);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (expired_tx, expired_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            release_rx.await.unwrap();
+            expire_watch(&lock, &watches, &state, 42, 1000, generation).await;
+            expired_tx.send(()).unwrap();
+        });
+        fixture.watches.lock().await.tasks.insert(42, task);
+        release_tx.send(()).unwrap();
+        timeout(C5C5B4_TIMEOUT, expired_rx).await.unwrap().unwrap();
+        assert!(weak.upgrade().is_none());
+        {
+            let watches = fixture.watches.lock().await;
+            assert!(watches.tasks.is_empty());
+            assert_eq!(watches.retired.len(), 1);
+        }
+        {
+            let state = fixture.state.lock().await;
+            assert!(!state.slow.active_login_sessions.contains_key(&42));
+            assert!(state.slow.active_login_sessions.contains_key(&43));
+        }
+        let report = finish_session_monitoring(&fixture.lock, &fixture.watches, &fixture.state).await;
+        assert_eq!(report.retired_watch_tasks, 1);
+        assert!(report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_retired_join_timeout_keeps_handle_for_later_cleanup() {
+        let mut watches = PamWatchState::new();
+        watches.tracked = true;
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        watches.retired.push(tokio::spawn(async move { release_rx.await.unwrap(); }));
+        let budget = PamLockBudget { deadline: Some(TokioInstant::now()), sid: Some(42), uid: 1000 };
+        assert!(watches.reap_retired(&budget).await.is_err());
+        assert_eq!(watches.retired.len(), 1);
+        release_tx.send(()).unwrap();
+        let budget = PamLockBudget { deadline: None, sid: Some(42), uid: 1000 };
+        timeout(C5C5B4_TIMEOUT, watches.reap_retired(&budget)).await.unwrap().unwrap();
+        assert!(watches.retired.is_empty());
+        assert_eq!(watches.failures, 0);
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_normal_logout_joins_aborted_watcher_without_failure() {
+        let initial = console_peer();
+        let mut request = event("login", None);
+        let state = isolated_state(42, None);
+        let lock = Mutex::new(());
+        let watches = test_watches();
+        watches.lock().await.tracked = true;
+        process_pam_event_with(request.clone(), &initial, &lock, &state, &watches,
+            || Ok(initial.clone()), test_lifetime, test_watch).await.unwrap();
+        request.action = "logout".into();
+        process_pam_event_with(request, &initial, &lock, &state, &watches,
+            || Ok(initial.clone()), test_lifetime, test_watch).await.unwrap();
+        assert_c4_revoked(&state, &watches).await;
+        assert_eq!(watches.lock().await.failures, 0);
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_watch_cleanup_reports_panic_and_unretired_exit() {
+        let watches = test_watches();
+        let lock = Mutex::new(());
+        let state = isolated_state(42, None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let panic_task = tokio::spawn(async move {
+            tx.send(()).unwrap();
+            panic!("test PAM watcher panic");
+        });
+        rx.await.unwrap();
+        // Ensure both handles reached their terminal result before shutdown.
+        let normal_task = tokio::spawn(async {});
+        timeout(C5C5B4_TIMEOUT, async {
+            while !panic_task.is_finished() || !normal_task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        {
+            let mut watches = watches.lock().await;
+            watches.tracked = true;
+            watches.tasks.insert(42, panic_task);
+            watches.tasks.insert(43, normal_task);
+        }
+        let report = finish_session_monitoring(&lock, &watches, &state).await;
+        assert_eq!(report.active_watch_tasks, 2);
+        assert_eq!(report.watch_failures, 2);
+        assert!(!report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_lifetime_wait_failure_survives_natural_revocation() {
+        let state = isolated_state(42, Some(login_session(&event("login", None)).unwrap()));
+        let watches = test_watches();
+        watches.lock().await.tracked = true;
+        let lock = Mutex::new(());
+        let generation = state.lock().await.slow.session_watches.insert(42, 1000, 123, test_lifetime().unwrap()).unwrap();
+        expire_watch_with_result(&lock, &watches, &state, 42, 1000, generation, true).await;
+        assert_c4_revoked(&state, &watches).await;
+        let report = finish_session_monitoring(&lock, &watches, &state).await;
+        assert_eq!(report.watch_failures, 1);
+        assert!(!report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_new_login_reaps_retired_handles_before_publication() {
+        let initial = console_peer();
+        let state = isolated_state(42, None);
+        let lock = Mutex::new(());
+        let watches = test_watches();
+        {
+            let mut w = watches.lock().await;
+            w.tracked = true;
+            w.retired.push(tokio::spawn(async {}));
+        }
+        process_pam_event_with(event("login", None), &initial, &lock, &state, &watches,
+            || Ok(initial.clone()), test_lifetime, test_watch).await.unwrap();
+        {
+            let w = watches.lock().await;
+            assert!(w.retired.is_empty());
+            assert_eq!(w.tasks.len(), 1);
+            assert_eq!(w.failures, 0);
+        }
+        let report = finish_session_monitoring(&lock, &watches, &state).await;
+        assert!(report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b4_shutdown_serializes_with_pending_expiry() {
+        use std::task::Poll;
+        let state = Arc::new(isolated_state(42, Some(login_session(&event("login", None)).unwrap())));
+        let watches = Arc::new(test_watches());
+        let lock = Arc::new(Mutex::new(()));
+        let handle = test_lifetime().unwrap();
+        let weak = Arc::downgrade(&handle);
+        let generation = state.lock().await.slow.session_watches.insert(42, 1000, 123, Arc::clone(&handle)).unwrap();
+        let held = lock.lock().await;
+        // Queue shutdown first, then expiry waiting for the same lock.
+        let mut closing = Box::pin(finish_session_monitoring(&lock, &watches, &state));
+        std::future::poll_fn(|cx| {
+            assert!(closing.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let task_lock = Arc::clone(&lock);
+        let task_watches = Arc::clone(&watches);
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            drop(handle);
+            let mut expiry = Box::pin(expire_watch(&task_lock, &task_watches, &task_state, 42, 1000, generation));
+            std::future::poll_fn(|cx| {
+                assert!(expiry.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            waiting_tx.send(()).unwrap();
+            expiry.await;
+        });
+        {
+            let mut w = watches.lock().await;
+            w.tracked = true;
+            w.tasks.insert(42, task);
+        }
+        timeout(C5C5B4_TIMEOUT, waiting_rx).await.unwrap().unwrap();
+        drop(held);
+        let report = timeout(C5C5B4_TIMEOUT, closing).await.unwrap();
+        assert!(report.is_clean());
+        assert_eq!(report.active_watch_tasks, 1);
+        assert_eq!(report.retired_watch_tasks, 0);
+        assert_eq!(report.released_registry_watches, 1);
+        assert!(weak.upgrade().is_none());
+        assert!(state.lock().await.slow.active_login_sessions.is_empty());
+    }
+
 }
