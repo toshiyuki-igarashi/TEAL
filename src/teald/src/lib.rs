@@ -30,3 +30,5 @@ pub mod ai;
 pub mod management_login_context;
 pub mod notification;
 pub mod peer_identity;
+
+pub mod shutdown;
