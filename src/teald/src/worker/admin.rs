@@ -10,14 +10,18 @@ use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
+use std::future::Future;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::net::UnixListener;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::task::{JoinError, JoinSet};
 use uuid::Uuid;
 
 use crate::bundle::{advance_epoch, load_bundle_from_dir, policy_snapshot, update_bundle};
@@ -32,6 +36,7 @@ use crate::netlink::{
 };
 use crate::peer_identity::PeerProcess;
 use crate::state::app_state;
+use crate::shutdown::worker::{AdmissionError, WorkPermit, WorkerGate, WorkerProgress};
 use crate::ticket::{draft_from_rule, is_ticketable, preload_silent_directory_tickets};
 use crate::types::{
     is_enforce, retire_old_ticket_audit_records, set_daemon_mode, DaemonMode, TicketAuditStore,
@@ -76,6 +81,241 @@ pub async fn admin_socket_loop(
     }
 }
 
+/// C5c5b3: one tracked listener invocation. The supervisor can close
+/// command admission, but only the listener owns and joins its children.
+pub struct AdminWorkerLifecycle {
+    gate: WorkerGate,
+    reply_timeout: Duration,
+}
+
+#[derive(Clone)]
+pub struct AdminWorkerControl {
+    gate: WorkerGate,
+}
+
+impl AdminWorkerControl {
+    /// Atomically stop command admission and wake the idle listener/readers.
+    /// Does not cancel an admitted command or change authorization mode.
+    pub fn close(&self) -> bool {
+        self.gate.close()
+    }
+
+    /// Command-local snapshot only; idle connections and task joins are
+    /// not represented here. Wait for the listener's joined report too.
+    pub fn snapshot(&self) -> WorkerProgress {
+        self.gate.snapshot()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminWorkerReport {
+    pub commands: WorkerProgress,
+    pub listener_failed: bool,
+    pub task_join_failures: u64,
+}
+
+impl AdminWorkerReport {
+    pub fn is_clean(self) -> bool {
+        self.commands.is_clean() && !self.listener_failed && self.task_join_failures == 0
+    }
+}
+
+impl AdminWorkerLifecycle {
+    /// Bound only the client reply, not the management transaction or
+    /// audit handoff. The caller chooses the limit; no production default
+    /// or global shutdown deadline is introduced in this stage.
+    pub fn new(reply_timeout: Duration) -> anyhow::Result<Self> {
+        anyhow::ensure!(!reply_timeout.is_zero()
+            && std::time::Instant::now().checked_add(reply_timeout).is_some(),
+            "invalid Admin reply timeout");
+        Ok(Self { gate: WorkerGate::new(), reply_timeout })
+    }
+
+    pub fn control(&self) -> AdminWorkerControl {
+        AdminWorkerControl { gate: self.gate.clone() }
+    }
+
+    /// This path is not selected by main until supervisor integration.
+    pub async fn run(
+        self,
+        listener: UnixListener,
+        admin_tx: mpsc::Sender<InternalEvent>,
+        nl_tx: NlWriter,
+    ) -> AdminWorkerReport {
+        let gate = self.gate.clone();
+        let reply_timeout = self.reply_timeout;
+        run_tracked_admin_listener(listener, &self.gate, move |stream| {
+            let gate = gate.clone();
+            let admin_tx = admin_tx.clone();
+            let nl_tx = nl_tx.clone();
+            async move {
+                handle_tracked_admin_connection(
+                    stream, &gate, &admin_tx, &nl_tx, reply_timeout,
+                ).await;
+            }
+        }).await
+    }
+}
+
+fn record_admin_join(
+    joined: Option<Result<(), JoinError>>,
+    failures: &mut u64,
+) {
+    if let Some(Err(e)) = joined {
+        *failures = failures.saturating_add(1);
+        eprintln!("{}[ERROR] Admin connection task failed: {}", ktime_prefix(), e);
+    }
+}
+
+/// Stop accepting as soon as close is observed, then join every child.
+/// No normal shutdown path calls abort_all. Dropping the parent before
+/// this returns is an abnormal/incomplete shutdown handled by supervisor.
+async fn run_tracked_admin_listener<F, Fut>(
+    listener: UnixListener,
+    gate: &WorkerGate,
+    mut handle: F,
+) -> AdminWorkerReport
+where
+    F: FnMut(UnixStream) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    let mut listener_failed = false;
+    let mut task_join_failures = 0_u64;
+    loop {
+        tokio::select! {
+            biased;
+            _ = gate.wait_closed() => break,
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                record_admin_join(joined, &mut task_join_failures);
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    // Even if close races this accept, the command must
+                    // acquire its own permit under the same gate.
+                    tasks.spawn(handle(stream));
+                }
+                Err(e) => {
+                    listener_failed = true;
+                    eprintln!("{}[ERROR] Admin listener failed: {}", ktime_prefix(), e);
+                    gate.close();
+                    break;
+                }
+            },
+        }
+    }
+    drop(listener);
+    while let Some(joined) = tasks.join_next().await {
+        record_admin_join(Some(joined), &mut task_join_failures);
+    }
+    AdminWorkerReport {
+        commands: gate.snapshot(),
+        listener_failed,
+        task_join_failures,
+    }
+}
+
+/// Keep the old one-read wire protocol. The actual admission point is
+/// after a nonempty read, before peer/session authorization and dispatch.
+/// Cancellation while awaiting input is safe: there is no admitted work.
+async fn admit_admin_command(
+    stream: &mut UnixStream,
+    gate: &WorkerGate,
+) -> Option<(u32, String, WorkPermit)> {
+    if gate.snapshot().closed {
+        return None;
+    }
+    let uid = match stream.peer_cred() {
+        Ok(cred) => cred.uid(),
+        Err(_) => return None, // no authenticated command to process
+    };
+    let mut buf = [0_u8; 1024];
+    let n = tokio::select! {
+        biased;
+        _ = gate.wait_closed() => return None,
+        read = stream.read(&mut buf) => match read {
+            Ok(n) if n != 0 => n,
+            _ => return None,
+        },
+    };
+    // The read can win a race with close; never authorize/execute based
+    // on a separate snapshot check. Only a permit admits the command.
+    let permit = match gate.try_admit() {
+        Ok(permit) => permit,
+        Err(AdmissionError::Closed) => return None,
+        Err(e) => {
+            eprintln!("{}[ERROR] Admin command admission failed: {:?}", ktime_prefix(), e);
+            return None;
+        }
+    };
+    let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    Some((uid, cmd, permit))
+}
+
+async fn handle_tracked_admin_connection(
+    mut stream: UnixStream,
+    gate: &WorkerGate,
+    admin_tx: &mpsc::Sender<InternalEvent>,
+    nl_tx: &NlWriter,
+    reply_timeout: Duration,
+) {
+    let Some((uid, cmd, permit)) = admit_admin_command(&mut stream, gate).await else {
+        return;
+    };
+    // Do NOT select on shutdown here: existing authorization,
+    // lifecycle locks and commit/rollback must run to their own result.
+    let (response, event) = dispatch_admin_command(&stream, uid, &cmd, nl_tx).await;
+    finish_tracked_admin_command(
+        &mut stream, admin_tx, response, event, permit, reply_timeout,
+    ).await;
+}
+
+/// Audit admission precedes potentially blocked client I/O. Do not
+/// fabricate a different management result when either handoff fails.
+/// Counts describe listener-local obligations, not policy success,
+/// kernel delivery, or persistence. Existing handler ERR/PENDING/OK
+/// responses retain their meaning without string-based classification.
+async fn finish_tracked_admin_command(
+    stream: &mut UnixStream,
+    admin_tx: &mpsc::Sender<InternalEvent>,
+    response: String,
+    event: Option<InternalEvent>,
+    permit: WorkPermit,
+    reply_timeout: Duration,
+) {
+    let audit_ok = match event {
+        Some(event) => match admin_tx.send(event).await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("{}[ERROR] Failed to send event to Audit Worker: {}",
+                    ktime_prefix(), e);
+                false
+            }
+        },
+        None => true,
+    };
+    // This timeout applies ONLY to client reply I/O, after dispatch
+    // and audit handoff. Never retry a partially written response.
+    let reply_ok = match tokio::time::timeout(
+        reply_timeout, stream.write_all(response.as_bytes())
+    ).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            eprintln!("{}[ERROR] Admin reply write failed: {}", ktime_prefix(), e);
+            false
+        }
+        Err(_) => {
+            eprintln!("{}[ERROR] Admin reply write timed out", ktime_prefix());
+            false
+        }
+    };
+    if audit_ok && reply_ok {
+        permit.complete();
+    } else {
+        permit.fail();
+    }
+}
+
 /// Only basic monitoring commands are exempt from management
 /// login-context authorization. Guard diagnostics expose protected paths.
 fn requires_management_login(cmd_name: &str) -> bool {
@@ -86,8 +326,6 @@ async fn handle_admin_connection(
     mut stream: tokio::net::UnixStream,
     nl_tx: &NlWriter,
 ) -> Option<InternalEvent> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let uid = match stream.peer_cred() {
         Ok(cred) => cred.uid(),
         Err(_) => {
@@ -107,6 +345,20 @@ async fn handle_admin_connection(
 
     let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
 
+    let (response, event) = dispatch_admin_command(&stream, uid, &cmd, nl_tx).await;
+    let _ = stream.write_all(response.as_bytes()).await;
+    event
+}
+
+/// Shared authorization and dispatch. Return a response and the actual
+/// handler event separately, so the tracked path can delegate audit
+/// evidence before client I/O. The legacy path keeps its old ordering.
+async fn dispatch_admin_command(
+    stream: &UnixStream,
+    uid: u32,
+    cmd: &str,
+    nl_tx: &NlWriter,
+) -> (String, Option<InternalEvent>) {
     let cmd_name = cmd.split_whitespace().next().unwrap_or("");
 
     // Also record diagnostic requests rejected before reaching their handler.
@@ -117,14 +369,11 @@ async fn handle_admin_connection(
         }
     };
     let management_peer = if requires_management_login(cmd_name) {
-        match PeerProcess::from_socket(&stream) {
+        match PeerProcess::from_socket(stream) {
             Ok(peer) => Some(peer),
             Err(_) => {
                 guard_login_denied("peer_identity_unavailable");
-                let _ = stream
-                    .write_all(b"ERR management peer identity unavailable\n")
-                    .await;
-                return None;
+                return ("ERR management peer identity unavailable\n".into(), None);
             }
         }
     } else {
@@ -136,18 +385,13 @@ async fn handle_admin_connection(
             Ok(auth) if auth.uid() == uid => Some(auth),
             Ok(_) => {
                 guard_login_denied("peer_uid_mismatch");
-                let _ = stream
-                    .write_all(b"ERR management peer UID mismatch\n")
-                    .await;
-                return None;
+                return ("ERR management peer UID mismatch\n".into(), None);
             }
             Err(err) => {
                 guard_login_denied("login_context_rejected");
                 let response = format!("ERR management login context rejected: {:?}\n", err);
 
-                let _ = stream.write_all(response.as_bytes()).await;
-
-                return None;
+                return (response, None);
             }
         }
     } else {
@@ -158,20 +402,16 @@ async fn handle_admin_connection(
     if let Some(auth) = &management_auth {
         if policy_snapshot().epoch != auth.epoch() {
             guard_login_denied("authorization_epoch_changed");
-            let _ = stream
-                .write_all(b"ERR management authorization epoch changed\n")
-                .await;
-
-            return None;
+            return ("ERR management authorization epoch changed\n".into(), None);
         }
     }
 
     // Netlinkの送信が必要なコマンドには nl_tx を渡す
-    let (response, event) = match cmd_name {
+    match cmd_name {
         "STATUS" => handle_status().await,
         "NETLINK_STATUS" => (handle_netlink_status(), None),
         "GUARD_VERIFY" => match management_auth.as_ref() {
-            Some(auth) => handle_guard_verify(&cmd, auth, nl_tx).await,
+            Some(auth) => handle_guard_verify(cmd, auth, nl_tx).await,
             None => ("ERR management authorization required\n".into(), None),
         },
         "LIST" => match management_auth.as_ref() {
@@ -179,29 +419,29 @@ async fn handle_admin_connection(
             None => ("ERR management authorization required\n".into(), None),
         },
         "STAGE_INIT" => match management_auth.as_ref() {
-            Some(auth) => handle_stage_init(&cmd, auth).await,
+            Some(auth) => handle_stage_init(cmd, auth).await,
             None => ("ERR management authorization required\n".into(), None),
         },
         "REGISTER" => match management_auth.as_ref() {
-            Some(auth) => handle_register(&cmd, auth).await,
+            Some(auth) => handle_register(cmd, auth).await,
             None => ("ERR management authorization required\n".into(), None),
         },
         "TICKET" | "APPROVE" | "DENY" | "START" | "STOP" | "POLICY_UPDATE" | "FLUSH" => {
             match management_auth.as_ref() {
                 Some(auth) => match cmd_name {
-                    "TICKET" => handle_ticket(&cmd, auth, nl_tx).await,
-                    "APPROVE" => handle_approve(&cmd, auth, nl_tx).await,
-                    "DENY" => handle_deny(&cmd, auth, nl_tx).await,
+                    "TICKET" => handle_ticket(cmd, auth, nl_tx).await,
+                    "APPROVE" => handle_approve(cmd, auth, nl_tx).await,
+                    "DENY" => handle_deny(cmd, auth, nl_tx).await,
                     "START" => {
-                        handle_mgmt(&cmd, MgmtCtlKind::Start, DecisionKind::Start, auth, nl_tx)
+                        handle_mgmt(cmd, MgmtCtlKind::Start, DecisionKind::Start, auth, nl_tx)
                             .await
                     }
                     "STOP" => {
-                        handle_mgmt(&cmd, MgmtCtlKind::Stop, DecisionKind::Stop, auth, nl_tx).await
+                        handle_mgmt(cmd, MgmtCtlKind::Stop, DecisionKind::Stop, auth, nl_tx).await
                     }
                     "POLICY_UPDATE" => {
                         handle_mgmt(
-                            &cmd,
+                            cmd,
                             MgmtCtlKind::PolicyUpdate,
                             DecisionKind::PolicyUpdate,
                             auth,
@@ -210,7 +450,7 @@ async fn handle_admin_connection(
                         .await
                     }
                     "FLUSH" => {
-                        handle_mgmt(&cmd, MgmtCtlKind::Flush, DecisionKind::Flush, auth, nl_tx)
+                        handle_mgmt(cmd, MgmtCtlKind::Flush, DecisionKind::Flush, auth, nl_tx)
                             .await
                     }
                     _ => ("ERR unknown signed cmd\n".into(), None),
@@ -222,17 +462,331 @@ async fn handle_admin_connection(
         // (RETRY/RESOLVE) have a separate implementation/approval phase.
         "NOTIFY" => match management_auth.as_ref() {
             Some(auth) => match cmd.split_whitespace().nth(1) {
-                Some("RETRY" | "RESOLVE") => handle_notify_write(&cmd, auth).await,
-                _ => handle_notify_read(&cmd, auth).await,
+                Some("RETRY" | "RESOLVE") => handle_notify_write(cmd, auth).await,
+                _ => handle_notify_read(cmd, auth).await,
             },
             None => ("ERR management authorization required\n".into(), None),
         },
 
         _ => ("ERR unknown cmd\n".to_string(), None),
-    };
+    }
+}
 
-    let _ = stream.write_all(response.as_bytes()).await;
-    event
+#[cfg(test)]
+mod c5c5b3_admin_shutdown_tests {
+    use super::*;
+    use crate::netlink::ticket_transition_test_writer;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn event(id: &str) -> InternalEvent {
+        InternalEvent::CtlApproved {
+            pending_ctl: MgmtPendingCtl {
+                kind: MgmtCtlKind::Stop,
+                initiator_uid: 1001,
+                initiator_user: "test-admin".into(),
+                audit_id: id.into(),
+                target_hash: String::new(),
+                epoch: 37,
+                mpa_state: MpaState::default(),
+                timeout_minutes: 0,
+            },
+        }
+    }
+
+    fn is_event(event: InternalEvent, id: &str) -> bool {
+        matches!(event, InternalEvent::CtlApproved { pending_ctl } if pending_ctl.audit_id == id)
+    }
+
+    fn listener() -> (tempfile::TempDir, PathBuf, UnixListener) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        (dir, path, listener)
+    }
+
+    #[test]
+    fn c5c5b3_invalid_reply_timeout_is_rejected() {
+        assert!(AdminWorkerLifecycle::new(Duration::ZERO).is_err());
+        assert!(AdminWorkerLifecycle::new(Duration::MAX).is_err());
+        assert!(AdminWorkerLifecycle::new(TEST_TIMEOUT).is_ok());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_idle_reader_wakes_on_close_without_admission() {
+        let gate = WorkerGate::new();
+        let (mut server, _client) = UnixStream::pair().unwrap();
+        let read = admit_admin_command(&mut server, &gate);
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("idle connection must wait for input"),
+            _ = std::future::ready(()) => {}
+        }
+        gate.close();
+        assert!(timeout(TEST_TIMEOUT, read).await.unwrap().is_none());
+        assert_eq!(gate.snapshot().admitted, 0);
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_pending_read_cannot_admit_after_close() {
+        let gate = WorkerGate::new();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let read = admit_admin_command(&mut server, &gate);
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("idle connection must wait for input"),
+            _ = std::future::ready(()) => {}
+        }
+        // Both input and shutdown will be ready on the next poll.
+        client.write_all(b"STOP test-signature\n").await.unwrap();
+        gate.close();
+        assert!(timeout(TEST_TIMEOUT, read).await.unwrap().is_none());
+        assert_eq!(gate.snapshot().admitted, 0);
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_eof_before_command_is_not_an_admitted_failure() {
+        let gate = WorkerGate::new();
+        let (mut server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        assert!(timeout(TEST_TIMEOUT, admit_admin_command(&mut server, &gate))
+            .await.unwrap().is_none());
+        gate.close();
+        assert_eq!(gate.snapshot().admitted, 0);
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_admitted_command_finishes_after_close() {
+        let gate = WorkerGate::new();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let (audit, mut events) = mpsc::channel(1);
+        client.write_all(b"STOP test-signature\n").await.unwrap();
+        let (_, cmd, permit) = timeout(TEST_TIMEOUT, admit_admin_command(&mut server, &gate))
+            .await.unwrap().unwrap();
+        assert_eq!(cmd, "STOP test-signature");
+        gate.close();
+        assert_eq!(gate.snapshot().in_flight(), 1);
+        // Inject the result of a finished management handler, not a real STOP.
+        finish_tracked_admin_command(&mut server, &audit, "OK\n".into(),
+            Some(event("accepted")), permit, TEST_TIMEOUT).await;
+        assert!(is_event(events.try_recv().unwrap(), "accepted"));
+        let mut reply = [0_u8; 3];
+        timeout(TEST_TIMEOUT, client.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"OK\n");
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_audit_backpressure_holds_permit_before_reply() {
+        let gate = WorkerGate::new();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let (audit, mut events) = mpsc::channel(1);
+        audit.send(event("earlier")).await.unwrap();
+        let permit = gate.try_admit().unwrap();
+        gate.close();
+        let finish = finish_tracked_admin_command(&mut server, &audit, "OK\n".into(),
+            Some(event("pending")), permit, TEST_TIMEOUT);
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            _ = &mut finish => panic!("audit handoff still blocked"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(gate.snapshot().in_flight(), 1);
+        let mut reply = [0_u8; 3];
+        tokio::select! {
+            biased;
+            _ = client.read_exact(&mut reply) => panic!("reply before audit admission"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(is_event(events.try_recv().unwrap(), "earlier"));
+        timeout(TEST_TIMEOUT, finish).await.unwrap();
+        assert!(is_event(events.try_recv().unwrap(), "pending"));
+        timeout(TEST_TIMEOUT, client.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"OK\n");
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_audit_failure_preserves_reply_and_marks_failed() {
+        let gate = WorkerGate::new();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let (audit, events) = mpsc::channel(1);
+        drop(events);
+        let permit = gate.try_admit().unwrap();
+        gate.close();
+        finish_tracked_admin_command(&mut server, &audit, "OK\n".into(),
+            Some(event("missing")), permit, TEST_TIMEOUT).await;
+        let mut reply = [0_u8; 3];
+        timeout(TEST_TIMEOUT, client.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"OK\n");
+        assert_eq!(gate.snapshot().failed, 1);
+        assert!(gate.snapshot().is_drained());
+        assert!(!gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_disconnected_client_does_not_lose_event() {
+        let gate = WorkerGate::new();
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (audit, mut events) = mpsc::channel(1);
+        let permit = gate.try_admit().unwrap();
+        gate.close();
+        drop(client);
+        finish_tracked_admin_command(&mut server, &audit, "OK\n".into(),
+            Some(event("disconnected")), permit, TEST_TIMEOUT).await;
+        assert!(is_event(events.try_recv().unwrap(), "disconnected"));
+        assert_eq!(gate.snapshot().failed, 1);
+        assert!(!gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_blocked_reply_times_out_after_event_admission() {
+        let gate = WorkerGate::new();
+        let (mut server, _client) = UnixStream::pair().unwrap();
+        // Force a small real socket send buffer; the peer never reads.
+        let sndbuf: libc::c_int = 4096;
+        let rc = unsafe {
+            libc::setsockopt(server.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF,
+                (&sndbuf as *const libc::c_int).cast(),
+                std::mem::size_of_val(&sndbuf) as libc::socklen_t)
+        };
+        assert_eq!(rc, 0);
+        let (audit, mut events) = mpsc::channel(1);
+        let permit = gate.try_admit().unwrap();
+        gate.close();
+        timeout(TEST_TIMEOUT, finish_tracked_admin_command(
+            &mut server, &audit, "X".repeat(1024 * 1024),
+            Some(event("blocked")), permit, Duration::from_millis(20)
+        )).await.unwrap();
+        assert!(is_event(events.try_recv().unwrap(), "blocked"));
+        assert_eq!(gate.snapshot().failed, 1);
+        assert!(gate.snapshot().is_drained());
+        assert!(!gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_policy_rejection_reply_is_not_a_handoff_failure() {
+        let gate = WorkerGate::new();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let (audit, mut events) = mpsc::channel(1);
+        let permit = gate.try_admit().unwrap();
+        gate.close();
+        finish_tracked_admin_command(&mut server, &audit, "ERR not permitted\n".into(),
+            None, permit, TEST_TIMEOUT).await;
+        let mut reply = vec![0_u8; "ERR not permitted\n".len()];
+        timeout(TEST_TIMEOUT, client.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(reply.as_slice(), b"ERR not permitted\n");
+        assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_listener_joins_idle_and_admitted_connections() {
+        let (_dir, path, socket) = listener();
+        let gate = WorkerGate::new();
+        let listener_gate = gate.clone();
+        let handler_gate = gate.clone();
+        let (admitted_tx, mut admitted_rx) = mpsc::channel(1);
+        let (started_tx, mut started_rx) = mpsc::channel(2);
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let handler_release = release.clone();
+        let task = tokio::spawn(async move {
+            run_tracked_admin_listener(socket, &listener_gate, move |mut stream| {
+                let gate = handler_gate.clone();
+                let admitted = admitted_tx.clone();
+                let started = started_tx.clone();
+                let release = handler_release.clone();
+                async move {
+                    started.send(()).await.unwrap();
+                    if let Some((_uid, _cmd, permit)) = admit_admin_command(&mut stream, &gate).await {
+                        admitted.send(()).await.unwrap();
+                        release.notified().await;
+                        permit.complete(); // mock command completion
+                    }
+                }
+            }).await
+        });
+        let mut active = UnixStream::connect(&path).await.unwrap();
+        active.write_all(b"STATUS\n").await.unwrap();
+        timeout(TEST_TIMEOUT, admitted_rx.recv()).await.unwrap().unwrap();
+        let mut idle = UnixStream::connect(&path).await.unwrap();
+        for _ in 0..2 {
+            timeout(TEST_TIMEOUT, started_rx.recv()).await.unwrap().unwrap();
+        }
+        gate.close();
+        let mut buf = [0_u8; 1];
+        assert_eq!(timeout(TEST_TIMEOUT, idle.read(&mut buf)).await.unwrap().unwrap(), 0);
+        assert_eq!(gate.snapshot().in_flight(), 1);
+        assert!(!task.is_finished());
+        release.notify_one();
+        let report = timeout(TEST_TIMEOUT, task).await.unwrap().unwrap();
+        assert_eq!(report.commands.completed, 1);
+        assert_eq!(report.task_join_failures, 0);
+        assert!(report.is_clean());
+        assert_eq!(timeout(TEST_TIMEOUT, active.read(&mut buf)).await.unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_panicking_child_cannot_report_clean_listener_exit() {
+        let (_dir, path, socket) = listener();
+        let gate = WorkerGate::new();
+        let listener_gate = gate.clone();
+        let handler_gate = gate.clone();
+        let (admitted_tx, admitted_rx) = oneshot::channel();
+        let mut admitted_tx = Some(admitted_tx);
+        let task = tokio::spawn(async move {
+            run_tracked_admin_listener(socket, &listener_gate, move |mut stream| {
+                let gate = handler_gate.clone();
+                let signal = admitted_tx.take().unwrap();
+                async move {
+                    let (_, _, _permit) = admit_admin_command(&mut stream, &gate).await.unwrap();
+                    let _ = signal.send(());
+                    panic!("test Admin child panic");
+                }
+            }).await
+        });
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        client.write_all(b"STATUS\n").await.unwrap();
+        timeout(TEST_TIMEOUT, admitted_rx).await.unwrap().unwrap();
+        gate.close();
+        let report = timeout(TEST_TIMEOUT, task).await.unwrap().unwrap();
+        assert_eq!(report.task_join_failures, 1);
+        assert_eq!(report.commands.abandoned, 1);
+        assert!(report.commands.is_drained());
+        assert!(!report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b3_tracked_listener_dispatches_real_netlink_status() {
+        let (_dir, path, socket) = listener();
+        let lifecycle = AdminWorkerLifecycle::new(TEST_TIMEOUT).unwrap();
+        let control = lifecycle.control();
+        let (audit, mut events) = mpsc::channel(1);
+        let (writer, mut responses) = ticket_transition_test_writer(37);
+        let task = tokio::spawn(lifecycle.run(socket, audit, writer));
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        client.write_all(b"NETLINK_STATUS\n").await.unwrap();
+        let mut reply = String::new();
+        timeout(TEST_TIMEOUT, client.read_to_string(&mut reply)).await.unwrap().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert!(json.get("buffer_usage_pct").is_some());
+        assert!(json.get("drops").is_some());
+        control.close();
+        let report = timeout(TEST_TIMEOUT, task).await.unwrap().unwrap();
+        assert_eq!(report.commands.completed, 1);
+        assert!(report.is_clean());
+        assert_eq!(control.snapshot(), report.commands);
+        assert!(events.try_recv().is_err());
+        assert!(responses.try_recv().is_err());
+    }
 }
 
 // --- Privileged staging initialization (no MPA; policy-update authorization) ---
