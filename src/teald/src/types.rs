@@ -1163,7 +1163,7 @@ pub struct PendingEntry {
     pub audit_id: String,
     /// カーネル応答用ID (u64)。Kernel起源の拒否監査との相関にも使用する。
     pub transport_id: u64,
-    /// リクエスト発生時刻
+    /// Audit-only REQ: decision completion time; Control Lane: entry creation time.
     pub timestamp: DateTime<Utc>,
 
     // --- 2. Subject Context (誰が) ---
@@ -1208,30 +1208,33 @@ pub fn str_to_mask(action: &str) -> u32 {
     }
 }
 
-/// Immutable, audit-only information captured from the evaluated rule.
+/// Immutable, audit-only information captured at decision completion.
 /// It is not a policy snapshot or a source of authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAuditPolicy {
     epoch: u32,
+    decided_at: DateTime<Utc>,
     rule: Option<ResolvedAuditRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedAuditRule {
     id: String,
-    // Keep the existing audit mask semantics until C5c2.
-    action_mask: u32,
     ttl_seconds: u64,
     max_uses: u32,
 }
 
 impl ResolvedAuditPolicy {
-    pub(crate) fn capture(epoch: u32, rule: Option<&CompiledRule>) -> Self {
+    pub(crate) fn capture(
+        epoch: u32,
+        rule: Option<&CompiledRule>,
+        decided_at: DateTime<Utc>,
+    ) -> Self {
         Self {
             epoch,
+            decided_at,
             rule: rule.map(|r| ResolvedAuditRule {
                 id: r.id.clone(),
-                action_mask: r.action_match.to_u32(),
                 ttl_seconds: r.pre_approval.ttl_sec,
                 max_uses: r.max_uses,
             }),
@@ -1241,7 +1244,7 @@ impl ResolvedAuditPolicy {
 
 impl PendingEntry {
     /// 内部ヘルパー: Request からルール非依存のベース部分だけを構築する
-    fn from_base_req(req: &Request, epoch: u32) -> Self {
+    fn from_base_req(req: &Request, epoch: u32, timestamp: DateTime<Utc>) -> Self {
         let decoded_lsm = match hex::decode(&req.lsm_label_hex) {
             Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| req.lsm_label_hex.clone()),
             Err(_) => req.lsm_label_hex.clone(),
@@ -1251,7 +1254,7 @@ impl PendingEntry {
         PendingEntry {
             audit_id: Uuid::new_v4().to_string(),
             transport_id: req.id,
-            timestamp: Utc::now(),
+            timestamp,
             subject: SubjectContext {
                 pid: req.pid,
                 ppid: req.ppid,
@@ -1296,7 +1299,8 @@ impl PendingEntry {
                 },
             },
 
-            // 以下は呼び出し元 (from_rule / from_audit) で上書きされる
+            // Real request operation for audit; only from_rule may replace the
+            // mask for the legacy authorization entry.
             op: str_to_mask(&req.raw_action),
             rule_id: None,
             reason: "".to_string(),
@@ -1309,7 +1313,7 @@ impl PendingEntry {
 
     /// Control Lane 用: ルールにマッチした場合 (NeedApproval など) に生成する
     pub fn from_rule(rule: &CompiledRule, req: &Request, epoch: u32) -> Self {
-        let mut entry = Self::from_base_req(req, epoch);
+        let mut entry = Self::from_base_req(req, epoch, Utc::now());
 
         entry.op = rule.action_match.to_u32();
         entry.rule_id = Some(rule.id.clone());
@@ -1326,16 +1330,6 @@ impl PendingEntry {
         entry
     }
 
-    /// Audit Lane 用: ルールの有無に関わらず、判定結果 (Effect) を元に生成する
-    pub fn from_audit(
-        req: &Request,
-        rule: Option<CompiledRule>,
-        effect: Effect,
-        epoch: u32,
-    ) -> Self {
-        Self::from_resolved_audit(req, ResolvedAuditPolicy::capture(epoch, rule.as_ref()), effect)
-    }
-
     /// Build evidence from the original evaluation, without a current-policy
     /// lookup. This constructor is for audit only, never for authorization.
     pub(crate) fn from_resolved_audit(
@@ -1343,16 +1337,16 @@ impl PendingEntry {
         policy: ResolvedAuditPolicy,
         effect: Effect,
     ) -> Self {
-        let mut entry = Self::from_base_req(req, policy.epoch);
+        let mut entry = Self::from_base_req(req, policy.epoch, policy.decided_at);
+        // Keep the actual REQ operation from from_base_req, not the rule mask.
 
         if let Some(r) = policy.rule {
             entry.rule_id = Some(r.id);
-            entry.op = r.action_mask;
             entry.ttl_seconds = r.ttl_seconds;
             entry.max_uses = r.max_uses;
         }
 
-        // Effect に応じてダミーの操作マスクや理由を詰める
+        // Effect に応じて理由を詰める
         // ※AUDITモードでは実際のアクセスはすべて通っているため、
         // 「本来はどう判定されるべきだったか(Effect)」を reason 等に記録する
         match effect {
@@ -1891,7 +1885,7 @@ mod pending_login_identity_tests {
             ..TealReq::default()
         };
         let req = Request::from_enforce_teal_req(nl_req);
-        let pending = PendingEntry::from_base_req(&req, 7);
+        let pending = PendingEntry::from_base_req(&req, 7, Utc::now());
         assert_eq!(pending.subject.uid, 0);
         assert_eq!(pending.subject.audit_session_id, Some(81));
         assert_eq!(pending.subject.loginuid, Some(1000));
@@ -1905,7 +1899,7 @@ mod pending_login_identity_tests {
             ..TealReq::default()
         };
         let req = Request::from_enforce_teal_req(nl_req);
-        let pending = PendingEntry::from_base_req(&req, 7);
+        let pending = PendingEntry::from_base_req(&req, 7, Utc::now());
         assert_eq!(pending.subject.audit_session_id, Some(u32::MAX));
         assert_eq!(pending.subject.loginuid, Some(u32::MAX));
     }

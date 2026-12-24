@@ -354,6 +354,18 @@ impl EvidenceManager {
         ticket_id: &str,
         pending: &PendingEntry,
     ) {
+        let entry = Self::slow_path_entry(log_type, decision, is_cache, ticket_id, pending);
+        self.send_entry(entry).await;
+    }
+
+    /// Build a Slow Path audit entry without requiring a live evidence queue.
+    fn slow_path_entry(
+        log_type: LogType,
+        decision: Effect,
+        is_cache: bool,
+        ticket_id: &str,
+        pending: &PendingEntry,
+    ) -> AuditLogEntry {
         // 1. Enrich: コンテキスト解決
         let mut env_ctx = context::ContextResolver::resolve(pending.subject.pid);
 
@@ -371,11 +383,18 @@ impl EvidenceManager {
             .unwrap_or_else(|| "HASH_NOT_CALCULATED".to_string());
 
         // 3. 構造体組み立て
-        let entry = AuditLogEntry {
+        // For evaluated requests, the timestamp is frozen before response/cache
+        // queueing. Interactive approval/denial keeps its existing log-time
+        // semantics; PendingEntry.timestamp there is entry creation time.
+        let ts = match &log_type {
+            LogType::AccessAllowed | LogType::AccessDenied => pending.timestamp,
+            _ => Utc::now(),
+        };
+        AuditLogEntry {
             ver: "1.5".to_string(),
             id: pending.audit_id.clone(),
             log_type,
-            ts: Utc::now(),
+            ts,
             host: get_hostname(),
             epoch: pending.policy_epoch,
             transaction_id: (pending.transport_id != 0).then_some(pending.transport_id),
@@ -428,10 +447,7 @@ impl EvidenceManager {
                 },
                 mpa_proof: pending.mpa_state.clone(),
             },
-        };
-
-        // 4. チャネルに送信 (バッファがいっぱいの場合は待つ or エラーにする)
-        self.send_entry(entry).await;
+        }
     }
 
     /// 便利関数: static アクセス
@@ -1118,6 +1134,43 @@ mod c1c2_epoch_mismatch_evidence_tests {
         assert_eq!(restored.transaction_id, Some(42));
         assert_eq!(restored.syscall_context.object.inode, 123);
         assert!(matches!(restored.auth_info, AuthInfo::KernelRejection { .. }));
+    }
+}
+
+#[cfg(test)]
+mod c5c2_slow_path_evidence_tests {
+    use super::*;
+    use crate::netlink::TealReq;
+    use crate::types::ResolvedAuditPolicy;
+
+    #[test]
+    fn c5c2_slow_path_json_uses_decision_time_and_actual_request_action() {
+        // Deliberately historical time with nanoseconds: no sleep or current
+        // wall-clock ordering is required to prove the timestamp is preserved.
+        let decided_at = chrono::DateTime::from_timestamp(1_765_000_000, 123_456_789).unwrap();
+        for is_audit in [false, true] {
+            for action in ["READ", "WRITE", "EXECUTE", "DELETE", "UNLINK", "RENAME",
+                           "CHMOD", "CHOWN", "CONNECT", "UNKNOWN"] {
+                let req = Request::from_teal_req(TealReq {
+                    trans_id: 42,
+                    uid: 1001,
+                    action: action.into(),
+                    target: "/opt/teal-test/dummy".into(),
+                    ..Default::default()
+                }, is_audit);
+                let policy = ResolvedAuditPolicy::capture(37, None, decided_at);
+                let pending = PendingEntry::from_resolved_audit(&req, policy, Effect::Deny);
+                let kind = if is_audit { LogType::AccessAllowed } else { LogType::AccessDenied };
+                let entry = EvidenceManager::slow_path_entry(kind, Effect::Deny, false, "0", &pending);
+                let json = serde_json::to_value(&entry).unwrap();
+                assert_eq!(json["syscall_context"]["action"], action);
+                assert_eq!(json["epoch"], 37);
+                assert_eq!(json["transaction_id"], 42);
+                let restored: AuditLogEntry = serde_json::from_value(json).unwrap();
+                assert_eq!(restored.ts, decided_at);
+                assert_eq!(restored.ts.timestamp_nanos_opt(), Some(1_765_000_000_123_456_789));
+            }
+        }
     }
 }
 

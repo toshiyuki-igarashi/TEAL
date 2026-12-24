@@ -301,18 +301,17 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
     // 4. 記録: 発行IDとcacheableを実際の送信キュー投入結果に合わせる。
     process_audit_log(
         &req,
-        eval_result.rule,
+        eval_result.audit_policy,
         eval_result.effect,
         issued_ticket_id,
         is_cache_issued,
-        eval_result.epoch,
     )
     .await;
 }
 
 pub struct AuditEvalResult {
     pub effect: Effect,
-    pub rule: Option<CompiledRule>,
+    audit_policy: ResolvedAuditPolicy,
     pub ticket_to_send: Option<TicketPayload>,
     ticket_metadata: Option<TicketAuditMetadata>,
     pub issued_ticket_id: String,
@@ -372,7 +371,7 @@ fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult 
     if crate::types::str_to_mask(&req.raw_action) == CONNECT_MASK {
         return AuditEvalResult {
             effect: Effect::Allow,
-            rule: None,
+            audit_policy: ResolvedAuditPolicy::capture(epoch, None, chrono::Utc::now()),
             ticket_to_send: None,
             ticket_metadata: None,
             issued_ticket_id: "0".to_string(),
@@ -383,7 +382,7 @@ fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult 
 
     AuditEvalResult {
         effect: Effect::Allow,
-        rule: None,
+        audit_policy: ResolvedAuditPolicy::capture(epoch, None, chrono::Utc::now()),
         issued_ticket_id: payload.ticket_id.clone(),
         ticket_to_send: Some(payload),
         ticket_metadata: None,
@@ -394,7 +393,7 @@ fn build_audit_not_managed_result(req: &Request, epoch: u32) -> AuditEvalResult 
 fn build_audit_no_match_result(epoch: u32) -> AuditEvalResult {
     AuditEvalResult {
         effect: Effect::Deny,
-        rule: None,
+        audit_policy: ResolvedAuditPolicy::capture(epoch, None, chrono::Utc::now()),
         ticket_to_send: None,
         ticket_metadata: None,
         issued_ticket_id: "0".to_string(),
@@ -490,7 +489,7 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
 
     AuditEvalResult {
         effect,
-        rule: Some(r),
+        audit_policy: ResolvedAuditPolicy::capture(epoch, Some(&r), chrono::Utc::now()),
         ticket_to_send,
         ticket_metadata,
         issued_ticket_id,
@@ -501,13 +500,12 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
 /// ペンディングエントリを作成・エンリッチし、ディスクにログを記録する
 async fn process_audit_log(
     req: &Request,
-    rule: Option<CompiledRule>,
+    audit_policy: ResolvedAuditPolicy,
     effect: Effect,
     issued_ticket_id: String,
     is_cache_issued: bool,
-    epoch: u32,
 ) {
-    let mut pending = PendingEntry::from_audit(req, rule, effect, epoch);
+    let mut pending = PendingEntry::from_resolved_audit(req, audit_policy, effect);
 
     // エンリッチメント処理 (CPUバウンド/同期I/Oの可能性があるため spawn_blocking を使用)
     let pending = match tokio::task::spawn_blocking(move || {
@@ -816,7 +814,9 @@ pub(super) async fn c5e_audit_evaluation_and_gate(
     let dead_result = evaluate_audit_request(&mut dead, &current).await.unwrap();
     assert_eq!(dead.pam_session_verified, Some(false));
     assert_eq!(dead_result.effect, Effect::Deny);
-    assert!(dead_result.rule.is_none());
+    assert!(PendingEntry::from_resolved_audit(
+        &dead, dead_result.audit_policy.clone(), dead_result.effect,
+    ).rule_id.is_none());
     assert!(dead_result.ticket_to_send.is_none());
     // The current Audit builder does not generate flags=0 tickets. Exercise
     // its shared queue gate with an ordinary payload from the Decision path.
@@ -862,7 +862,9 @@ mod c1c_epoch_tests {
             let result = build_audit_not_managed_result(&req, epoch);
             assert_eq!(result.epoch, epoch);
             assert_eq!(result.effect, Effect::Allow);
-            assert!(result.rule.is_none());
+            assert!(PendingEntry::from_resolved_audit(
+                &req, result.audit_policy.clone(), result.effect,
+            ).rule_id.is_none());
             assert_eq!(result.issued_ticket_id, "T-000000000");
             let payload = result.ticket_to_send.expect("NotManaged ticket");
             assert_eq!(payload.epoch, epoch);
@@ -886,6 +888,32 @@ pub(super) fn c5b5c_check_audit_connect(req: &Request, rule: &CompiledRule) {
     let pass = build_audit_not_managed_result(req, 37);
     assert!(pass.ticket_to_send.is_none());
     assert!(pass.ticket_metadata.is_none());
+}
+
+#[cfg(test)]
+pub(super) fn c5c2_check_audit_decision_metadata(req: &Request, rule: &CompiledRule) {
+    let result = build_audit_matched_result(req, rule.clone(), 37);
+    let pending = PendingEntry::from_resolved_audit(req, result.audit_policy.clone(), result.effect);
+    let repeated = PendingEntry::from_resolved_audit(req, result.audit_policy, result.effect);
+    assert_eq!(pending.timestamp, repeated.timestamp);
+    assert_eq!(pending.policy_epoch, 37);
+    assert_eq!(pending.op, crate::types::str_to_mask(&req.raw_action));
+    assert_ne!(pending.op, rule.action_match.to_u32());
+
+    // The cache mask is independent of the audit operation.
+    let payload = result.ticket_to_send.unwrap();
+    let expected_cache = cache_op_mask(rule, crate::types::str_to_mask(&req.raw_action), &req.raw_target);
+    assert_eq!(payload.op, expected_cache);
+    assert_eq!(result.ticket_metadata.unwrap().op_mask, expected_cache);
+
+    for result in [build_audit_not_managed_result(req, 37), build_audit_no_match_result(37)] {
+        let entry = PendingEntry::from_resolved_audit(req, result.audit_policy.clone(), result.effect);
+        let delayed = PendingEntry::from_resolved_audit(req, result.audit_policy, result.effect);
+        assert_eq!(entry.timestamp, delayed.timestamp);
+        assert_eq!(entry.op, crate::types::str_to_mask(&req.raw_action));
+        assert_eq!(entry.policy_epoch, 37);
+        assert!(entry.rule_id.is_none());
+    }
 }
 
 #[cfg(test)]

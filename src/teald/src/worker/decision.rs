@@ -166,27 +166,24 @@ async fn apply_evaluated_decision(
     req: &mut Request,
     epoch: u32,
 ) -> (PolicyResult, ResolvedAuditPolicy) {
-    match decision {
-        Decision::Pass => (
-            build_not_managed_result(req, epoch),
-            ResolvedAuditPolicy::capture(epoch, None),
-        ),
+    let (result, matched_rule) = match decision {
+        Decision::Pass => (build_not_managed_result(req, epoch), None),
         Decision::NoMatchManaged => {
             ensure_program_hash(req).await;
-            (
-                build_no_match_result(epoch),
-                ResolvedAuditPolicy::capture(epoch, None),
-            )
+            (build_no_match_result(epoch), None)
         }
         Decision::Matched(rule) => {
-            let audit_policy = ResolvedAuditPolicy::capture(epoch, Some(rule));
             if !rule.ticket_profile.is_silent_io() {
                 ensure_program_hash(req).await;
             }
             let result = apply_matched_rule(rule, req, epoch).await;
-            (result, audit_policy)
+            (result, Some(rule))
         }
-    }
+    };
+    // Capture the completed daemon policy/MPA decision, before any kernel
+    // response or audit-queue wait. This is not a kernel commit timestamp.
+    let audit_policy = ResolvedAuditPolicy::capture(epoch, matched_rule, chrono::Utc::now());
+    (result, audit_policy)
 }
 
 // ============================================================================
@@ -1277,7 +1274,9 @@ mod c5e_boundary_tests {
             let mut r = rule("resolved", original_effect, None, false, 0);
             r.max_uses = 7;
             r.pre_approval.ttl_sec = 123;
-            let expected_mask = r.action_match.to_u32();
+            r.action_match = ActionMatcher::OneOf(HashSet::from([Action::Read, Action::Write]));
+            let expected_mask = crate::types::str_to_mask(&req.raw_action);
+            assert_ne!(r.action_match.to_u32(), expected_mask);
             let mut bundle = fixture();
             bundle.policy.rules = vec![r];
             bundle.policy.scope = ManagedScopeIndex::from_rules(&bundle.policy.rules);
@@ -1358,7 +1357,7 @@ mod c5e_boundary_tests {
 
         let mut req = request(603, "mpa", LIVE, B);
         let r = rule("mpa", Effect::NeedApproval, None, true, 0);
-        let audit_policy = ResolvedAuditPolicy::capture(37, Some(&r));
+        let audit_policy = ResolvedAuditPolicy::capture(37, Some(&r), chrono::Utc::now());
         let (_, effect, kind, notify) = c5c1_prepare_resolved_audit(
             &req, PolicyDecision::NeedApproval, audit_policy.clone(), None,
         ).unwrap();
@@ -1384,7 +1383,7 @@ mod c5e_boundary_tests {
         req.raw_action = "CONNECT".into();
         let mut connect_rule = r;
         connect_rule.action_match = ActionMatcher::OneOf(HashSet::from([Action::NetConnect]));
-        let connect_audit = ResolvedAuditPolicy::capture(37, Some(&connect_rule));
+        let connect_audit = ResolvedAuditPolicy::capture(37, Some(&connect_rule), chrono::Utc::now());
         let (pending, effect, kind, notify) = c5c1_prepare_resolved_audit(
             &req, approved, connect_audit, None,
         ).unwrap();
@@ -1392,6 +1391,50 @@ mod c5e_boundary_tests {
         assert_eq!(effect, Effect::Allow);
         assert_eq!(kind, LogType::AccessAllowed);
         assert!(!notify);
+    }
+
+    #[test]
+    fn c5c2_resolved_decision_keeps_actual_operation_and_frozen_time() {
+        use crate::evidence::schema::LogType;
+        use super::super::audit::c5c1_prepare_resolved_audit;
+
+        let decided_at = chrono::DateTime::from_timestamp(1_765_000_000, 123_456_789).unwrap();
+        let mut req = request(604, "resolved", LIVE, B);
+        let mut r = rule("resolved", Effect::Deny, None, false, 0);
+        for matcher in [
+            ActionMatcher::OneOf(HashSet::from([Action::Read, Action::Write])),
+            ActionMatcher::Any,
+        ] {
+            r.action_match = matcher;
+            for action in ["READ", "WRITE"] {
+                req.raw_action = action.into();
+                let audit_policy = ResolvedAuditPolicy::capture(37, Some(&r), decided_at);
+                let (pending, effect, kind, notify) = c5c1_prepare_resolved_audit(
+                    &req, PolicyDecision::Deny, audit_policy, None,
+                ).unwrap();
+                assert_eq!(pending.timestamp, decided_at);
+                assert_eq!(pending.policy_epoch, 37);
+                assert_eq!(pending.op, crate::types::str_to_mask(action));
+                assert_eq!(pending.rule_id.as_deref(), Some("resolved"));
+                assert_eq!(effect, Effect::Deny);
+                assert_eq!(kind, LogType::AccessDenied);
+                assert!(notify);
+
+                // Legacy authorization entries still carry the rule mask.
+                let control = crate::types::PendingEntry::from_rule(&r, &req, 37);
+                assert_eq!(control.op, r.action_match.to_u32());
+                assert_ne!(control.op, pending.op);
+            }
+        }
+    }
+
+    #[test]
+    fn c5c2_audit_lane_keeps_request_operation_without_changing_ticket_scope() {
+        let mut r = rule("audit", Effect::Allow, None, false, TEAL_TICKET_FLG_SILENT_IO);
+        r.action_match = ActionMatcher::OneOf(HashSet::from([Action::Read, Action::Write]));
+        let mut req = request(605, "audit", LIVE, B);
+        req.is_audit = true;
+        super::super::audit::c5c2_check_audit_decision_metadata(&req, &r);
     }
 
     #[tokio::test]
