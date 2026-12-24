@@ -11,6 +11,8 @@
 //! admission barriers and joins before reporting a phase complete. This
 //! module does not change DaemonMode, Epoch, kernel state or worker behavior.
 
+pub mod worker;
+
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
