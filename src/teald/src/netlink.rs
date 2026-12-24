@@ -34,6 +34,8 @@ use teal_policy_engine::util::ktime_prefix;
 pub mod rx;
 pub mod tx;
 pub mod session;
+#[cfg(test)]
+mod session_live_tests;
 pub type ManagedNetlinkSession = session::NetlinkSession<NlSocketHandle, NlSocketHandle>;
 pub type NetlinkTxWorker = tx::TxWorker<NlSocketHandle>;
 pub type NetlinkRxWorker = rx::RxWorker<NlSocketHandle>;

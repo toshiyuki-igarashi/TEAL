@@ -234,6 +234,24 @@ impl<R, T> NetlinkSession<R, T> {
 }
 
 #[cfg(test)]
+impl NetlinkSession<super::NlSocketHandle, super::NlSocketHandle> {
+    // Only available after both real worker threads have terminated.
+    pub(super) fn test_guard_status_after_join(
+        &self,
+        family_id: u16,
+    ) -> anyhow::Result<super::GuardStatus> {
+        anyhow::ensure!(
+            self.phase == SessionPhase::ReadyToRelease
+                && self.stopped_rx.as_ref().is_some_and(|w| w.joined_ok)
+                && self.stopped_tx.as_ref().is_some_and(|w| w.joined_ok),
+            "read-only kernel probe requires both successful joins"
+        );
+        self.stopped_tx.as_ref().unwrap()
+            .test_guard_status(family_id, &self.tx_control)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::netlink::{NetlinkSendRequest, TealInfo, TealNetlinkMessage, TealReq, TicketInfo};

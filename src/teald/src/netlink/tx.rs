@@ -341,6 +341,25 @@ pub struct StoppedTx<S> {
     _socket: Arc<Mutex<S>>,
 }
 
+// Test-only read-only probe: prove that joining the TX worker has not
+// released the registered socket. This is not an application send path.
+#[cfg(test)]
+impl StoppedTx<super::NlSocketHandle> {
+    pub(super) fn test_guard_status(
+        &self,
+        family_id: u16,
+        control: &TxControl,
+    ) -> Result<super::GuardStatus> {
+        let mut sock = self._socket.lock().unwrap();
+        let seq = super::NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut packet = super::build_guard_status_packet(family_id)?;
+        packet.nl_seq = seq;
+        control.check_deadline()?;
+        sock.send(packet)?;
+        super::wait_guard_status(&sock, seq, family_id, Some(control))
+    }
+}
+
 impl<S> TxWorker<S> {
     pub fn control(&self) -> TxControl {
         self.control.clone()
