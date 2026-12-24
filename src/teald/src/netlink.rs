@@ -32,6 +32,8 @@ use crate::types::{
 use teal_policy_engine::util::ktime_prefix;
 
 pub mod rx;
+pub mod tx;
+pub type NetlinkTxWorker = tx::TxWorker<NlSocketHandle>;
 pub type NetlinkRxWorker = rx::RxWorker<NlSocketHandle>;
 
 // Legacy session-bound Fast Path flags are reserved and never transmitted.
@@ -619,7 +621,7 @@ pub enum NetlinkSendRequest {
 // --- [構造体] 軽量化された NlWriter ---
 #[derive(Clone)]
 pub struct NlWriter {
-    pub tx: mpsc::Sender<NetlinkSendRequest>,
+    pub(crate) tx: tx::TxSender,
     pub family_id: u16,
     ticket_transition: Arc<AtomicBool>,
     // Serialize final admission/publication with the start of a transition.
@@ -683,13 +685,14 @@ impl NlWriter {
     pub(crate) async fn send_mpa_approve(&self, trans_id: u64, epoch: u32) -> Result<bool> {
         let mut permit = Some(self.tx.reserve().await
             .map_err(|_| anyhow::anyhow!("Failed to queue MPA APPROVE"))?);
-        if self.with_current_ticket_epoch(epoch, || {
-            permit.take().expect("reserved permit").send(NetlinkSendRequest::Approve(trans_id, epoch));
-        }).is_some() {
+        if let Some(result) = self.with_current_ticket_epoch(epoch, || {
+            permit.take().expect("reserved permit").send(NetlinkSendRequest::Approve(trans_id, epoch))
+        }) {
+            result?;
             return Ok(true);
         }
         // Reuse the reservation for DENY; do not wait for queue space again.
-        permit.take().expect("reserved permit").send(NetlinkSendRequest::Deny(trans_id));
+        permit.take().expect("reserved permit").send(NetlinkSendRequest::Deny(trans_id))?;
         eprintln!("{}[WARN] MPA APPROVE rejected: req={} epoch={} (stale epoch or active transition)",
             ktime_prefix(), trans_id, epoch);
         Ok(false)
@@ -805,7 +808,7 @@ impl NlWriter {
             // No await or fallible operation between publishing and sending.
             // A receiver can still disappear after the is_closed check.
             // This is queue admission, NOT TX success or a kernel ACK.
-            permit.send(NetlinkSendRequest::TicketAdd(ticket));
+            permit.send(NetlinkSendRequest::TicketAdd(ticket))?;
             Ok(true)
         }).ok_or_else(|| anyhow::anyhow!("TICKET_ADD rejected: stale epoch or active transition"))?
     }
@@ -1076,7 +1079,7 @@ pub async fn init_socket() -> Result<(
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
 )> {
-    let (writer, decision, audit, _) = init_socket_inner(false).await?;
+    let (writer, decision, audit, _, _) = init_socket_inner(false, false).await?;
     Ok((writer, decision, audit))
 }
 
@@ -1089,15 +1092,28 @@ pub async fn init_socket_tracked_rx() -> Result<(
     mpsc::Receiver<TealNetlinkMessage>,
     NetlinkRxWorker,
 )> {
-    let (writer, decision, audit, rx) = init_socket_inner(true).await?;
+    let (writer, decision, audit, rx, _) = init_socket_inner(true, false).await?;
     Ok((writer, decision, audit, rx.expect("tracked RX requested")))
 }
 
-async fn init_socket_inner(tracked_rx: bool) -> Result<(
+/// Optional managed transport. No normal-runtime integration yet.
+pub async fn init_socket_tracked() -> Result<(
+    NlWriter,
+    mpsc::Receiver<TealNetlinkMessage>,
+    mpsc::Receiver<TealNetlinkMessage>,
+    NetlinkRxWorker,
+    NetlinkTxWorker,
+)> {
+    let (writer, decision, audit, rx, tx) = init_socket_inner(true, true).await?;
+    Ok((writer, decision, audit, rx.expect("tracked RX"), tx.expect("tracked TX")))
+}
+
+async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool) -> Result<(
     NlWriter,
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
     Option<NetlinkRxWorker>,
+    Option<NetlinkTxWorker>,
 )> {
     // --- 1. ソケット接続とファミリー解決 ---
     let mut rx_sock = NlSocketHandle::connect(NlFamily::Generic, None, &[])?;
@@ -1284,16 +1300,42 @@ async fn init_socket_inner(tracked_rx: bool) -> Result<(
         }
     }
 
+    // Only the managed path changes I/O timeouts after REGISTER.
+    if tracked_rx {
+        configure_tracked_rx_timeout(&rx_sock)?;
+    }
+    if tracked_tx {
+        configure_tracked_tx_timeouts(&tx_sock)?;
+    }
     let tx_sock = Arc::new(StdMutex::new(tx_sock));
-
-    let (send_tx, send_rx) = mpsc::channel(10240);
-
     let ticket_transition = Arc::new(AtomicBool::new(false));
+    let (tx_decision, rx_decision) = mpsc::channel(1024);
+    let (tx_audit, rx_audit) = mpsc::channel(1024);
+
+    let (send_tx, tx_worker) = if tracked_tx {
+        let (sender, receiver, control) = tx::TxSender::tracked(10240);
+        let transition = Arc::clone(&ticket_transition);
+        let worker = tx::TxWorker::spawn(
+            Arc::clone(&tx_sock), receiver, control, tokio::runtime::Handle::current(),
+            move |req, socket, control| {
+                dispatch_netlink_request(req, socket, family_id, &transition, Some(control))
+            },
+        ).context("spawn tracked Netlink TX")?;
+        (sender, Some(worker))
+    } else {
+        let (sender, receiver) = mpsc::channel(10240);
+        let worker_sock = Arc::clone(&tx_sock);
+        let transition = Arc::clone(&ticket_transition);
+        tokio::spawn(async move {
+            netlink_send_worker_loop(receiver, worker_sock, family_id, transition).await;
+        });
+        (tx::TxSender::legacy(sender), None)
+    };
 
     let nl_tx = NlWriter {
         tx: send_tx,
         family_id,
-        ticket_transition: Arc::clone(&ticket_transition),
+        ticket_transition,
         ticket_publication: Arc::new(StdMutex::new(())),
         #[cfg(test)]
         test_epoch: None,
@@ -1301,32 +1343,14 @@ async fn init_socket_inner(tracked_rx: bool) -> Result<(
         test_audit_capacity: None,
     };
 
-    // Configure only the tracked path, after the blocking REGISTER
-    // handshake. recv can then wake periodically without a separate raw
-    // fd close or assuming that poll accounts for neli's buffered messages.
     if tracked_rx {
-        configure_tracked_rx_timeout(&rx_sock)?;
-    }
-
-    let (tx_decision, rx_decision) = mpsc::channel(1024);
-    let (tx_audit, rx_audit) = mpsc::channel(1024);
-
-    if tracked_rx {
+        // If RX creation fails, dropping the writer closes the TX input;
+        // no receiver thread was launched and no READY was published.
         let rx_worker = rx::RxWorker::spawn(
             rx_sock, tx_decision, tx_audit, receive_tracked_rx,
         ).context("spawn tracked Netlink RX")?;
-        let worker_sock = Arc::clone(&tx_sock);
-        tokio::spawn(async move {
-            netlink_send_worker_loop(send_rx, worker_sock, family_id, ticket_transition).await;
-        });
-        return Ok((nl_tx, rx_decision, rx_audit, Some(rx_worker)));
+        return Ok((nl_tx, rx_decision, rx_audit, Some(rx_worker), tx_worker));
     }
-
-    let worker_sock = Arc::clone(&tx_sock);
-
-    tokio::spawn(async move {
-        netlink_send_worker_loop(send_rx, worker_sock, family_id, ticket_transition).await;
-    });
 
     // RX REGISTER supplied the kernel-owned runtime mode. Never send
     // MODE_SWITCH(0) at daemon startup: this would silently disable ENFORCE.
@@ -1401,7 +1425,7 @@ async fn init_socket_inner(tracked_rx: bool) -> Result<(
     });
 
     // 準備が整った nl_tx (Sender内包) を返す
-    Ok((nl_tx, rx_decision, rx_audit, None))
+    Ok((nl_tx, rx_decision, rx_audit, None, None))
 }
 
 // Bounded idle wakeup for managed RX only. The normal RX path and
@@ -1816,6 +1840,93 @@ fn wait_netlink_command_ack(sock: &NlSocketHandle, seq: u32, operation: &str) ->
     }
 }
 
+// Managed TX uses short socket wakeups and an absolute monotonic budget.
+// A timeout after send is not evidence of rejection or non-installation.
+fn configure_tracked_tx_timeouts(sock: &NlSocketHandle) -> Result<()> {
+    let timeout = libc::timeval { tv_sec: 0, tv_usec: 100_000 };
+    for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(), libc::SOL_SOCKET, option,
+                (&timeout as *const libc::timeval).cast(),
+                std::mem::size_of_val(&timeout) as libc::socklen_t,
+            )
+        };
+        anyhow::ensure!(rc == 0, "TX timeout option {option} failed: {}",
+            std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn check_tx_wait(control: &tx::TxControl, local_deadline: Instant) -> Result<()> {
+    control.check_deadline()?;
+    anyhow::ensure!(Instant::now() < local_deadline, "TX command response deadline expired");
+    Ok(())
+}
+
+fn parse_tracked_ack(buf: &[u8], seq: u32) -> Result<Option<i32>> {
+    let mut offset = 0;
+    let mut result = None;
+    while offset < buf.len() {
+        let header = &buf[offset..];
+        anyhow::ensure!(header.len() >= 16, "Truncated Netlink ACK header");
+        let len = u32::from_ne_bytes(header[..4].try_into()?) as usize;
+        anyhow::ensure!(len >= 16 && len <= header.len(), "Malformed Netlink ACK length");
+        let kind = u16::from_ne_bytes(header[4..6].try_into()?);
+        let msg_seq = u32::from_ne_bytes(header[8..12].try_into()?);
+        if msg_seq == seq && kind == 2 {
+            anyhow::ensure!(len >= 20 && result.is_none(), "Short or duplicate Netlink ACK");
+            let error = i32::from_ne_bytes(header[16..20].try_into()?);
+            anyhow::ensure!(error <= 0, "Invalid positive Netlink errno");
+            result = Some(error);
+        }
+        let aligned = (len + 3) & !3;
+        anyhow::ensure!(aligned <= header.len(), "Truncated Netlink ACK padding");
+        offset += aligned;
+    }
+    Ok(result)
+}
+
+fn wait_tracked_ack(
+    sock: &NlSocketHandle, seq: u32, operation: &str, control: &tx::TxControl,
+) -> Result<()> {
+    let local_deadline = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 65536];
+    loop {
+        check_tx_wait(control, local_deadline)?;
+        let mut peer: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_name = (&mut peer as *mut libc::sockaddr_nl).cast();
+        hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut hdr, 0) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(error.kind(), std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                continue;
+            }
+            return Err(error).context("TX ACK recvmsg failed");
+        }
+        check_tx_wait(control, local_deadline)?;
+        anyhow::ensure!(n > 0, "TX socket closed while waiting for ACK");
+        anyhow::ensure!(hdr.msg_namelen as usize >= std::mem::size_of::<libc::sockaddr_nl>()
+            && peer.nl_family == libc::AF_NETLINK as libc::sa_family_t && peer.nl_pid == 0,
+            "TX ACK datagram did not originate from kernel");
+        anyhow::ensure!(hdr.msg_flags & libc::MSG_TRUNC == 0, "Truncated TX ACK datagram");
+        if let Some(error) = parse_tracked_ack(&buf[..n as usize], seq)? {
+            if error != 0 {
+                return Err(anyhow::anyhow!("{operation} rejected by kernel: errno={error}"))
+                    .context(TxFailure::Rejected);
+            }
+            eprintln!("{}[INFO] {} ACK received: seq={}", ktime_prefix(), operation, seq);
+            return Ok(());
+        }
+    }
+}
+
 // --- [ワーカー] 送信専用メインループ ---
 pub async fn netlink_send_worker_loop(
     mut rx: mpsc::Receiver<NetlinkSendRequest>,
@@ -1828,182 +1939,226 @@ pub async fn netlink_send_worker_loop(
         ktime_prefix()
     );
     while let Some(req) = rx.recv().await {
-        match req {
-            NetlinkSendRequest::SyncEpoch(epoch, response) => {
-                let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        if dispatch_netlink_request(req, &sock_mutex, family_id, &ticket_transition, None)
+            == tx::Outcome::FatalUncertain {
+            return;
+        }
+    }
+}
 
-                let packet = match build_sync_epoch_packet(family_id, epoch) {
-                    Ok(mut packet) => {
-                        packet.nl_seq = seq;
-                        packet
+#[derive(Debug, thiserror::Error)]
+enum TxFailure {
+    #[error("TX command not sent")]
+    NotSent,
+    #[error("TX command rejected by kernel")]
+    Rejected,
+}
+
+fn finish_control<T>(ack: oneshot::Sender<Result<T>>, result: Result<T>) -> tx::Outcome {
+    let outcome = match &result {
+        Ok(_) => tx::Outcome::Confirmed,
+        Err(e) => match e.downcast_ref::<TxFailure>() {
+            Some(TxFailure::NotSent) => tx::Outcome::NotSent,
+            Some(TxFailure::Rejected) => tx::Outcome::Rejected,
+            None => tx::Outcome::Uncertain,
+        },
+    };
+    let _ = ack.send(result);
+    outcome
+}
+
+fn dispatch_netlink_request(
+    req: NetlinkSendRequest,
+    sock_mutex: &Arc<StdMutex<NlSocketHandle>>,
+    family_id: u16,
+    ticket_transition: &AtomicBool,
+    control: Option<&tx::TxControl>,
+) -> tx::Outcome {
+    match req {
+        NetlinkSendRequest::SyncEpoch(epoch, response) => {
+            let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+
+            let result = send_guard_command(
+                sock_mutex, seq, build_sync_epoch_packet(family_id, epoch),
+                "POLICY_UPDATE", control,
+            );
+            finish_control(response, result)
+        }
+        NetlinkSendRequest::ModeSwitch(request, ack) => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_mode_switch_packet(family_id, &request),
+                "MODE_SWITCH", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::CommitGuard {
+            epoch,
+            tx_id,
+            sha256,
+            ack,
+        } => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_guard_commit_packet(family_id, epoch, tx_id, &sha256),
+                "GUARD_COMMIT", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::ReuseGuard { epoch, sha256, ack } => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_guard_reuse_packet(family_id, epoch, &sha256),
+                "GUARD_REUSE", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::GuardBegin(begin, ack) => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_guard_begin_packet(family_id, &begin),
+                "GUARD_BEGIN", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::GuardAdd {
+            tx_id,
+            index,
+            entry,
+            ack,
+        } => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_guard_add_packet(family_id, tx_id, index, &entry),
+                "GUARD_ADD", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::GuardAbort(tx_id, ack) => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_guard_abort_packet(family_id, tx_id),
+                "GUARD_ABORT", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::DaemonReady { epoch, sha256, ack } => {
+            let result = send_guard_command(
+                sock_mutex,
+                NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                build_daemon_ready_packet(family_id, epoch, &sha256),
+                "DAEMON_READY", control,
+            );
+            finish_control(ack, result)
+        }
+        NetlinkSendRequest::GuardStatus(ack) => {
+            let result = (|| -> Result<GuardStatus> {
+                let mut sock = sock_mutex.lock().unwrap();
+                // Query is idempotent. A fresh sequence number is needed
+                // after ENOBUFS: the previous response may have been lost.
+                for attempt in 1..=3 {
+                    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let mut packet = if control.is_some() && attempt == 1 {
+                        build_guard_status_packet(family_id).context(TxFailure::NotSent)?
+                    } else { build_guard_status_packet(family_id)? };
+                    packet.nl_seq = seq;
+                    if let Some(c) = control {
+                        // On a retry a previous query was already dispatched;
+                        // a deadline failure is conservatively unconfirmed.
+                        if attempt == 1 {
+                            c.check_deadline().context(TxFailure::NotSent)?;
+                        } else { c.check_deadline()?; }
                     }
-                    Err(e) => {
-                        let _ = response.send(Err(e));
-                        continue;
-                    }
-                };
-
-                let result = (|| -> Result<()> {
-                    let mut sock = sock_mutex.lock().unwrap();
-
-                    // Send POLICY_UPDATE with a unique sequence number.
                     sock.send(packet)?;
-
-                    // Wait for the corresponding ACK.
-                    wait_netlink_command_ack(&sock, seq, "POLICY_UPDATE")
-                })();
-
-                let _ = response.send(result);
-            }
-            NetlinkSendRequest::ModeSwitch(request, ack) => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_mode_switch_packet(family_id, &request),
-                    "MODE_SWITCH",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::CommitGuard {
-                epoch,
-                tx_id,
-                sha256,
-                ack,
-            } => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_guard_commit_packet(family_id, epoch, tx_id, &sha256),
-                    "GUARD_COMMIT",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::ReuseGuard { epoch, sha256, ack } => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_guard_reuse_packet(family_id, epoch, &sha256),
-                    "GUARD_REUSE",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::GuardBegin(begin, ack) => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_guard_begin_packet(family_id, &begin),
-                    "GUARD_BEGIN",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::GuardAdd {
-                tx_id,
-                index,
-                entry,
-                ack,
-            } => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_guard_add_packet(family_id, tx_id, index, &entry),
-                    "GUARD_ADD",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::GuardAbort(tx_id, ack) => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_guard_abort_packet(family_id, tx_id),
-                    "GUARD_ABORT",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::DaemonReady { epoch, sha256, ack } => {
-                let result = send_guard_command(
-                    &sock_mutex,
-                    NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                    build_daemon_ready_packet(family_id, epoch, &sha256),
-                    "DAEMON_READY",
-                );
-                let _ = ack.send(result);
-            }
-            NetlinkSendRequest::GuardStatus(ack) => {
-                let result = (|| -> Result<GuardStatus> {
-                    let mut sock = sock_mutex.lock().unwrap();
-                    // Query is idempotent. A fresh sequence number is needed
-                    // after ENOBUFS: the previous response may have been lost.
-                    for attempt in 1..=3 {
-                        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let mut packet = build_guard_status_packet(family_id)?;
-                        packet.nl_seq = seq;
-                        sock.send(packet)?;
-                        match wait_guard_status(&sock, seq, family_id) {
-                            Ok(status) => return Ok(status),
-                            Err(error) if attempt < 3 && is_netlink_receive_overrun(&error) => {
-                                eprintln!(
-                                    "{}[WARN] GUARD_STATUS Netlink ENOBUFS: lost response; retrying read-only query ({}/3)",
-                                    ktime_prefix(), attempt
-                                );
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    unreachable!("three guarded GUARD_STATUS attempts completed")
-                })();
-                let _ = ack.send(result);
-            }
-            other => {
-                let ticket = match &other {
-                    NetlinkSendRequest::TicketAdd(ticket) => Some(ticket),
-                    _ => None,
-                };
-                let packet = match &other {
-                    NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, *id, *epoch),
-                    NetlinkSendRequest::Deny(id) => build_deny(family_id, *id),
-                    NetlinkSendRequest::TicketAdd(ticket) => {
-                        prepare_ticket_for_dispatch(
-                            family_id, ticket, &TICKET_AUDIT_RECORDS, SystemTime::now(),
-                            ticket_transition.load(Ordering::Acquire),
-                            crate::bundle::policy_snapshot().epoch,
-                        )
-                    }
-                    NetlinkSendRequest::SyncEpoch(..)
-                    | NetlinkSendRequest::GuardBegin(..)
-                    | NetlinkSendRequest::GuardAdd { .. }
-                    | NetlinkSendRequest::GuardAbort(..)
-                    | NetlinkSendRequest::GuardStatus(..)
-                    | NetlinkSendRequest::ModeSwitch(..)
-                    | NetlinkSendRequest::CommitGuard { .. }
-                    | NetlinkSendRequest::ReuseGuard { .. }
-                    | NetlinkSendRequest::DaemonReady { .. } => unreachable!(),
-                };
-                match packet {
-                    Ok(packet) => {
-                        let result = {
-                            let mut sock = sock_mutex.lock().unwrap();
-                            sock.send(packet)
-                        };
-
-                        if let Some(ticket) = ticket {
-                            record_ticket_send_result(&TICKET_AUDIT_RECORDS, ticket, result.is_ok());
-                        }
-                        if let Err(e) = result {
+                    match wait_guard_status(&sock, seq, family_id, control) {
+                        Ok(status) => return Ok(status),
+                        Err(error) if attempt < 3 && is_netlink_receive_overrun(&error) => {
                             eprintln!(
-                                "{}[ERROR] Netlink Dispatch failure: {:?}",
-                                ktime_prefix(),
-                                e
+                                "{}[WARN] GUARD_STATUS Netlink ENOBUFS: lost response; retrying read-only query ({}/3)",
+                                ktime_prefix(), attempt
                             );
-
-                            if is_fatal_netlink_error(&e) {
-                                return;
-                            }
                         }
+                        Err(error) => return Err(error),
                     }
+                }
+                unreachable!("three guarded GUARD_STATUS attempts completed")
+            })();
+            finish_control(ack, result)
+        }
+        other => {
+            if control.is_some_and(|c| c.check_deadline().is_err()) {
+                if let NetlinkSendRequest::TicketAdd(ticket) = &other {
+                    retire_unsent_ticket(ticket);
+                    return tx::Outcome::OptionalSkipped;
+                }
+                return tx::Outcome::NotSent;
+            }
+            let ticket = match &other {
+                NetlinkSendRequest::TicketAdd(ticket) => Some(ticket),
+                _ => None,
+            };
+            let packet = match &other {
+                NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, *id, *epoch),
+                NetlinkSendRequest::Deny(id) => build_deny(family_id, *id),
+                NetlinkSendRequest::TicketAdd(ticket) => {
+                    prepare_ticket_for_dispatch(
+                        family_id, ticket, &TICKET_AUDIT_RECORDS, SystemTime::now(),
+                        ticket_transition.load(Ordering::Acquire),
+                        crate::bundle::policy_snapshot().epoch,
+                    )
+                }
+                NetlinkSendRequest::SyncEpoch(..)
+                | NetlinkSendRequest::GuardBegin(..)
+                | NetlinkSendRequest::GuardAdd { .. }
+                | NetlinkSendRequest::GuardAbort(..)
+                | NetlinkSendRequest::GuardStatus(..)
+                | NetlinkSendRequest::ModeSwitch(..)
+                | NetlinkSendRequest::CommitGuard { .. }
+                | NetlinkSendRequest::ReuseGuard { .. }
+                | NetlinkSendRequest::DaemonReady { .. } => unreachable!(),
+            };
+            match packet {
+                Ok(packet) => {
+                    let result = {
+                        let mut sock = sock_mutex.lock().unwrap();
+                        if control.is_some_and(|c| c.check_deadline().is_err()) {
+                            if let Some(ticket) = ticket {
+                                retire_prepared_unsent_ticket(ticket);
+                                return tx::Outcome::OptionalSkipped;
+                            }
+                            return tx::Outcome::NotSent;
+                        }
+                        sock.send(packet)
+                    };
 
-                    Err(e) => {
-                        eprintln!("{}[ERROR] Netlink packet build/dispatch skipped: {}", ktime_prefix(), e);
+                    if let Some(ticket) = ticket {
+                        record_ticket_send_result(&TICKET_AUDIT_RECORDS, ticket, result.is_ok());
                     }
+                    if let Err(e) = result {
+                        eprintln!(
+                            "{}[ERROR] Netlink Dispatch failure: {:?}",
+                            ktime_prefix(),
+                            e
+                        );
+
+                        if is_fatal_netlink_error(&e) {
+                            return tx::Outcome::FatalUncertain;
+                        }
+                        tx::Outcome::Uncertain
+                    } else {
+                        tx::Outcome::SentUnconfirmed
+                    }
+                }
+
+                Err(e) => {
+                    eprintln!("{}[ERROR] Netlink packet build/dispatch skipped: {}", ktime_prefix(), e);
+                    tx::Outcome::NotSent
                 }
             }
         }
@@ -2030,12 +2185,20 @@ fn send_guard_command(
     seq: u32,
     packet: Result<GuardPacket>,
     operation: &str,
+    control: Option<&tx::TxControl>,
 ) -> Result<()> {
-    let mut packet = packet?;
+    let mut packet = if control.is_some() { packet.context(TxFailure::NotSent)? } else { packet? };
     packet.nl_seq = seq;
     let mut sock = sock_mutex.lock().unwrap();
+    if let Some(c) = control {
+        c.check_deadline().context(TxFailure::NotSent)?;
+    }
     sock.send(packet)?;
-    wait_netlink_command_ack(&sock, seq, operation)
+    if let Some(c) = control {
+        wait_tracked_ack(&sock, seq, operation, c)
+    } else {
+        wait_netlink_command_ack(&sock, seq, operation)
+    }
 }
 
 // Macros preserve neli's inferred owned payload type (Buffer) across versions.
@@ -2303,10 +2466,12 @@ fn parse_guard_status_response(
     Ok(Some(status))
 }
 
-fn wait_guard_status(sock: &NlSocketHandle, seq: u32, family_id: u16) -> Result<GuardStatus> {
+fn wait_guard_status(sock: &NlSocketHandle, seq: u32, family_id: u16, control: Option<&tx::TxControl>) -> Result<GuardStatus> {
     let fd = sock.as_raw_fd();
     let mut buf = [0u8; 65536];
+    let local_deadline = Instant::now() + Duration::from_secs(1);
     loop {
+        if let Some(c) = control { check_tx_wait(c, local_deadline)?; }
         // The datagram source is carried by recvmsg()'s sockaddr_nl, NOT
         // the nlmsg_pid field inside the received Netlink message header.
         let mut peer: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -2323,11 +2488,14 @@ fn wait_guard_status(sock: &NlSocketHandle, seq: u32, family_id: u16) -> Result<
         let n = unsafe { libc::recvmsg(fd, &mut hdr, 0) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            if err.kind() == std::io::ErrorKind::Interrupted
+                || (control.is_some() && matches!(err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)) {
                 continue;
             }
             return Err(err).context("GUARD_STATUS recvmsg failed");
         }
+        if let Some(c) = control { check_tx_wait(c, local_deadline)?; }
         if n == 0 {
             anyhow::bail!("GUARD_STATUS socket closed");
         }
@@ -2349,6 +2517,14 @@ fn wait_guard_status(sock: &NlSocketHandle, seq: u32, family_id: u16) -> Result<
                 len >= 16 && len <= n - offset,
                 "malformed GUARD_STATUS datagram"
             );
+            if control.is_some() && u16::from_ne_bytes(buf[offset+4..offset+6].try_into()?) == 2 {
+                if let Some(error) = parse_tracked_ack(&buf[offset..offset + len], seq)? {
+                    if error < 0 {
+                        return Err(anyhow::anyhow!("GUARD_STATUS rejected by kernel: errno={error}"))
+                            .context(TxFailure::Rejected);
+                    }
+                }
+            }
             if let Some(status) =
                 parse_guard_status_response(&buf[offset..offset + len], family_id, seq)?
             {
@@ -2456,6 +2632,29 @@ fn prepare_ticket_for_dispatch(
         }
     }
     result
+}
+
+// Only the queued/prepared phases are eligible for known-unsent retirement.
+fn retire_unsent_ticket(ticket: &TicketPayload) {
+    if ticket.ticket_id != "T-000000000" {
+        if let Some(mut record) = TICKET_AUDIT_RECORDS.get_mut(
+            &ticket_audit_key(ticket.epoch, &ticket.ticket_id)) {
+            record.mark_not_sent(Instant::now());
+        }
+    }
+}
+
+// Called exclusively by the TX owner after preparation and BEFORE sock.send.
+fn retire_prepared_unsent_ticket(ticket: &TicketPayload) {
+    if ticket.ticket_id != "T-000000000" {
+        if let Some(mut record) = TICKET_AUDIT_RECORDS.get_mut(
+            &ticket_audit_key(ticket.epoch, &ticket.ticket_id)) {
+            if record.dispatch == TicketAuditDispatch::Prepared {
+                record.dispatch = TicketAuditDispatch::NotSent;
+                record.retire(Instant::now());
+            }
+        }
+    }
 }
 
 /// A successful socket send is not confirmation of kernel installation.
@@ -3931,7 +4130,7 @@ mod guard_sync_compiler_tests {
 pub(crate) fn ticket_transition_test_writer(epoch: u32) -> (NlWriter, mpsc::Receiver<NetlinkSendRequest>) {
     let (tx, rx) = mpsc::channel(8);
     let writer = NlWriter {
-        tx,
+        tx: tx::TxSender::legacy(tx),
         family_id: 32,
         ticket_transition: Arc::new(AtomicBool::new(false)),
         ticket_publication: Arc::new(StdMutex::new(())),
@@ -4828,5 +5027,53 @@ mod c3f_req_epoch_wire_tests {
         // The actual INFO decoder has its own strict subtype validation.
         let msg = packet(TealCmd::Info, &[]);
         assert!(parse_req_msg(&msg).unwrap().request_epoch.is_none());
+    }
+}
+
+#[cfg(test)]
+mod c5c5c3_tx_tests {
+    use super::*;
+
+    fn ack(seq: u32, errno: i32) -> Vec<u8> {
+        let mut buf = vec![0; 36];
+        buf[..4].copy_from_slice(&36u32.to_ne_bytes());
+        buf[4..6].copy_from_slice(&2u16.to_ne_bytes());
+        buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+        buf[16..20].copy_from_slice(&errno.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn c5c5c3_ack_requires_sequence_and_valid_framing() {
+        let mut buf = ack(1, -libc::EPERM);
+        buf.extend(ack(2, 0));
+        assert_eq!(parse_tracked_ack(&buf, 1).unwrap(), Some(-libc::EPERM));
+        assert_eq!(parse_tracked_ack(&buf, 2).unwrap(), Some(0));
+        assert_eq!(parse_tracked_ack(&buf, 3).unwrap(), None);
+        assert!(parse_tracked_ack(&buf[..buf.len()-1], 1).is_err());
+        assert!(parse_tracked_ack(&ack(2, 1), 2).is_err());
+        buf.extend(ack(2, 0));
+        assert!(parse_tracked_ack(&buf, 2).is_err());
+    }
+
+    // An idle Generic Netlink socket without REGISTER or policy changes.
+    #[test]
+    #[ignore]
+    fn c5c5c3_live_idle_tx_ack_deadline() {
+        let (done, result) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let sock = NlSocketHandle::connect(NlFamily::Generic, None, &[]).unwrap();
+            configure_tracked_tx_timeouts(&sock).unwrap();
+            let control = tx::TxControl::default();
+            let start = Instant::now();
+            control.close(start + Duration::from_millis(250));
+            let error = wait_tracked_ack(&sock, 12345, "TEST", &control).unwrap_err();
+            done.send((control.snapshot(), error.to_string(), start.elapsed())).unwrap();
+        });
+        let (progress, error, elapsed) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert!(progress.deadline_expired, "{error}");
+        assert!(elapsed >= Duration::from_millis(250));
+        assert!(elapsed < Duration::from_secs(5));
     }
 }

@@ -2696,8 +2696,9 @@ async fn queue_final_entry_approval(
         return Err("Failed to queue APPROVE".into());
     }
     writer.with_current_ticket_epoch(decision_epoch, || {
-        permit.send(crate::netlink::NetlinkSendRequest::Approve(id, decision_epoch));
-    }).ok_or_else(|| "MPA approval rejected: stale epoch or active transition".to_string())
+        permit.send(crate::netlink::NetlinkSendRequest::Approve(id, decision_epoch))
+    }).ok_or_else(|| "MPA approval rejected: stale epoch or active transition".to_string())?
+        .map_err(|_| "Failed to queue APPROVE".to_string())
 }
 
 /// Called only after APPROVE was queued. The original requester identity and
