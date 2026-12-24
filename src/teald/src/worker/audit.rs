@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 
 use crate::bundle::{policy_snapshot, PolicySnapshot};
-use crate::common::find_rule;
 use crate::decide::request_to_ctx;
 use crate::evidence::schema::LogType;
 use crate::evidence::EvidenceManager;
@@ -20,7 +19,7 @@ use crate::state::app_state;
 use crate::types::{is_drain, next_audit_ticket_id, TICKET_AUDIT_RECORDS};
 use crate::types::{
     EntityId, InternalEvent, KernelEventLog, PendingEntry, PolicyDecision, Request,
-    TicketAuditMetadata, TicketAuditStore, TicketPayload,
+    ResolvedAuditPolicy, TicketAuditMetadata, TicketAuditStore, TicketPayload,
 };
 use crate::worker::decision::queue_ticket_for_login_context;
 use crate::ticket::{cache_op_mask, cache_wire_flags, CONNECT_MASK};
@@ -172,15 +171,10 @@ pub async fn handle_internal_event(event: InternalEvent) {
             req_line: _,
             parsed_req,
             decision,
-            rule_id,
+            audit_policy,
             ticket_id,
-            epoch,
         } => {
-            if let Err(e) =
-                process_resolved_event(parsed_req, decision, rule_id, ticket_id, epoch).await
-            {
-                eprintln!("[ERROR] Resolved log failed: {}", e);
-            }
+            process_resolved_event(parsed_req, decision, audit_policy, ticket_id).await;
         }
         InternalEvent::MpaApproved { draft, ticket } => {
             EvidenceManager::log_ticket_add_static(
@@ -637,13 +631,14 @@ fn ticket_event_log(info: &TicketInfo) -> KernelEventLog {
     }
 }
 
-async fn process_resolved_event(
-    req: Request,
+/// Build a resolved audit record solely from captured decision-time data.
+/// Keep the existing decision/log/notification classification in C5c1.
+fn prepare_resolved_audit(
+    req: &Request,
     decision: PolicyDecision,
-    rule_id: Option<String>,
-    ticket_id: Option<String>,
-    epoch: u32,
-) -> Result<(), String> {
+    audit_policy: ResolvedAuditPolicy,
+    ticket_id: Option<&str>,
+) -> Option<(PendingEntry, Effect, LogType, bool)> {
     // Only an actual DENY on the ENFORCE lane warrants mail notification.
     // Audit-lane policy effect=Deny is not an actual access refusal.
     let notify_access_denied = crate::notification::deny_event::should_notify(
@@ -667,24 +662,34 @@ async fn process_resolved_event(
         // Record that permission decision without claiming a cache issuance.
         PolicyDecision::Approved(_) if crate::types::str_to_mask(&req.raw_action) == CONNECT_MASK
             && ticket_id.is_none() => (Effect::Allow, LogType::AccessAllowed),
-        PolicyDecision::Approved(_) => {
-            return Ok(());
-        }
+        PolicyDecision::Approved(_) => return None,
     };
 
-    let (rule, current_epoch) = match find_rule(rule_id.as_deref()) {
-        Ok(rule_with_epoch) => rule_with_epoch,
-        Err(msg) => return Err(msg),
+    let pending = PendingEntry::from_resolved_audit(req, audit_policy, effect);
+    Some((pending, effect, log_type, notify_access_denied))
+}
+
+#[cfg(test)]
+pub(super) fn c5c1_prepare_resolved_audit(
+    req: &Request,
+    decision: PolicyDecision,
+    audit_policy: ResolvedAuditPolicy,
+    ticket_id: Option<&str>,
+) -> Option<(PendingEntry, Effect, LogType, bool)> {
+    prepare_resolved_audit(req, decision, audit_policy, ticket_id)
+}
+
+async fn process_resolved_event(
+    req: Request,
+    decision: PolicyDecision,
+    audit_policy: ResolvedAuditPolicy,
+    ticket_id: Option<String>,
+) {
+    let Some((mut pending, effect, log_type, notify_access_denied)) =
+        prepare_resolved_audit(&req, decision, audit_policy, ticket_id.as_deref())
+    else {
+        return;
     };
-
-    if epoch != current_epoch {
-        return Err(format!(
-            "Policy is updated, Rule id={:?} is not applied.",
-            rule_id
-        ));
-    }
-
-    let mut pending = PendingEntry::from_audit(&req, rule, effect, current_epoch);
 
     enrich_pending_entry(&mut pending);
 
@@ -735,8 +740,6 @@ async fn process_resolved_event(
             }
         }
     }
-
-    Ok(())
 }
 
 // =========================================================================

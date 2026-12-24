@@ -21,7 +21,8 @@ use crate::types::{next_audit_ticket_id, to_kernel_dev};
 #[cfg(test)]
 use crate::types::{ApprovedTicket, TICKET_AUDIT_RECORDS};
 use crate::types::{
-    EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, TicketAuditMetadata, TicketPayload,
+    EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, ResolvedAuditPolicy,
+    TicketAuditMetadata, TicketPayload,
 };
 
 use teal_policy_engine::eval::evaluate;
@@ -70,7 +71,9 @@ pub async fn decision_worker_loop(
 
         // 3. ポリシー判定の実行
         let current = policy_snapshot();
-        let Some(mut policy_result) = process_policy_decision(&mut req, &current).await else {
+        let Some((mut policy_result, audit_policy)) =
+            process_policy_decision(&mut req, &current).await
+        else {
             // The pending request may already have been flushed by the
             // kernel. Never consume a current MPA or seed a current cache
             // from this stale transaction. This is not a policy DENY.
@@ -116,9 +119,8 @@ pub async fn decision_worker_loop(
             req_line,
             parsed_req: req,
             decision: policy_result.decision.clone(),
-            rule_id: policy_result.rule_id.clone(),
+            audit_policy,
             ticket_id: issued_ticket_id,
-            epoch: policy_result.current_epoch,
         };
 
         if let Err(e) = internal_tx.send(event).await {
@@ -137,7 +139,7 @@ pub async fn decision_worker_loop(
 async fn process_policy_decision(
     req: &mut Request,
     current: &PolicySnapshot,
-) -> Option<PolicyResult> {
+) -> Option<(PolicyResult, ResolvedAuditPolicy)> {
     let current_epoch = current.epoch;
     if !req.matches_request_epoch(current_epoch) {
         return None;
@@ -154,20 +156,37 @@ async fn process_policy_decision(
     let ctx = request_to_ctx(req, &compiled.roles, session_info);
 
     let decision = evaluate(&compiled, &ctx);
+    Some(apply_evaluated_decision(decision, req, current_epoch).await)
+}
 
-    Some(match decision {
-        Decision::Pass => build_not_managed_result(req, current_epoch),
+/// Freeze the audit fields directly from the matched rule, not from a
+/// second lookup by ID (even within the same epoch).
+async fn apply_evaluated_decision(
+    decision: Decision<'_>,
+    req: &mut Request,
+    epoch: u32,
+) -> (PolicyResult, ResolvedAuditPolicy) {
+    match decision {
+        Decision::Pass => (
+            build_not_managed_result(req, epoch),
+            ResolvedAuditPolicy::capture(epoch, None),
+        ),
         Decision::NoMatchManaged => {
             ensure_program_hash(req).await;
-            build_no_match_result(current_epoch)
+            (
+                build_no_match_result(epoch),
+                ResolvedAuditPolicy::capture(epoch, None),
+            )
         }
         Decision::Matched(rule) => {
+            let audit_policy = ResolvedAuditPolicy::capture(epoch, Some(rule));
             if !rule.ticket_profile.is_silent_io() {
                 ensure_program_hash(req).await;
             }
-            apply_matched_rule(rule, req, current_epoch).await
+            let result = apply_matched_rule(rule, req, epoch).await;
+            (result, audit_policy)
         }
-    })
+    }
 }
 
 // ============================================================================
@@ -1184,7 +1203,7 @@ mod c5e_boundary_tests {
     async fn evaluate_live_request(req: &mut Request) -> PolicyResult {
         let current = policy_snapshot();
         req.request_epoch = Some(current.epoch);
-        process_policy_decision(req, &current).await.unwrap()
+        process_policy_decision(req, &current).await.unwrap().0
     }
 
     #[tokio::test]
@@ -1238,6 +1257,141 @@ mod c5e_boundary_tests {
                 assert!(req.pam_session_verified.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn c5c1_resolved_evidence_preserves_selected_rule_after_replacement() {
+        use crate::evidence::schema::LogType;
+        use super::super::audit::c5c1_prepare_resolved_audit;
+
+        // No global state or BUNDLE initialization. Resolve from a local
+        // snapshot, then replace its rule with the same ID but different
+        // policy values (or remove it entirely).
+        for (original_effect, expected_effect, expected_log, notify) in [
+            (Effect::Allow, Effect::Allow, LogType::AccessAllowed, false),
+            (Effect::Deny, Effect::Deny, LogType::AccessDenied, true),
+            (Effect::AuditOnly, Effect::AuditOnly, LogType::AccessAllowed, false),
+        ] {
+            let mut req = request(601, "resolved", LIVE, B);
+            req.request_epoch = Some(37);
+            let mut r = rule("resolved", original_effect, None, false, 0);
+            r.max_uses = 7;
+            r.pre_approval.ttl_sec = 123;
+            let expected_mask = r.action_match.to_u32();
+            let mut bundle = fixture();
+            bundle.policy.rules = vec![r];
+            bundle.policy.scope = ManagedScopeIndex::from_rules(&bundle.policy.rules);
+            let mut snapshot = PolicySnapshot { epoch: 37, bundle: Arc::new(bundle) };
+
+            let ctx = request_to_ctx(&req, &snapshot.bundle.roles, None);
+            let evaluated = evaluate(&snapshot.bundle, &ctx);
+            assert!(matches!(&evaluated, Decision::Matched(r) if r.id == "resolved"));
+            let (result, audit_policy) =
+                apply_evaluated_decision(evaluated, &mut req, snapshot.epoch).await;
+            assert_eq!(result.current_epoch, 37);
+            assert_eq!(result.rule_id.as_deref(), Some("resolved"));
+
+            // The old rule can be dropped; the delayed evidence does not
+            // retain an Arc to the old bundle or consult the replacement.
+            let mut replacement = rule("resolved", Effect::Deny, None, false, 0);
+            replacement.max_uses = 99;
+            replacement.pre_approval.ttl_sec = 999;
+            replacement.action_match = ActionMatcher::Any;
+            let mut next = fixture();
+            next.policy.rules = vec![replacement];
+            snapshot = PolicySnapshot { epoch: 38, bundle: Arc::new(next) };
+            for epoch in [38, 39] {
+                if epoch == 39 {
+                    snapshot = PolicySnapshot { epoch, bundle: Arc::new(fixture()) };
+                    assert!(!snapshot.bundle.policy.rules.iter().any(|r| r.id == "resolved"));
+                } else {
+                    assert_eq!(snapshot.bundle.policy.rules[0].max_uses, 99);
+                }
+                assert_eq!(snapshot.epoch, epoch);
+                let (pending, effect, log, should_notify) = c5c1_prepare_resolved_audit(
+                    &req, result.decision.clone(), audit_policy.clone(), None,
+                ).unwrap();
+                assert_eq!(pending.policy_epoch, 37);
+                assert_eq!(pending.rule_id.as_deref(), Some("resolved"));
+                assert_eq!(pending.op, expected_mask);
+                assert_eq!(pending.ttl_seconds, 123);
+                assert_eq!(pending.max_uses, 7);
+                assert_eq!(pending.transport_id, req.id);
+                assert_eq!(pending.object.path, req.raw_target);
+                assert_eq!(effect, expected_effect);
+                assert_eq!(log, expected_log);
+                assert_eq!(should_notify, notify);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c1_resolved_no_rule_keeps_original_epoch_and_classification() {
+        use crate::evidence::schema::LogType;
+        use super::super::audit::c5c1_prepare_resolved_audit;
+
+        for (evaluated, expected, log, notify) in [
+            (Decision::Pass, Effect::Allow, LogType::AccessAllowed, false),
+            (Decision::NoMatchManaged, Effect::Deny, LogType::AccessDenied, true),
+        ] {
+            let mut req = request(602, "unmatched", LIVE, B);
+            req.request_epoch = Some(37);
+            let (result, audit_policy) = apply_evaluated_decision(evaluated, &mut req, 37).await;
+            assert!(result.rule_id.is_none());
+            let (pending, effect, kind, should_notify) = c5c1_prepare_resolved_audit(
+                &req, result.decision, audit_policy, None,
+            ).unwrap();
+            assert_eq!(pending.policy_epoch, 37);
+            assert!(pending.rule_id.is_none());
+            assert_eq!(pending.ttl_seconds, u64::MAX);
+            assert_eq!(pending.max_uses, 1);
+            assert_eq!(effect, expected);
+            assert_eq!(kind, log);
+            assert_eq!(should_notify, notify);
+        }
+    }
+
+    #[test]
+    fn c5c1_resolved_mpa_and_notification_classification_unchanged() {
+        use crate::evidence::schema::LogType;
+        use super::super::audit::c5c1_prepare_resolved_audit;
+
+        let mut req = request(603, "mpa", LIVE, B);
+        let r = rule("mpa", Effect::NeedApproval, None, true, 0);
+        let audit_policy = ResolvedAuditPolicy::capture(37, Some(&r));
+        let (_, effect, kind, notify) = c5c1_prepare_resolved_audit(
+            &req, PolicyDecision::NeedApproval, audit_policy.clone(), None,
+        ).unwrap();
+        assert_eq!(effect, Effect::Deny);
+        assert_eq!(kind, LogType::AccessDenied);
+        assert!(notify);
+
+        req.is_audit = true;
+        let (_, _, _, notify) = c5c1_prepare_resolved_audit(
+            &req, PolicyDecision::NeedApproval, audit_policy.clone(), None,
+        ).unwrap();
+        assert!(!notify);
+
+        req.is_audit = false;
+        let approved = PolicyDecision::Approved(Box::new(ApprovedTicket {
+            epoch: 37,
+            ..ApprovedTicket::default()
+        }));
+        // Preserve existing suppression for approved file operations.
+        assert!(c5c1_prepare_resolved_audit(
+            &req, approved.clone(), audit_policy.clone(), Some("T-000000001"),
+        ).is_none());
+        req.raw_action = "CONNECT".into();
+        let mut connect_rule = r;
+        connect_rule.action_match = ActionMatcher::OneOf(HashSet::from([Action::NetConnect]));
+        let connect_audit = ResolvedAuditPolicy::capture(37, Some(&connect_rule));
+        let (pending, effect, kind, notify) = c5c1_prepare_resolved_audit(
+            &req, approved, connect_audit, None,
+        ).unwrap();
+        assert_eq!(pending.policy_epoch, 37);
+        assert_eq!(effect, Effect::Allow);
+        assert_eq!(kind, LogType::AccessAllowed);
+        assert!(!notify);
     }
 
     #[tokio::test]

@@ -1208,6 +1208,37 @@ pub fn str_to_mask(action: &str) -> u32 {
     }
 }
 
+/// Immutable, audit-only information captured from the evaluated rule.
+/// It is not a policy snapshot or a source of authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAuditPolicy {
+    epoch: u32,
+    rule: Option<ResolvedAuditRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedAuditRule {
+    id: String,
+    // Keep the existing audit mask semantics until C5c2.
+    action_mask: u32,
+    ttl_seconds: u64,
+    max_uses: u32,
+}
+
+impl ResolvedAuditPolicy {
+    pub(crate) fn capture(epoch: u32, rule: Option<&CompiledRule>) -> Self {
+        Self {
+            epoch,
+            rule: rule.map(|r| ResolvedAuditRule {
+                id: r.id.clone(),
+                action_mask: r.action_match.to_u32(),
+                ttl_seconds: r.pre_approval.ttl_sec,
+                max_uses: r.max_uses,
+            }),
+        }
+    }
+}
+
 impl PendingEntry {
     /// 内部ヘルパー: Request からルール非依存のベース部分だけを構築する
     fn from_base_req(req: &Request, epoch: u32) -> Self {
@@ -1302,12 +1333,22 @@ impl PendingEntry {
         effect: Effect,
         epoch: u32,
     ) -> Self {
-        let mut entry = Self::from_base_req(req, epoch);
+        Self::from_resolved_audit(req, ResolvedAuditPolicy::capture(epoch, rule.as_ref()), effect)
+    }
 
-        if let Some(r) = rule {
-            entry.rule_id = Some(r.id.clone());
-            entry.op = r.action_match.to_u32();
-            entry.ttl_seconds = r.pre_approval.ttl_sec;
+    /// Build evidence from the original evaluation, without a current-policy
+    /// lookup. This constructor is for audit only, never for authorization.
+    pub(crate) fn from_resolved_audit(
+        req: &Request,
+        policy: ResolvedAuditPolicy,
+        effect: Effect,
+    ) -> Self {
+        let mut entry = Self::from_base_req(req, policy.epoch);
+
+        if let Some(r) = policy.rule {
+            entry.rule_id = Some(r.id);
+            entry.op = r.action_mask;
+            entry.ttl_seconds = r.ttl_seconds;
             entry.max_uses = r.max_uses;
         }
 
@@ -1743,9 +1784,8 @@ pub enum InternalEvent {
         req_line: String,
         parsed_req: Request,
         decision: PolicyDecision,
-        rule_id: Option<String>,
+        audit_policy: ResolvedAuditPolicy,
         ticket_id: Option<String>,
-        epoch: u32,
     },
     MpaApproved {
         draft: PreApprovalDraft,
