@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::types::MpaState;
+use crate::types::{MpaState, ResolvedResponse};
 use teal_policy_engine::types::Effect;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -41,6 +41,12 @@ pub enum LogType {
 
     /// Kernel-confirmed stale APPROVE denial, not a policy DENY.
     EpochMismatch,
+
+    /// The primary decision could not be queued; fallback is recorded separately.
+    ResponseError,
+
+    /// teald rejected a stale MPA grant before approving the request.
+    MpaEpochRejected,
 }
 
 // 共通ヘッダー的なトップレベル構造
@@ -251,10 +257,16 @@ pub struct PolicyEvalResult {
     /// 判定結果 (ALLOW または DENY)
     pub decision: Effect,
 
-    /// 発行されたチケット情報 (キャッシュ有効時のみ存在)
-    /// None の場合 = キャッシュ無効 (ttl=0) または 拒否(Deny)
+    /// Legacy ticket reference. For Resolved records it means TICKET_ADD
+    /// was admitted to the TX queue, not that the kernel installed it.
+    /// Other entry types retain their original semantics.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issued_ticket: Option<IssuedTicketInfo>,
+
+    /// Present for ENFORCE Slow Path responses; absent in older records.
+    /// Queue admission is not proof of kernel execution or ticket installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<ResolvedResponse>,
 }
 
 impl Default for PolicyEvalResult {
@@ -265,6 +277,7 @@ impl Default for PolicyEvalResult {
             mpa_level_required: 0,
             decision: Effect::Deny,
             issued_ticket: None,
+            response: None,
         }
     }
 }

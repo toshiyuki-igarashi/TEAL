@@ -73,6 +73,7 @@ fn audit_entry(id: String, effect: Effect, log_type: LogType) -> AuditLogEntry {
                 matched_file: String::new(),
                 mpa_level_required: 0,
                 decision: effect,
+                response: None,
                 issued_ticket: if denied {
                     None
                 } else {

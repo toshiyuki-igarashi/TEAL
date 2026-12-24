@@ -1770,6 +1770,105 @@ pub enum PolicyDecision {
     Approved(Box<ApprovedTicket>),
 }
 
+/// Immutable decision kind, without the mutable authorization grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedDecisionKind {
+    Allow, Deny, NeedApproval, AuditOnly, NotManaged, NoRuleMatched, Approved,
+}
+
+impl From<&PolicyDecision> for ResolvedDecisionKind {
+    fn from(decision: &PolicyDecision) -> Self {
+        match decision {
+            PolicyDecision::Allow => Self::Allow,
+            PolicyDecision::Deny => Self::Deny,
+            PolicyDecision::NeedApproval => Self::NeedApproval,
+            PolicyDecision::AuditOnly => Self::AuditOnly,
+            PolicyDecision::NotManaged => Self::NotManaged,
+            PolicyDecision::NoRuleMatched => Self::NoRuleMatched,
+            PolicyDecision::Approved(_) => Self::Approved,
+        }
+    }
+}
+
+impl ResolvedDecisionKind {
+    pub fn is_policy_denial(self) -> bool {
+        matches!(self, Self::Deny | Self::NeedApproval | Self::NoRuleMatched)
+    }
+
+    pub fn effect(self) -> Effect {
+        if self.is_policy_denial() {
+            Effect::Deny
+        } else if self == Self::AuditOnly {
+            Effect::AuditOnly
+        } else {
+            Effect::Allow
+        }
+    }
+}
+
+/// This describes TX queue admission, never kernel receipt or syscall completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseQueueOutcome {
+    ApproveQueued,
+    DenyQueued,
+    ApproveFailed,
+    DenyFailed,
+}
+
+impl ResponseQueueOutcome {
+    pub fn from_admission(deny: bool, queued: bool) -> Self {
+        match (deny, queued) {
+            (false, true) => Self::ApproveQueued,
+            (true, true) => Self::DenyQueued,
+            (false, false) => Self::ApproveFailed,
+            (true, false) => Self::DenyFailed,
+        }
+    }
+
+    pub fn failed(self) -> bool {
+        matches!(self, Self::ApproveFailed | Self::DenyFailed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAdmission {
+    Queued,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheQueueOutcome {
+    NotRequested,
+    NotQueued,
+    Queued,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedResponse {
+    pub policy_decision: ResolvedDecisionKind,
+    /// ID of the MPA grant evaluated, not necessarily a kernel cache ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ticket_id: Option<String>,
+    pub primary: ResponseQueueOutcome,
+    pub mpa_epoch_rejected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_deny: Option<QueueAdmission>,
+    pub cache: CacheQueueOutcome,
+}
+
+impl ResolvedResponse {
+    pub fn is_policy_denial_queued(&self) -> bool {
+        self.policy_decision.is_policy_denial()
+            && self.primary == ResponseQueueOutcome::DenyQueued
+            && !self.mpa_epoch_rejected
+            && self.fallback_deny.is_none()
+    }
+}
+
 /// ワーカー間でやり取りする非同期メッセージ（事後報告イベント）
 #[derive(Debug, Clone)]
 pub enum InternalEvent {
@@ -1777,7 +1876,7 @@ pub enum InternalEvent {
     Resolved {
         req_line: String,
         parsed_req: Request,
-        decision: PolicyDecision,
+        response: ResolvedResponse,
         audit_policy: ResolvedAuditPolicy,
         ticket_id: Option<String>,
     },

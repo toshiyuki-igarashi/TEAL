@@ -18,9 +18,11 @@ use crate::netlink::{self, TealInfo, TealNetlinkMessage, TealReq, TicketInfo};
 use crate::state::app_state;
 use crate::types::{is_drain, next_audit_ticket_id, TICKET_AUDIT_RECORDS};
 use crate::types::{
-    EntityId, InternalEvent, KernelEventLog, PendingEntry, PolicyDecision, Request,
-    ResolvedAuditPolicy, TicketAuditMetadata, TicketAuditStore, TicketPayload,
+    EntityId, InternalEvent, KernelEventLog, PendingEntry, Request,
+    ResolvedAuditPolicy, ResolvedResponse, TicketAuditMetadata, TicketAuditStore, TicketPayload,
 };
+#[cfg(test)]
+use crate::types::PolicyDecision;
 use crate::worker::decision::queue_ticket_for_login_context;
 use crate::ticket::{cache_op_mask, cache_wire_flags, CONNECT_MASK};
 
@@ -170,11 +172,11 @@ pub async fn handle_internal_event(event: InternalEvent) {
         InternalEvent::Resolved {
             req_line: _,
             parsed_req,
-            decision,
+            response,
             audit_policy,
             ticket_id,
         } => {
-            process_resolved_event(parsed_req, decision, audit_policy, ticket_id).await;
+            process_resolved_event(parsed_req, response, audit_policy, ticket_id).await;
         }
         InternalEvent::MpaApproved { draft, ticket } => {
             EvidenceManager::log_ticket_add_static(
@@ -629,42 +631,36 @@ fn ticket_event_log(info: &TicketInfo) -> KernelEventLog {
     }
 }
 
-/// Build a resolved audit record solely from captured decision-time data.
-/// Keep the existing decision/log/notification classification in C5c1.
+/// Build a resolved audit record solely from captured decision-time data and
+/// the outcome of response queue admission.
 fn prepare_resolved_audit(
     req: &Request,
-    decision: PolicyDecision,
+    response: &ResolvedResponse,
     audit_policy: ResolvedAuditPolicy,
-    ticket_id: Option<&str>,
-) -> Option<(PendingEntry, Effect, LogType, bool)> {
-    // Only an actual DENY on the ENFORCE lane warrants mail notification.
-    // Audit-lane policy effect=Deny is not an actual access refusal.
-    let notify_access_denied = crate::notification::deny_event::should_notify(
-        req.is_audit,
-        matches!(
-            &decision,
-            PolicyDecision::Deny | PolicyDecision::NoRuleMatched | PolicyDecision::NeedApproval
-        ),
-    );
-
-    let (effect, log_type) = match decision {
-        PolicyDecision::Allow => (Effect::Allow, LogType::AccessAllowed),
-        PolicyDecision::NotManaged => (Effect::Allow, LogType::AccessAllowed),
-        PolicyDecision::AuditOnly => (Effect::AuditOnly, LogType::AccessAllowed),
-        PolicyDecision::Deny => (Effect::Deny, LogType::AccessDenied),
-        PolicyDecision::NoRuleMatched => (Effect::Deny, LogType::AccessDenied),
-        // NeedApproval means the *current syscall* was rejected because no
-        // approved MPA ticket exists. Record and notify the actual denial.
-        PolicyDecision::NeedApproval => (Effect::Deny, LogType::AccessDenied),
-        // A CONNECT approval can now authorize only a Slow Path request.
-        // Record that permission decision without claiming a cache issuance.
-        PolicyDecision::Approved(_) if crate::types::str_to_mask(&req.raw_action) == CONNECT_MASK
-            && ticket_id.is_none() => (Effect::Allow, LogType::AccessAllowed),
-        PolicyDecision::Approved(_) => return None,
+) -> (PendingEntry, Effect, LogType) {
+    let effect = response.policy_decision.effect();
+    let log_type = if response.primary.failed() {
+        LogType::ResponseError
+    } else if response.mpa_epoch_rejected {
+        LogType::MpaEpochRejected
+    } else if response.is_policy_denial_queued() {
+        LogType::AccessDenied
+    } else {
+        // MPA grant issuance and actual Slow Path authorization are distinct.
+        LogType::AccessAllowed
     };
-
     let pending = PendingEntry::from_resolved_audit(req, audit_policy, effect);
-    Some((pending, effect, log_type, notify_access_denied))
+    (pending, effect, log_type)
+}
+
+fn should_notify_resolved_deny(
+    is_audit: bool,
+    response: &ResolvedResponse,
+    audit_enqueued: bool,
+) -> bool {
+    audit_enqueued && crate::notification::deny_event::should_notify(
+        is_audit, response.is_policy_denial_queued(),
+    )
 }
 
 #[cfg(test)]
@@ -674,32 +670,45 @@ pub(super) fn c5c1_prepare_resolved_audit(
     audit_policy: ResolvedAuditPolicy,
     ticket_id: Option<&str>,
 ) -> Option<(PendingEntry, Effect, LogType, bool)> {
-    prepare_resolved_audit(req, decision, audit_policy, ticket_id)
+    use crate::types::{CacheQueueOutcome, ResolvedDecisionKind, ResponseQueueOutcome};
+    let policy_decision = ResolvedDecisionKind::from(&decision);
+    let response = ResolvedResponse {
+        policy_decision,
+        approval_ticket_id: None,
+        primary: ResponseQueueOutcome::from_admission(policy_decision.is_policy_denial(), true),
+        mpa_epoch_rejected: false,
+        fallback_deny: None,
+        cache: if ticket_id.is_some() { CacheQueueOutcome::Queued }
+            else { CacheQueueOutcome::NotRequested },
+    };
+    let (pending, effect, log_type) = prepare_resolved_audit(req, &response, audit_policy);
+    Some((pending, effect, log_type, should_notify_resolved_deny(req.is_audit, &response, true)))
 }
 
 async fn process_resolved_event(
     req: Request,
-    decision: PolicyDecision,
+    response: ResolvedResponse,
     audit_policy: ResolvedAuditPolicy,
     ticket_id: Option<String>,
 ) {
-    let Some((mut pending, effect, log_type, notify_access_denied)) =
-        prepare_resolved_audit(&req, decision, audit_policy, ticket_id.as_deref())
-    else {
-        return;
-    };
-
+    let (mut pending, effect, log_type) = prepare_resolved_audit(&req, &response, audit_policy);
     enrich_pending_entry(&mut pending);
 
-    let is_cache = ticket_id.is_some();
-    let final_ticket_id = ticket_id.unwrap_or_else(|| "0".to_string());
+    let audit_enqueued = match EvidenceManager::log_resolved_slow_path_static(
+        log_type, effect, ticket_id.as_deref(), &pending, response.clone(),
+    ).await {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{}[ERROR] RESOLVED_AUDIT_QUEUE_FAILED audit_id={} epoch={} trans_id={} response={:?}: {}",
+                ktime_prefix(), pending.audit_id, pending.policy_epoch, req.id, response, e);
+            false
+        }
+    };
 
-    EvidenceManager::log_slow_path_static(log_type, effect, is_cache, &final_ticket_id, &pending)
-        .await;
-
-    // Notification is submitted only AFTER the audit path has recorded the
-    // final access decision. No IPC/SMTP await or channel wait is performed.
-    if notify_access_denied {
+    // The ordinary policy DENY notification refers to an admitted audit record.
+    // Neither queue admission proves kernel execution or disk persistence.
+    // Do not label epoch rejection or a response failure as a policy DENY.
+    if should_notify_resolved_deny(req.is_audit, &response, audit_enqueued) {
         let timestamp = pending.timestamp.to_rfc3339();
         let event = crate::notification::deny_event::ConfirmedDenyEvent {
             audit_id: &pending.audit_id,
@@ -1223,5 +1232,54 @@ mod c4d4_ticket_info_worker_tests {
         let record = store.get(&key).unwrap();
         assert!(record.retired_at.is_none());
         assert_eq!(record.dispatch, crate::types::TicketAuditDispatch::Queued);
+    }
+}
+
+#[cfg(test)]
+mod c5c3_response_audit_tests {
+    use super::*;
+    use crate::types::{CacheQueueOutcome, QueueAdmission, ResolvedDecisionKind, ResponseQueueOutcome};
+
+    #[test]
+    fn c5c3_classify_response_not_just_original_policy() {
+        let req = Request::from_teal_req(TealReq {
+            trans_id: 42, action: "WRITE".into(), ..Default::default()
+        }, false);
+        let at = chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap();
+        let policy = ResolvedAuditPolicy::capture(37, None, at);
+        for (decision, primary, rejected, fallback, expected, notify) in [
+            (ResolvedDecisionKind::Allow, ResponseQueueOutcome::ApproveQueued, false, None,
+                LogType::AccessAllowed, false),
+            (ResolvedDecisionKind::NeedApproval, ResponseQueueOutcome::DenyQueued, false, None,
+                LogType::AccessDenied, true),
+            (ResolvedDecisionKind::Deny, ResponseQueueOutcome::DenyQueued, false, None,
+                LogType::AccessDenied, true),
+            (ResolvedDecisionKind::NoRuleMatched, ResponseQueueOutcome::DenyQueued, false, None,
+                LogType::AccessDenied, true),
+            (ResolvedDecisionKind::Approved, ResponseQueueOutcome::ApproveQueued, false, None,
+                LogType::AccessAllowed, false),
+            (ResolvedDecisionKind::Approved, ResponseQueueOutcome::DenyQueued, true, None,
+                LogType::MpaEpochRejected, false),
+            (ResolvedDecisionKind::Allow, ResponseQueueOutcome::ApproveFailed, false,
+                Some(QueueAdmission::Queued), LogType::ResponseError, false),
+            (ResolvedDecisionKind::Deny, ResponseQueueOutcome::DenyFailed, false,
+                Some(QueueAdmission::Failed), LogType::ResponseError, false),
+            (ResolvedDecisionKind::Approved, ResponseQueueOutcome::DenyFailed, true,
+                Some(QueueAdmission::Failed), LogType::ResponseError, false),
+        ] {
+            let response = ResolvedResponse {
+                policy_decision: decision, approval_ticket_id: None, primary,
+                mpa_epoch_rejected: rejected, fallback_deny: fallback,
+                cache: CacheQueueOutcome::NotRequested,
+            };
+            let (pending, effect, kind) = prepare_resolved_audit(&req, &response, policy.clone());
+            assert_eq!(kind, expected);
+            assert_eq!(effect, decision.effect());
+            assert_eq!(pending.policy_epoch, 37);
+            assert_eq!(pending.timestamp, at);
+            assert_eq!(should_notify_resolved_deny(false, &response, true), notify);
+            assert!(!should_notify_resolved_deny(true, &response, true));
+            assert!(!should_notify_resolved_deny(false, &response, false));
+        }
     }
 }

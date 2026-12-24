@@ -56,7 +56,7 @@ pub struct ConfirmedDenyEvent<'a> {
     pub rule_id: Option<&'a str>,
     pub policy_epoch: u32,
     pub target: &'a str,
-    /// RFC3339 timestamp from the persisted audit record.
+    /// RFC3339 decision timestamp of the admitted audit record.
     pub timestamp: &'a str,
 }
 
@@ -68,7 +68,7 @@ pub enum DenySubmitError {
 }
 
 /// Route eligibility: a policy's hypothetical DENY in AUDIT mode is not
-/// a real access denial. Caller also checks the final PolicyDecision.
+/// a real access denial. The Resolved caller also checks response and audit queue admission.
 pub fn should_notify(is_audit_request: bool, final_access_denied: bool) -> bool {
     !is_audit_request && final_access_denied
 }

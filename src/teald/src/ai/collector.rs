@@ -145,6 +145,11 @@ pub const NOT_MANAGED_TICKET_ID: &str = "T-000000000";
 
 /// 監査ログエントリが AI 分析の対象かどうかを客観的に判定
 pub fn is_target_for_ai(log: &AuditLogEntry) -> bool {
+    use crate::evidence::schema::LogType;
+    if matches!(log.log_type, LogType::ResponseError | LogType::MpaEpochRejected) {
+        return false;
+    }
+
     // 管理操作はAI分析対象外
     if matches!(
         log.syscall_context.action.as_str(),
@@ -271,6 +276,7 @@ mod tests {
                     matched_file: "".to_string(),
                     mpa_level_required: 0,
                     decision: effect,
+                    response: None,
                     issued_ticket: ticket_id.map(|id| IssuedTicketInfo {
                         ticket_id: id.to_string(),
                         ttl_sec: 0,

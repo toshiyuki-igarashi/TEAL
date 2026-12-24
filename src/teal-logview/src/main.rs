@@ -225,6 +225,8 @@ fn extract_log_type(entry: &AuditLogEntry) -> &'static str {
         LogType::TicketExpired => "TICKET_EXPIRED",
         LogType::NotManaged => "NOT_MANAGED",
         LogType::EpochMismatch => "EPOCH_MISMATCH",
+        LogType::ResponseError => "RESPONSE_ERROR",
+        LogType::MpaEpochRejected => "MPA_EPOCH_REJECTED",
     }
 }
 
@@ -248,6 +250,11 @@ fn ticket_metadata_missing(entry: &AuditLogEntry) -> bool {
 }
 
 fn extract_result(entry: &AuditLogEntry) -> String {
+    match entry.log_type {
+        LogType::ResponseError => return "RESPONSE ERROR".to_string(),
+        LogType::MpaEpochRejected => return "MPA EPOCH REJECTED".to_string(),
+        _ => {}
+    }
     match &entry.auth_info {
         // Fast Path の場合: チケットを使用して実行された＝自動的に許可(キャッシュヒット)
         AuthInfo::FastPath { .. } if ticket_metadata_missing(entry) => {
@@ -273,6 +280,11 @@ fn extract_ticket_id(entry: &AuditLogEntry) -> String {
         AuthInfo::SlowPath { policy_eval, .. } => {
             if let Some(issued) = &policy_eval.issued_ticket {
                 issued.ticket_id.clone()
+            } else if let Some(id) = policy_eval.response.as_ref()
+                .and_then(|response| response.approval_ticket_id.as_ref())
+            {
+                // MPA correlation only; do not add an unissued cache to the index.
+                id.clone()
             } else {
                 "-".to_string()
             }
@@ -692,7 +704,9 @@ fn collect_profile_events(
 
         // Evidence without concrete issuance context cannot generate a policy
         // rule, including anti-storm rules.
-        if ticket_metadata_missing(&entry) {
+        if ticket_metadata_missing(&entry)
+            || matches!(entry.log_type, LogType::ResponseError | LogType::MpaEpochRejected)
+        {
             continue;
         }
 
@@ -1881,5 +1895,68 @@ mod c5b5c_pathless_connect_view_tests {
             let entry = process_log_line(&json.to_string(), &mut index).unwrap();
             assert_eq!(resolve_view_target_path(&entry, &index).0, "UNKNOWN (Expired or Lost)");
         }
+    }
+}
+
+#[cfg(test)]
+mod c5c3_response_logview_tests {
+    use super::*;
+
+    fn entry_json(kind: &str) -> serde_json::Value {
+        let mpa_rejected = kind == "MPA_EPOCH_REJECTED";
+        serde_json::json!({
+            "ver":"1.5", "id":"response-test", "type":kind,
+            "ts":"2026-12-24T00:00:00Z", "host":"test", "epoch":37,
+            "transaction_id":42,
+            "syscall_context":{
+                "uid":1001,"user":"test","pid":100,"action":"READ",
+                "subject":{"path":"/usr/bin/cat","hash":"HASH_NOT_CALCULATED"},
+                "object":{"kind":"unknown","path":"/opt/teal-test/dummy","inode":123,"device_id":10}
+            },
+            "policy_eval":{
+                "rule_id":"","matched_file":"unknown","mpa_level_required":0,"decision":"allow",
+                "response":{
+                    "policy_decision": if mpa_rejected { "approved" } else { "allow" },
+                    "approval_ticket_id": if mpa_rejected { Some("T-000000042") } else { None },
+                    "primary": if mpa_rejected { "deny_queued" } else { "approve_failed" },
+                    "mpa_epoch_rejected":mpa_rejected,"cache":"not_queued"
+                }
+            },
+            "mpa_proof":teald::types::MpaState::default()
+        })
+    }
+
+    #[test]
+    fn c5c3_response_errors_are_not_displayed_as_policy_allow_or_deny() {
+        let mut index = TicketIndex::new();
+        for (kind, result, id) in [
+            ("RESPONSE_ERROR", "RESPONSE ERROR", "-"),
+            ("MPA_EPOCH_REJECTED", "MPA EPOCH REJECTED", "T-000000042"),
+        ] {
+            let entry = process_log_line(&entry_json(kind).to_string(), &mut index).unwrap();
+            assert_eq!(extract_log_type(&entry), kind);
+            assert_eq!(extract_result(&entry), result);
+            assert_eq!(extract_ticket_id(&entry), id);
+            assert_eq!(resolve_target_path(&entry, &index).0, "/opt/teal-test/dummy");
+        }
+        assert!(index.is_empty());
+
+        // Legacy policy evidence remains readable with its original display.
+        let mut old = entry_json("ACCESS_ALLOWED");
+        old["policy_eval"].as_object_mut().unwrap().remove("response");
+        let entry = process_log_line(&old.to_string(), &mut index).unwrap();
+        assert_eq!(extract_result(&entry), "ALLOW");
+    }
+
+    #[test]
+    fn c5c3_response_anomalies_never_generate_profile_rules() {
+        let path = std::env::temp_dir().join(format!("teal-c5c3-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("{}\n{}\n",
+            entry_json("RESPONSE_ERROR"), entry_json("MPA_EPOCH_REJECTED"))).unwrap();
+        let allow = collect_profile_events(&path, None, ProfileTarget::AllowDraft, false, None);
+        let storm = collect_profile_events(&path, None, ProfileTarget::AntiStorm, false, None);
+        std::fs::remove_file(path).unwrap();
+        assert!(allow.unwrap().is_empty());
+        assert!(storm.unwrap().is_empty());
     }
 }

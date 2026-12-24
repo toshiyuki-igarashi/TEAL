@@ -22,7 +22,8 @@ use crate::types::{next_audit_ticket_id, to_kernel_dev};
 use crate::types::{ApprovedTicket, TICKET_AUDIT_RECORDS};
 use crate::types::{
     EntityId, InternalEvent, PolicyDecision, PolicyResult, Request, ResolvedAuditPolicy,
-    TicketAuditMetadata, TicketPayload,
+    TicketAuditMetadata, TicketPayload, CacheQueueOutcome, QueueAdmission,
+    ResolvedDecisionKind, ResolvedResponse, ResponseQueueOutcome,
 };
 
 use teal_policy_engine::eval::evaluate;
@@ -88,37 +89,15 @@ pub async fn decision_worker_loop(
             continue;
         };
 
-        // reply_to_kernel で take() されて消失する前に、チケットIDを退避しておく
-        let proposed_ticket_id = policy_result.ticket.as_ref().map(|t| t.ticket_id.clone());
-
-        // 4. Respond to the request and optionally enqueue TICKET_ADD.
-        // Cache-disabled operations must not be logged as issuing a ticket.
-        let ticket_queued = match reply_to_kernel(&nl_tx, &req, &mut policy_result).await {
-            Ok(queued) => queued,
-            Err(e) => {
-                eprintln!(
-                    "{}[ERROR] Failed to reply to kernel for REQ {}: {}",
-                    ktime_prefix(),
-                    req.id,
-                    e
-                );
-                // reply_to_kernel returns Err only before a successful
-                // decision enqueue, never for an optional cache failure.
-                let _ = nl_tx.send_deny(req.id).await;
-                false
-            }
-        };
-        let issued_ticket_id = if ticket_queued {
-            proposed_ticket_id
-        } else {
-            None
-        };
+        // Capture the evaluated decision before response handling can mutate it.
+        let (response, issued_ticket_id) =
+            respond_and_capture_outcome(&nl_tx, &req, &mut policy_result).await;
 
         // 5. ログ記録を Audit Worker へ委譲
         let event = InternalEvent::Resolved {
             req_line,
             parsed_req: req,
-            decision: policy_result.decision.clone(),
+            response,
             audit_policy,
             ticket_id: issued_ticket_id,
         };
@@ -560,6 +539,62 @@ async fn queue_ticket_after_approve(
             false
         }
     }
+}
+
+/// Capture queue admission independently of policy evaluation. Do not change
+/// the authorization flow or treat successful queueing as a kernel ACK.
+async fn respond_and_capture_outcome(
+    nl_tx: &NlWriter,
+    req: &Request,
+    policy_result: &mut PolicyResult,
+) -> (ResolvedResponse, Option<String>) {
+    let policy_decision = ResolvedDecisionKind::from(&policy_result.decision);
+    let approval_ticket_id = match &policy_result.decision {
+        PolicyDecision::Approved(approved) => Some(approved.ticket_id.clone()),
+        _ => None,
+    };
+    let proposed_ticket_id = policy_result.ticket.as_ref().map(|t| t.ticket_id.clone());
+    let result = reply_to_kernel(nl_tx, req, policy_result).await;
+    let final_decision = ResolvedDecisionKind::from(&policy_result.decision);
+    let primary = ResponseQueueOutcome::from_admission(
+        final_decision.is_policy_denial(), result.is_ok(),
+    );
+    let mpa_epoch_rejected = policy_decision == ResolvedDecisionKind::Approved
+        && final_decision == ResolvedDecisionKind::Deny;
+
+    let (ticket_queued, fallback_deny) = match result {
+        Ok(queued) => (queued, None),
+        Err(e) => {
+            eprintln!("{}[ERROR] Failed to queue reply for REQ {}: {}",
+                ktime_prefix(), req.id, e);
+            // Preserve the existing best-effort fallback, but record failure.
+            let fallback = match nl_tx.send_deny(req.id).await {
+                Ok(()) => QueueAdmission::Queued,
+                Err(e) => {
+                    eprintln!("{}[ERROR] Failed to queue fallback DENY for REQ {}: {}",
+                        ktime_prefix(), req.id, e);
+                    QueueAdmission::Failed
+                }
+            };
+            (false, Some(fallback))
+        }
+    };
+    let cache = if ticket_queued {
+        CacheQueueOutcome::Queued
+    } else if proposed_ticket_id.is_some() {
+        CacheQueueOutcome::NotQueued
+    } else {
+        CacheQueueOutcome::NotRequested
+    };
+    let response = ResolvedResponse {
+        policy_decision,
+        approval_ticket_id,
+        primary,
+        mpa_epoch_rejected,
+        fallback_deny,
+        cache,
+    };
+    (response, if ticket_queued { proposed_ticket_id } else { None })
 }
 
 // --- カーネルへの応答 ---
@@ -1351,7 +1386,7 @@ mod c5e_boundary_tests {
     }
 
     #[test]
-    fn c5c1_resolved_mpa_and_notification_classification_unchanged() {
+    fn c5c1_resolved_mpa_and_notification_classification() {
         use crate::evidence::schema::LogType;
         use super::super::audit::c5c1_prepare_resolved_audit;
 
@@ -1376,10 +1411,13 @@ mod c5e_boundary_tests {
             epoch: 37,
             ..ApprovedTicket::default()
         }));
-        // Preserve existing suppression for approved file operations.
-        assert!(c5c1_prepare_resolved_audit(
+        // C5c3 records actual approved operations separately from ticket issuance.
+        let (_, effect, kind, notify) = c5c1_prepare_resolved_audit(
             &req, approved.clone(), audit_policy.clone(), Some("T-000000001"),
-        ).is_none());
+        ).unwrap();
+        assert_eq!(effect, Effect::Allow);
+        assert_eq!(kind, LogType::AccessAllowed);
+        assert!(!notify);
         req.raw_action = "CONNECT".into();
         let mut connect_rule = r;
         connect_rule.action_match = ActionMatcher::OneOf(HashSet::from([Action::NetConnect]));
@@ -1676,6 +1714,121 @@ mod c2b_reply_cache_tests {
         assert!(matches!(rx.try_recv().unwrap(),
             NetlinkSendRequest::Approve(id, epoch) if id == req.id && epoch == EPOCH));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn c5c3_response_captures_approve_and_optional_cache() {
+        let req = request();
+        for transition in [false, true] {
+            let mut result = build_not_managed_result(&req, EPOCH);
+            let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
+            let _transition = if transition {
+                Some(writer.begin_ticket_transition().unwrap())
+            } else { None };
+            let (response, ticket_id) = respond_and_capture_outcome(&writer, &req, &mut result).await;
+            assert_eq!(response.policy_decision, ResolvedDecisionKind::NotManaged);
+            assert_eq!(response.primary, ResponseQueueOutcome::ApproveQueued);
+            assert!(response.fallback_deny.is_none());
+            assert!(!response.mpa_epoch_rejected);
+            assert!(matches!(rx.try_recv().unwrap(),
+                NetlinkSendRequest::Approve(id, epoch) if id == req.id && epoch == EPOCH));
+            if transition {
+                assert_eq!(response.cache, CacheQueueOutcome::NotQueued);
+                assert!(ticket_id.is_none());
+            } else {
+                assert_eq!(response.cache, CacheQueueOutcome::Queued);
+                assert_eq!(ticket_id.as_deref(), Some("T-000000000"));
+                assert!(matches!(rx.try_recv().unwrap(),
+                    NetlinkSendRequest::TicketAdd(t) if t.ticket_id == "T-000000000"));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c3_response_records_mpa_approval_even_without_cache() {
+        let req = request();
+        for with_cache in [false, true] {
+            let id = crate::types::next_audit_ticket_id();
+            let mut result = mpa_result(&req, &id);
+            if !with_cache {
+                result.ticket = None;
+            }
+            let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
+            let (response, ticket_id) = respond_and_capture_outcome(&writer, &req, &mut result).await;
+            assert_eq!(response.policy_decision, ResolvedDecisionKind::Approved);
+            assert_eq!(response.approval_ticket_id.as_deref(), Some(id.as_str()));
+            assert_eq!(response.primary, ResponseQueueOutcome::ApproveQueued);
+            assert!(response.fallback_deny.is_none());
+            assert!(!response.mpa_epoch_rejected);
+            assert!(matches!(rx.try_recv().unwrap(),
+                NetlinkSendRequest::Approve(i, epoch) if i == req.id && epoch == EPOCH));
+            if with_cache {
+                assert_eq!(response.cache, CacheQueueOutcome::Queued);
+                assert_eq!(ticket_id.as_deref(), Some(id.as_str()));
+                assert!(matches!(rx.try_recv().unwrap(),
+                    NetlinkSendRequest::TicketAdd(t) if t.ticket_id == id && t.epoch == EPOCH));
+                TICKET_AUDIT_RECORDS.remove(&crate::types::ticket_audit_key(EPOCH, &id));
+            } else {
+                assert_eq!(response.cache, CacheQueueOutcome::NotRequested);
+                assert!(ticket_id.is_none());
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c3_response_retains_original_mpa_grant_on_epoch_rejection() {
+        let req = request();
+        let id = "T-999999981";
+        let mut result = mpa_result(&req, id);
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH + 1);
+        let (response, ticket_id) = respond_and_capture_outcome(&writer, &req, &mut result).await;
+        assert_eq!(response.policy_decision, ResolvedDecisionKind::Approved);
+        assert_eq!(response.approval_ticket_id.as_deref(), Some(id));
+        assert_eq!(response.primary, ResponseQueueOutcome::DenyQueued);
+        assert!(response.mpa_epoch_rejected);
+        assert!(!response.is_policy_denial_queued());
+        assert!(response.fallback_deny.is_none());
+        assert_eq!(response.cache, CacheQueueOutcome::NotQueued);
+        assert!(ticket_id.is_none());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == req.id));
+        assert!(rx.try_recv().is_err());
+        assert!(!crate::types::ticket_audit_metadata_contains_id(id));
+    }
+
+    #[tokio::test]
+    async fn c5c3_response_records_primary_and_fallback_queue_failures() {
+        let req = request();
+        for decision in [PolicyDecision::Allow, PolicyDecision::Deny] {
+            let mut result = PolicyResult {
+                decision: decision.clone(), rule_id: None, ticket: None, current_epoch: EPOCH,
+            };
+            let original = ResolvedDecisionKind::from(&decision);
+            let (writer, rx) = ticket_transition_test_writer(EPOCH);
+            drop(rx);
+            let (response, ticket_id) = respond_and_capture_outcome(&writer, &req, &mut result).await;
+            assert_eq!(response.policy_decision, original);
+            assert_eq!(response.primary, ResponseQueueOutcome::from_admission(original.is_policy_denial(), false));
+            assert_eq!(response.fallback_deny, Some(QueueAdmission::Failed));
+            assert_eq!(response.cache, CacheQueueOutcome::NotRequested);
+            assert!(!response.is_policy_denial_queued());
+            assert!(ticket_id.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c3_ordinary_policy_deny_reports_deny_queue_admission() {
+        let req = request();
+        let (writer, mut rx) = ticket_transition_test_writer(EPOCH);
+        let mut result = build_no_match_result(EPOCH);
+        let (response, ticket_id) = respond_and_capture_outcome(&writer, &req, &mut result).await;
+        assert_eq!(response.policy_decision, ResolvedDecisionKind::NoRuleMatched);
+        assert_eq!(response.primary, ResponseQueueOutcome::DenyQueued);
+        assert!(response.is_policy_denial_queued());
+        assert!(ticket_id.is_none());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == req.id));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

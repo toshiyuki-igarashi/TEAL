@@ -40,7 +40,7 @@ use crate::ai::AiRuntime;
 use crate::types::{to_kernel_dev, EntityId};
 use crate::types::{
     ApprovedTicket, KernelEventLog, MgmtCtlKind, MgmtPendingCtl, PendingEntry, PreApprovalDraft,
-    Request, TicketAuditMetadata,
+    Request, TicketAuditMetadata, ResolvedResponse,
 };
 
 // グローバルなシングルトンインスタンス
@@ -358,6 +358,36 @@ impl EvidenceManager {
         self.send_entry(entry).await;
     }
 
+    /// C5c3: report queue admission to the caller; this is not disk persistence.
+    pub(crate) async fn log_resolved_slow_path_static(
+        log_type: LogType,
+        decision: Effect,
+        ticket_id: Option<&str>,
+        pending: &PendingEntry,
+        response: ResolvedResponse,
+    ) -> anyhow::Result<()> {
+        Self::instance().enqueue_resolved_slow_path(
+            log_type, decision, ticket_id, pending, response,
+        ).await
+    }
+
+    async fn enqueue_resolved_slow_path(
+        &self,
+        log_type: LogType,
+        decision: Effect,
+        ticket_id: Option<&str>,
+        pending: &PendingEntry,
+        response: ResolvedResponse,
+    ) -> anyhow::Result<()> {
+        let mut entry = Self::slow_path_entry(
+            log_type, decision, ticket_id.is_some(), ticket_id.unwrap_or("0"), pending,
+        );
+        if let AuthInfo::SlowPath { policy_eval, .. } = &mut entry.auth_info {
+            policy_eval.response = Some(response);
+        }
+        self.send_entry_checked(entry).await
+    }
+
     /// Build a Slow Path audit entry without requiring a live evidence queue.
     fn slow_path_entry(
         log_type: LogType,
@@ -387,7 +417,8 @@ impl EvidenceManager {
         // queueing. Interactive approval/denial keeps its existing log-time
         // semantics; PendingEntry.timestamp there is entry creation time.
         let ts = match &log_type {
-            LogType::AccessAllowed | LogType::AccessDenied => pending.timestamp,
+            LogType::AccessAllowed | LogType::AccessDenied
+            | LogType::ResponseError | LogType::MpaEpochRejected => pending.timestamp,
             _ => Utc::now(),
         };
         AuditLogEntry {
@@ -436,6 +467,7 @@ impl EvidenceManager {
                     matched_file: "unknown".to_string(),
                     mpa_level_required: pending.mpa_state.threshold,
                     decision,
+                    response: None,
                     issued_ticket: if is_cache {
                         Some(IssuedTicketInfo {
                             ticket_id: ticket_id.to_string(),
@@ -521,6 +553,7 @@ impl EvidenceManager {
                     matched_file: "unknown".to_string(),
                     mpa_level_required: draft.mpa_state.threshold,
                     decision,
+                    response: None,
                     issued_ticket: Some(IssuedTicketInfo {
                         ticket_id: ticket.ticket_id.clone(),
                         ttl_sec: ticket.ttl_sec,
@@ -580,6 +613,7 @@ impl EvidenceManager {
                     matched_file: "unknown".to_string(),
                     mpa_level_required: draft.mpa_state.threshold,
                     decision: Effect::Deny,
+                    response: None,
                     issued_ticket: None,
                 },
                 mpa_proof: draft.mpa_state.clone(),
@@ -671,6 +705,7 @@ impl EvidenceManager {
                     matched_file: "management.json".to_string(),
                     mpa_level_required: pending_ctl.mpa_state.threshold,
                     decision,
+                    response: None,
                     issued_ticket: None,
                 },
                 mpa_proof: pending_ctl.mpa_state.clone(),
@@ -1382,5 +1417,57 @@ mod c4d4_ticket_info_evidence_tests {
         assert!(manager.send_entry_checked(entry()).await.is_err());
         manager.tx.lock().unwrap().take();
         assert!(manager.send_entry_checked(entry()).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod c5c3_resolved_evidence_tests {
+    use super::*;
+    use crate::netlink::TealReq;
+    use crate::types::{CacheQueueOutcome, QueueAdmission, ResolvedAuditPolicy,
+        ResolvedDecisionKind, ResponseQueueOutcome};
+
+    #[tokio::test]
+    async fn c5c3_evidence_preserves_response_and_reports_admission_failure() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let manager = EvidenceManager {
+            tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None),
+        };
+        let at = chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap();
+        let req = Request::from_teal_req(TealReq {
+            trans_id: 42, uid: 1001, action: "READ".into(), ..Default::default()
+        }, false);
+        let policy = ResolvedAuditPolicy::capture(37, None, at);
+        let pending = PendingEntry::from_resolved_audit(&req, policy, Effect::Allow);
+        let response = ResolvedResponse {
+            policy_decision: ResolvedDecisionKind::Allow, approval_ticket_id: None,
+            primary: ResponseQueueOutcome::ApproveFailed, mpa_epoch_rejected: false,
+            fallback_deny: Some(QueueAdmission::Failed), cache: CacheQueueOutcome::NotQueued,
+        };
+        manager.enqueue_resolved_slow_path(LogType::ResponseError, Effect::Allow,
+            None, &pending, response.clone()).await.unwrap();
+        let entry = rx.recv().await.unwrap();
+        assert_eq!(entry.ts, at);
+        assert_eq!(entry.epoch, 37);
+        assert_eq!(entry.transaction_id, Some(42));
+        assert!(collect_ai_event(&entry).is_none());
+        let mut json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["type"], "RESPONSE_ERROR");
+        assert_eq!(json["policy_eval"]["decision"], "allow");
+        assert_eq!(json["policy_eval"]["response"]["primary"], "approve_failed");
+        assert_eq!(json["policy_eval"]["response"]["fallback_deny"], "failed");
+        assert!(json["policy_eval"].get("issued_ticket").is_none());
+        let restored: AuditLogEntry = serde_json::from_value(json.clone()).unwrap();
+        let AuthInfo::SlowPath { policy_eval, .. } = restored.auth_info else { panic!("expected Slow Path") };
+        assert_eq!(policy_eval.response, Some(response.clone()));
+        // Old logs have no response field, and must remain readable.
+        json["policy_eval"].as_object_mut().unwrap().remove("response");
+        json["type"] = serde_json::json!("ACCESS_ALLOWED");
+        let legacy: AuditLogEntry = serde_json::from_value(json).unwrap();
+        let AuthInfo::SlowPath { policy_eval, .. } = legacy.auth_info else { panic!("expected Slow Path") };
+        assert!(policy_eval.response.is_none());
+        drop(rx);
+        assert!(manager.enqueue_resolved_slow_path(LogType::ResponseError, Effect::Allow,
+            None, &pending, response).await.is_err());
     }
 }
