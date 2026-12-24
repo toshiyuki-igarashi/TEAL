@@ -33,6 +33,8 @@ use teal_policy_engine::util::ktime_prefix;
 
 pub mod rx;
 pub mod tx;
+pub mod session;
+pub type ManagedNetlinkSession = session::NetlinkSession<NlSocketHandle, NlSocketHandle>;
 pub type NetlinkTxWorker = tx::TxWorker<NlSocketHandle>;
 pub type NetlinkRxWorker = rx::RxWorker<NlSocketHandle>;
 
@@ -1101,11 +1103,11 @@ pub async fn init_socket_tracked() -> Result<(
     NlWriter,
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
-    NetlinkRxWorker,
-    NetlinkTxWorker,
+    ManagedNetlinkSession,
 )> {
     let (writer, decision, audit, rx, tx) = init_socket_inner(true, true).await?;
-    Ok((writer, decision, audit, rx.expect("tracked RX"), tx.expect("tracked TX")))
+    let session = session::NetlinkSession::new(rx.expect("tracked RX"), tx.expect("tracked TX"));
+    Ok((writer, decision, audit, session))
 }
 
 async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool) -> Result<(
