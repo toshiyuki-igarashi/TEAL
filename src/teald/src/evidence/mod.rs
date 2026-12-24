@@ -1471,3 +1471,150 @@ mod c5c3_resolved_evidence_tests {
             None, &pending, response).await.is_err());
     }
 }
+
+#[cfg(test)]
+mod c5c4_mpa_requirement_tests {
+    use super::*;
+    use crate::netlink::TealReq;
+    use crate::types::{
+        CacheQueueOutcome, ResolvedAuditPolicy, ResolvedDecisionKind, ResponseQueueOutcome,
+    };
+    use std::collections::HashSet;
+    use teal_policy_engine::ir::{
+        ActionMatcher, AuditCfg, CompiledPreApproval, CompiledRule, MpaMatcher,
+        SubjectMatcher, TicketProfile,
+    };
+    use teal_policy_engine::types::{AuditLevel, RuleType};
+
+    fn mpa_rule() -> CompiledRule {
+        CompiledRule {
+            id: "same-id".into(),
+            source_file: None,
+            description: None,
+            rule_type: RuleType::Standard,
+            effect: Effect::NeedApproval,
+            max_uses: 100,
+            subject: SubjectMatcher {
+                uid: Some(1001),
+                required_roles: HashSet::new(),
+                origin_program: None,
+                origin_script: None,
+                origin_applet: None,
+                login_context: None,
+            },
+            time_constraints: Vec::new(),
+            object: None,
+            action_match: ActionMatcher::Any,
+            mpa: Some(MpaMatcher {
+                threshold: 1,
+                approver_roles: HashSet::from(["security_officer".into()]),
+            }),
+            audit: AuditCfg::default(),
+            pre_approval: CompiledPreApproval { enabled: true, ttl_sec: 120 },
+            audit_level: AuditLevel::Standard,
+            out_reason: String::new(),
+            ticket_profile: TicketProfile::default(),
+        }
+    }
+
+    fn request(is_audit: bool) -> Request {
+        Request::from_teal_req(TealReq {
+            trans_id: 42,
+            uid: 1001,
+            action: "READ".into(),
+            target: "/opt/teal-test/dummy".into(),
+            ..Default::default()
+        }, is_audit)
+    }
+
+    fn check_requirements(entry: &AuditLogEntry, threshold: u32, roles: HashSet<String>) {
+        let json = serde_json::to_value(entry).unwrap();
+        assert_eq!(json["policy_eval"]["mpa_level_required"], threshold);
+        assert_eq!(json["mpa_proof"]["threshold"], threshold);
+        let recorded: HashSet<String> =
+            serde_json::from_value(json["mpa_proof"]["required_roles"].clone()).unwrap();
+        assert_eq!(recorded, roles);
+        assert_eq!(json["mpa_proof"]["approvals"], serde_json::json!({}));
+        assert!(json["mpa_proof"]["aggregated_signature"].is_null());
+        let restored: AuditLogEntry = serde_json::from_value(json).unwrap();
+        let AuthInfo::SlowPath { policy_eval, mpa_proof } = restored.auth_info
+            else { panic!("expected Slow Path") };
+        assert_eq!(policy_eval.mpa_level_required, threshold);
+        assert_eq!(mpa_proof.threshold, threshold);
+        assert_eq!(mpa_proof.required_roles, roles);
+    }
+
+    #[tokio::test]
+    async fn c5c4_mpa_resolved_json_preserves_old_requirements_and_grant_reference() {
+        let at = chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap();
+        let mut rule = mpa_rule();
+        let original = ResolvedAuditPolicy::capture(20, Some(&rule), at);
+        // Replace the same ID with a different threshold and roles, then
+        // remove the MPA requirements entirely as in the live C5c4 test.
+        rule.mpa = Some(MpaMatcher {
+            threshold: 2,
+            approver_roles: HashSet::from(["replacement".into()]),
+        });
+        let changed = ResolvedAuditPolicy::capture(21, Some(&rule), at);
+        rule.effect = Effect::Allow;
+        rule.mpa = None;
+        let removed = ResolvedAuditPolicy::capture(22, Some(&rule), at);
+        drop(rule);
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let manager = EvidenceManager {
+            tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None),
+        };
+        for (policy, epoch, kind, primary, log, threshold, roles, grant) in [
+            (original.clone(), 20, ResolvedDecisionKind::NeedApproval, ResponseQueueOutcome::DenyQueued,
+             LogType::AccessDenied, 1, HashSet::from(["security_officer".into()]), None),
+            (original, 20, ResolvedDecisionKind::Approved, ResponseQueueOutcome::ApproveQueued,
+             LogType::AccessAllowed, 1, HashSet::from(["security_officer".into()]), Some("T-000000001")),
+            (changed, 21, ResolvedDecisionKind::NeedApproval, ResponseQueueOutcome::DenyQueued,
+             LogType::AccessDenied, 2, HashSet::from(["replacement".into()]), None),
+            (removed, 22, ResolvedDecisionKind::Allow, ResponseQueueOutcome::ApproveQueued,
+             LogType::AccessAllowed, 0, HashSet::new(), None),
+        ] {
+            let effect = kind.effect();
+            let pending = PendingEntry::from_resolved_audit(&request(false), policy, effect);
+            let response = ResolvedResponse {
+                policy_decision: kind,
+                approval_ticket_id: grant.map(str::to_owned),
+                primary,
+                mpa_epoch_rejected: false,
+                fallback_deny: None,
+                cache: CacheQueueOutcome::NotRequested,
+            };
+            manager.enqueue_resolved_slow_path(log, effect, None, &pending, response.clone())
+                .await.unwrap();
+            let entry = rx.recv().await.unwrap();
+            assert_eq!(entry.epoch, epoch);
+            assert_eq!(entry.ts, at);
+            assert_eq!(entry.transaction_id, Some(42));
+            check_requirements(&entry, threshold, roles);
+            let AuthInfo::SlowPath { policy_eval, .. } = entry.auth_info
+                else { panic!("expected Slow Path") };
+            assert_eq!(policy_eval.response, Some(response));
+            assert!(policy_eval.issued_ticket.is_none());
+        }
+    }
+
+    #[test]
+    fn c5c4_mpa_audit_mode_and_unmatched_requirements() {
+        let at = chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap();
+        let rule = mpa_rule();
+        let original = ResolvedAuditPolicy::capture(20, Some(&rule), at);
+        drop(rule);
+        let unmatched = ResolvedAuditPolicy::capture(22, None, at);
+        for (policy, effect, threshold, roles) in [
+            (original, Effect::NeedApproval, 1, HashSet::from(["security_officer".into()])),
+            (unmatched, Effect::Deny, 0, HashSet::new()),
+        ] {
+            let pending = PendingEntry::from_resolved_audit(&request(true), policy, effect);
+            let entry = EvidenceManager::slow_path_entry(
+                LogType::AccessAllowed, effect, false, "0", &pending,
+            );
+            check_requirements(&entry, threshold, roles);
+        }
+    }
+}

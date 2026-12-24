@@ -1222,6 +1222,9 @@ struct ResolvedAuditRule {
     id: String,
     ttl_seconds: u64,
     max_uses: u32,
+    // Requirements of the evaluated rule, not proof of a granted approval.
+    mpa_threshold: u32,
+    mpa_required_roles: HashSet<String>,
 }
 
 impl ResolvedAuditPolicy {
@@ -1244,6 +1247,8 @@ impl ResolvedAuditPolicy {
                 id: r.id.clone(),
                 ttl_seconds: r.pre_approval.ttl_sec,
                 max_uses: r.max_uses,
+                mpa_threshold: r.threshold(),
+                mpa_required_roles: r.approver_roles(),
             }),
         }
     }
@@ -1351,6 +1356,11 @@ impl PendingEntry {
             entry.rule_id = Some(r.id);
             entry.ttl_seconds = r.ttl_seconds;
             entry.max_uses = r.max_uses;
+            // Preserve original policy requirements. Never fabricate approvals
+            // or signatures: an approved grant is referenced by its ticket ID
+            // in ResolvedResponse and its issuance evidence is separate.
+            entry.mpa_state.threshold = r.mpa_threshold;
+            entry.mpa_state.required_roles = r.mpa_required_roles;
         }
 
         // Effect に応じて理由を詰める
