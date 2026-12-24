@@ -1225,6 +1225,13 @@ struct ResolvedAuditRule {
 }
 
 impl ResolvedAuditPolicy {
+    /// Lab-only read-only view of the original captured fields.
+    #[cfg(feature = "c5c4-test-hold")]
+    pub(crate) fn c5c4_test_fields(&self) -> Option<(u32, &DateTime<Utc>, &str, u64, u32)> {
+        let rule = self.rule.as_ref()?;
+        Some((self.epoch, &self.decided_at, &rule.id, rule.ttl_seconds, rule.max_uses))
+    }
+
     pub(crate) fn capture(
         epoch: u32,
         rule: Option<&CompiledRule>,

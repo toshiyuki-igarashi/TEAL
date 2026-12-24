@@ -176,6 +176,10 @@ pub async fn handle_internal_event(event: InternalEvent) {
             audit_policy,
             ticket_id,
         } => {
+            #[cfg(feature = "c5c4-test-hold")]
+            super::c5c4_test_hook::hold_before_evidence(
+                &parsed_req, &response, &audit_policy, ticket_id.as_deref(),
+            ).await;
             process_resolved_event(parsed_req, response, audit_policy, ticket_id).await;
         }
         InternalEvent::MpaApproved { draft, ticket } => {
@@ -708,7 +712,10 @@ async fn process_resolved_event(
     // The ordinary policy DENY notification refers to an admitted audit record.
     // Neither queue admission proves kernel execution or disk persistence.
     // Do not label epoch rejection or a response failure as a policy DENY.
-    if should_notify_resolved_deny(req.is_audit, &response, audit_enqueued) {
+    let notify = should_notify_resolved_deny(req.is_audit, &response, audit_enqueued);
+    #[cfg(feature = "c5c4-test-hold")]
+    super::c5c4_test_hook::audit_observed(&pending, audit_enqueued, notify);
+    if notify {
         let timestamp = pending.timestamp.to_rfc3339();
         let event = crate::notification::deny_event::ConfirmedDenyEvent {
             audit_id: &pending.audit_id,
@@ -724,7 +731,10 @@ async fn process_resolved_event(
         };
         // Phase 2 step 2: Bcc resolution via roles.json is not wired yet.
         // A valid empty Bcc still delivers to mailer.json's mandatory To.
-        if let Err(err) = crate::notification::deny_event::submit(event, &[]) {
+        let submission = crate::notification::deny_event::submit(event, &[]);
+        #[cfg(feature = "c5c4-test-hold")]
+        super::c5c4_test_hook::notification_observed(&pending, submission.is_ok());
+        if let Err(err) = submission {
             // QueueFull is already counted by notification::queue. Avoid an
             // unbounded eprintln() storm during a mass DENY incident.
             if !matches!(

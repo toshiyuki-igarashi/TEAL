@@ -39,6 +39,8 @@ teal-notify-protocol = { path = "../teal-notify-protocol" }
 c3f-test-hold = []
 # Lab-only deterministic C4e delayed-CONSUMED integration test.
 c4e-test-hold = []
+# Lab-only deterministic C5c4 delayed-Resolved integration test.
+c5c4-test-hold = []
 ai-worker-smoke = []
 ai-notify-smoke = []
 [[bin]]

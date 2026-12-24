@@ -10,4 +10,6 @@ pub mod audit;
 mod c3f_test_hook;
 #[cfg(feature = "c4e-test-hold")]
 mod c4e_test_hook;
+#[cfg(feature = "c5c4-test-hold")]
+mod c5c4_test_hook;
 pub mod decision;

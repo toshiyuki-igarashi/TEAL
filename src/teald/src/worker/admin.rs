@@ -2983,6 +2983,10 @@ async fn execute_policy_update(
             e
         );
     }
+    // C5c4 may release evidence only after real POLICY_UPDATE completed
+    // verified READY, released the transition gate and attempted preload.
+    #[cfg(feature = "c5c4-test-hold")]
+    super::c5c4_test_hook::policy_update_completed(new_epoch);
     Ok(MgmtOutcome { epoch: new_epoch })
 }
 
