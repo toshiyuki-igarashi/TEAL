@@ -31,6 +31,9 @@ use crate::types::{
 };
 use teal_policy_engine::util::ktime_prefix;
 
+pub mod rx;
+pub type NetlinkRxWorker = rx::RxWorker<NlSocketHandle>;
+
 // Legacy session-bound Fast Path flags are reserved and never transmitted.
 // The PAM session registry remains available for issuance-time verification
 // in teald, but no login attributes are included in TICKET_ADD.
@@ -1073,6 +1076,29 @@ pub async fn init_socket() -> Result<(
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
 )> {
+    let (writer, decision, audit, _) = init_socket_inner(false).await?;
+    Ok((writer, decision, audit))
+}
+
+/// C5c5c2: optional tracked RX entry point. Main continues to use the
+/// legacy entry point until the approved AUDIT shutdown is integrated.
+/// TX ownership is addressed in C5c5c3.
+pub async fn init_socket_tracked_rx() -> Result<(
+    NlWriter,
+    mpsc::Receiver<TealNetlinkMessage>,
+    mpsc::Receiver<TealNetlinkMessage>,
+    NetlinkRxWorker,
+)> {
+    let (writer, decision, audit, rx) = init_socket_inner(true).await?;
+    Ok((writer, decision, audit, rx.expect("tracked RX requested")))
+}
+
+async fn init_socket_inner(tracked_rx: bool) -> Result<(
+    NlWriter,
+    mpsc::Receiver<TealNetlinkMessage>,
+    mpsc::Receiver<TealNetlinkMessage>,
+    Option<NetlinkRxWorker>,
+)> {
     // --- 1. ソケット接続とファミリー解決 ---
     let mut rx_sock = NlSocketHandle::connect(NlFamily::Generic, None, &[])?;
 
@@ -1275,6 +1301,27 @@ pub async fn init_socket() -> Result<(
         test_audit_capacity: None,
     };
 
+    // Configure only the tracked path, after the blocking REGISTER
+    // handshake. recv can then wake periodically without a separate raw
+    // fd close or assuming that poll accounts for neli's buffered messages.
+    if tracked_rx {
+        configure_tracked_rx_timeout(&rx_sock)?;
+    }
+
+    let (tx_decision, rx_decision) = mpsc::channel(1024);
+    let (tx_audit, rx_audit) = mpsc::channel(1024);
+
+    if tracked_rx {
+        let rx_worker = rx::RxWorker::spawn(
+            rx_sock, tx_decision, tx_audit, receive_tracked_rx,
+        ).context("spawn tracked Netlink RX")?;
+        let worker_sock = Arc::clone(&tx_sock);
+        tokio::spawn(async move {
+            netlink_send_worker_loop(send_rx, worker_sock, family_id, ticket_transition).await;
+        });
+        return Ok((nl_tx, rx_decision, rx_audit, Some(rx_worker)));
+    }
+
     let worker_sock = Arc::clone(&tx_sock);
 
     tokio::spawn(async move {
@@ -1285,9 +1332,6 @@ pub async fn init_socket() -> Result<(
     // MODE_SWITCH(0) at daemon startup: this would silently disable ENFORCE.
 
     // --- 5. 受信スレッドの起動 ---
-    let (tx_decision, rx_decision) = mpsc::channel(1024);
-    let (tx_audit, rx_audit) = mpsc::channel(1024);
-
     thread::spawn(move || {
         eprintln!(
             "{}[INFO] Netlink dedicated receiver thread started.",
@@ -1357,7 +1401,124 @@ pub async fn init_socket() -> Result<(
     });
 
     // 準備が整った nl_tx (Sender内包) を返す
-    Ok((nl_tx, rx_decision, rx_audit))
+    Ok((nl_tx, rx_decision, rx_audit, None))
+}
+
+// Bounded idle wakeup for managed RX only. The normal RX path and
+// REGISTER/TX I/O are unchanged. No change to the READY wire protocol.
+fn configure_tracked_rx_timeout(sock: &NlSocketHandle) -> Result<()> {
+    let timeout = libc::timeval { tv_sec: 0, tv_usec: 100_000 };
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of_val(&timeout) as libc::socklen_t,
+        )
+    };
+    anyhow::ensure!(rc == 0, "RX SO_RCVTIMEO failed: {}", std::io::Error::last_os_error());
+    Ok(())
+}
+
+fn classify_tracked_receive_error(error: &anyhow::Error) -> rx::Received {
+    use rx::Received;
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.raw_os_error() == Some(libc::ENOBUFS) {
+                return Received::Overrun(format!("{error:#}"));
+            }
+            if matches!(io.kind(), std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) {
+                return Received::Idle;
+            }
+            return Received::Fatal(format!("{error:#}"));
+        }
+    }
+    // neli 0.6 may wrap socket errors as textual errors rather than retain
+    // the io::Error source. Keep an explicit, narrow compatibility fallback.
+    let detail = format!("{error:#}");
+    if detail.contains("ENOBUFS") || detail.contains("No buffer space available")
+        || detail.contains("os error 105") {
+        Received::Overrun(detail)
+    } else if detail.contains("EAGAIN") || detail.contains("WouldBlock")
+        || detail.contains("Resource temporarily unavailable")
+        || detail.contains("timed out") || detail.contains("Interrupted system call")
+    {
+        Received::Idle
+    } else {
+        Received::Fatal(detail)
+    }
+}
+
+fn receive_tracked_rx(sock: &mut NlSocketHandle) -> rx::Received {
+    use rx::{Received, RxKind};
+    match sock.recv::<u16, Genlmsghdr<TealCmd, TealAttr>>() {
+        Ok(Some(msg)) => {
+            if msg.nl_type == libc::NLMSG_OVERRUN as u16 {
+                return Received::Overrun("NLMSG_OVERRUN".into());
+            }
+            match msg.nl_payload {
+                NlPayload::Payload(genl) => match genl.cmd {
+                    TealCmd::Req => match parse_req_msg(&genl) {
+                        Ok(req) => Received::Request(Box::new(req)),
+                        Err(e) => Received::Malformed(RxKind::Request, format!("{e:#}")),
+                    },
+                    TealCmd::Info => match parse_info_msg(&genl) {
+                        Ok(info) => Received::Info(info),
+                        Err(e) => Received::Malformed(RxKind::Info, format!("{e:#}")),
+                    },
+                    _ => Received::Ignore,
+                },
+                NlPayload::Err(e) => Received::Fatal(format!("RX Netlink error: {e:?}")),
+                _ => Received::Ignore,
+            }
+        }
+        Ok(None) => Received::Idle,
+        Err(e) => classify_tracked_receive_error(&anyhow::Error::new(e)),
+    }
+}
+
+#[cfg(test)]
+mod tracked_rx_transport_tests {
+    use super::*;
+
+    #[test]
+    fn c5c5c2_classify_socket_receive_errors() {
+        use rx::Received;
+        for code in [libc::EAGAIN, libc::EINTR, libc::ETIMEDOUT] {
+            let error = anyhow::Error::new(std::io::Error::from_raw_os_error(code));
+            assert!(matches!(classify_tracked_receive_error(&error), Received::Idle));
+        }
+        let overrun = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        assert!(matches!(classify_tracked_receive_error(&overrun), Received::Overrun(_)));
+        let fatal = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EBADF));
+        assert!(matches!(classify_tracked_receive_error(&fatal), Received::Fatal(_)));
+        assert!(matches!(
+            classify_tracked_receive_error(&anyhow::anyhow!("Resource temporarily unavailable")),
+            Received::Idle
+        ));
+    }
+
+    // No TEAL kernel REGISTER or daemon state changes. Exercise the actual
+    // neli socket timeout on the target Linux host; keep it explicit because
+    // some unit-test environments disallow creating Netlink sockets.
+    #[test]
+    #[ignore]
+    fn c5c5c2_live_idle_netlink_timeout() {
+        let (done, result) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut sock = NlSocketHandle::connect(NlFamily::Generic, None, &[]).unwrap();
+            configure_tracked_rx_timeout(&sock).unwrap();
+            let before = Instant::now();
+            let received = receive_tracked_rx(&mut sock);
+            done.send((received, before.elapsed())).unwrap();
+        });
+        let (received, elapsed) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert!(matches!(received, rx::Received::Idle), "{received:?}");
+        assert!(elapsed < Duration::from_secs(5));
+    }
 }
 
 // ==========================================
