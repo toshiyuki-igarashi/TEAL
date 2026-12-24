@@ -7,6 +7,7 @@
 
 use anyhow::Result;
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use tokio::sync::mpsc;
 
@@ -16,6 +17,7 @@ use crate::decide::request_to_ctx;
 use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
 use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::state::app_state;
+use crate::shutdown::worker::{WorkerGate, WorkerProgress};
 use crate::ticket::{cache_op_mask, cache_wire_flags, CONNECT_MASK};
 use crate::types::{next_audit_ticket_id, to_kernel_dev};
 #[cfg(test)]
@@ -42,14 +44,93 @@ use teal_policy_engine::util::ktime_prefix;
 // =========================================================================
 
 /// 特急レーン（ENFORCEモード）専用のワーカー
+///
+/// Keep the existing entry point untracked until the shutdown supervisor
+/// and upstream/downstream termination boundaries are integrated.
 pub async fn decision_worker_loop(
-    mut rx_decision: mpsc::Receiver<TealNetlinkMessage>,
+    rx_decision: mpsc::Receiver<TealNetlinkMessage>,
     internal_tx: mpsc::Sender<InternalEvent>,
     nl_tx: NlWriter,
 ) {
+    let internal_tx = &internal_tx;
+    let nl_tx = &nl_tx;
+    drain_decision_channel(rx_decision, None, move |msg| {
+        process_decision_message(msg, internal_tx, nl_tx)
+    }).await;
+}
+
+/// C5c5b2: owns one tracked Decision Worker invocation. The upstream
+/// producer must stop admission and release its senders/reservations.
+/// Never close the receiver merely because shutdown was requested.
+#[derive(Default)]
+pub struct DecisionWorkerLifecycle {
+    gate: WorkerGate,
+}
+
+/// Read-only observation for the future shutdown supervisor, including
+/// when a worker is cancelled or panics. Cannot prematurely close the gate.
+#[derive(Clone)]
+pub struct DecisionWorkerMonitor {
+    gate: WorkerGate,
+}
+
+impl DecisionWorkerMonitor {
+    pub fn snapshot(&self) -> WorkerProgress {
+        self.gate.snapshot()
+    }
+}
+
+impl DecisionWorkerLifecycle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn monitor(&self) -> DecisionWorkerMonitor {
+        DecisionWorkerMonitor { gate: self.gate.clone() }
+    }
+
+    /// Consume this lifecycle exactly once. A returned report describes
+    /// only dequeued work and required queue handoffs. The caller must
+    /// also join this worker; kernel delivery and evidence persistence
+    /// are obligations of other workers.
+    pub async fn run(
+        self,
+        rx_decision: mpsc::Receiver<TealNetlinkMessage>,
+        internal_tx: mpsc::Sender<InternalEvent>,
+        nl_tx: NlWriter,
+    ) -> WorkerProgress {
+        let internal_tx = &internal_tx;
+        let nl_tx = &nl_tx;
+        drain_decision_channel(rx_decision, Some(&self.gate), move |msg| {
+            process_decision_message(msg, internal_tx, nl_tx)
+        }).await;
+        self.gate.snapshot()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionWorkOutcome {
+    Completed,
+    Failed,
+    UnexpectedMessage,
+}
+
+/// The gate accounts at dequeue, not at upstream enqueue. Closing it
+/// requires recv() == None, not an empty queue or a shutdown signal.
+/// In-flight work retains its permit across response/audit backpressure.
+async fn drain_decision_channel<F, Fut>(
+    mut rx_decision: mpsc::Receiver<TealNetlinkMessage>,
+    gate: Option<&WorkerGate>,
+    mut process: F,
+) where
+    F: FnMut(TealNetlinkMessage) -> Fut,
+    Fut: Future<Output = DecisionWorkOutcome>,
+{
     loop {
-        // 1. Netlinkモジュールから安全にパース済みのメッセージを受け取る
         let Some(msg) = rx_decision.recv().await else {
+            if let Some(gate) = gate {
+                gate.close();
+            }
             eprintln!(
                 "{}[INFO] Decision Channel closed, exiting worker.",
                 ktime_prefix()
@@ -57,58 +138,114 @@ pub async fn decision_worker_loop(
             break;
         };
 
-        let nl_req = match msg {
-            TealNetlinkMessage::Req(r) => *r,
-            _ => continue, // Decisionレーンには Req (ENFORCE) しか来ない想定
-        };
-
-        // nl_req がムーブ（消費）される前に、互換性用の文字列を作っておく
-        let req_line = format!("NETLINK_REQ: {:?}", nl_req);
-
-        // 2. ENFORCEモード用として Request 構造体に変換 (is_audit = false)
-        // ここで nl_req の所有権が移動（消費）される
-        let mut req = Request::from_enforce_teal_req(nl_req);
-        invalidate_hash_cache_for_request(&req);
-
-        // 3. ポリシー判定の実行
-        let current = policy_snapshot();
-        let Some((mut policy_result, audit_policy)) =
-            process_policy_decision(&mut req, &current).await
-        else {
-            // The pending request may already have been flushed by the
-            // kernel. Never consume a current MPA or seed a current cache
-            // from this stale transaction. This is not a policy DENY.
-            eprintln!(
-                "{}[WARN] ENFORCE_REQ_EPOCH_SKIPPED trans_id={} request_epoch={:?} current_epoch={} uid={} pid={} action={:?} program={:?} target={:?}",
-                ktime_prefix(), req.id, req.request_epoch, current.epoch, req.uid,
-                req.pid, req.raw_action, req.raw_program, req.raw_target
-            );
-            if let Err(e) = nl_tx.send_deny(req.id).await {
-                eprintln!("{}[ERROR] Failed to queue stale REQ DENY: {}", ktime_prefix(), e);
+        let permit = gate.and_then(|gate| match gate.try_admit() {
+            Ok(permit) => Some(permit),
+            Err(e) => {
+                // The gate is owned by this loop and cannot close early.
+                // Even counter exhaustion must not drop an already
+                // dequeued REQ or alter its authorization outcome.
+                eprintln!("{}[ERROR] Decision work accounting failed: {:?}",
+                    ktime_prefix(), e);
+                None
             }
-            continue;
-        };
+        });
 
-        // Capture the evaluated decision before response handling can mutate it.
-        let (response, issued_ticket_id) =
-            respond_and_capture_outcome(&nl_tx, &req, &mut policy_result).await;
-
-        // 5. ログ記録を Audit Worker へ委譲
-        let event = InternalEvent::Resolved {
-            req_line,
-            parsed_req: req,
-            response,
-            audit_policy,
-            ticket_id: issued_ticket_id,
-        };
-
-        if let Err(e) = internal_tx.send(event).await {
-            eprintln!(
-                "{}[ERROR] Failed to delegate log to Audit Lane: {}",
-                ktime_prefix(),
-                e
-            );
+        let outcome = process(msg).await;
+        if let Some(permit) = permit {
+            match outcome {
+                DecisionWorkOutcome::Completed => permit.complete(),
+                DecisionWorkOutcome::Failed => permit.fail(),
+                DecisionWorkOutcome::UnexpectedMessage => {
+                    eprintln!("{}[ERROR] Unexpected message in Decision Lane",
+                        ktime_prefix());
+                    permit.fail();
+                }
+            }
         }
+    }
+}
+
+async fn process_decision_message(
+    msg: TealNetlinkMessage,
+    internal_tx: &mpsc::Sender<InternalEvent>,
+    nl_tx: &NlWriter,
+) -> DecisionWorkOutcome {
+    let nl_req = match msg {
+        TealNetlinkMessage::Req(r) => *r,
+        _ => return DecisionWorkOutcome::UnexpectedMessage,
+    };
+
+    // Preserve the original request text before moving its ownership.
+    let req_line = format!("NETLINK_REQ: {:?}", nl_req);
+    let mut req = Request::from_enforce_teal_req(nl_req);
+    invalidate_hash_cache_for_request(&req);
+
+    let current = policy_snapshot();
+    let Some((policy_result, audit_policy)) =
+        process_policy_decision(&mut req, &current).await
+    else {
+        // The pending request may already have been flushed by the
+        // kernel. Never consume a current MPA or seed a current cache
+        // from this stale transaction. This is not a policy DENY.
+        eprintln!(
+            "{}[WARN] ENFORCE_REQ_EPOCH_SKIPPED trans_id={} request_epoch={:?} current_epoch={} uid={} pid={} action={:?} program={:?} target={:?}",
+            ktime_prefix(), req.id, req.request_epoch, current.epoch, req.uid,
+            req.pid, req.raw_action, req.raw_program, req.raw_target
+        );
+        return queue_stale_deny(nl_tx, req.id).await;
+    };
+
+    finish_decision_message(nl_tx, internal_tx, req_line, req, policy_result, audit_policy).await
+}
+
+/// Preserve the existing stale-REQ handling (no fabricated Resolved
+/// policy decision); count its required DENY queue handoff.
+async fn queue_stale_deny(nl_tx: &NlWriter, req_id: u64) -> DecisionWorkOutcome {
+    match nl_tx.send_deny(req_id).await {
+        Ok(()) => DecisionWorkOutcome::Completed,
+        Err(e) => {
+            eprintln!("{}[ERROR] Failed to queue stale REQ DENY: {}", ktime_prefix(), e);
+            DecisionWorkOutcome::Failed
+        }
+    }
+}
+
+/// Required handoffs are the primary response and Resolved admission.
+/// A fallback DENY does not erase the primary response failure, and
+/// optional cache suppression is not a processing failure.
+async fn finish_decision_message(
+    nl_tx: &NlWriter,
+    internal_tx: &mpsc::Sender<InternalEvent>,
+    req_line: String,
+    req: Request,
+    mut policy_result: PolicyResult,
+    audit_policy: ResolvedAuditPolicy,
+) -> DecisionWorkOutcome {
+    let (response, issued_ticket_id) =
+        respond_and_capture_outcome(nl_tx, &req, &mut policy_result).await;
+    let response_failed = response.primary.failed() || response.fallback_deny.is_some();
+
+    let event = InternalEvent::Resolved {
+        req_line,
+        parsed_req: req,
+        response,
+        audit_policy,
+        ticket_id: issued_ticket_id,
+    };
+
+    if let Err(e) = internal_tx.send(event).await {
+        eprintln!(
+            "{}[ERROR] Failed to delegate log to Audit Lane: {}",
+            ktime_prefix(),
+            e
+        );
+        return DecisionWorkOutcome::Failed;
+    }
+
+    if response_failed {
+        DecisionWorkOutcome::Failed
+    } else {
+        DecisionWorkOutcome::Completed
     }
 }
 
@@ -1714,6 +1851,321 @@ mod c2b_reply_cache_tests {
         assert!(matches!(rx.try_recv().unwrap(),
             NetlinkSendRequest::Approve(id, epoch) if id == req.id && epoch == EPOCH));
         assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    const DRAIN_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn drain_req(id: u64) -> TealNetlinkMessage {
+        TealNetlinkMessage::Req(Box::new(TealReq {
+            trans_id: id,
+            action: "READ".into(),
+            request_epoch: Some(EPOCH),
+            ..TealReq::default()
+        }))
+    }
+
+    // Inject only policy evaluation in these tests. Use the actual reply
+    // and Resolved handoff code without changing global policy state.
+    async fn finish_test_deny(
+        msg: TealNetlinkMessage,
+        writer: &NlWriter,
+        audit: &mpsc::Sender<InternalEvent>,
+    ) -> DecisionWorkOutcome {
+        let TealNetlinkMessage::Req(req) = msg else {
+            panic!("expected a test request");
+        };
+        let req = Request::from_enforce_teal_req(*req);
+        finish_decision_message(
+            writer, audit, String::new(), req, build_no_match_result(EPOCH),
+            ResolvedAuditPolicy::capture(EPOCH, None, chrono::Utc::now()),
+        ).await
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_drains_buffered_requests_after_last_sender_drop() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (tx, rx) = mpsc::channel(3);
+        for id in 1..=3 {
+            tx.send(drain_req(id)).await.unwrap();
+        }
+        drop(tx);
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        let (audit, mut events) = mpsc::channel(3);
+        let writer_ref = &writer;
+        let audit_ref = &audit;
+        tokio::time::timeout(DRAIN_TEST_TIMEOUT,
+            drain_decision_channel(rx, Some(&lifecycle.gate), move |msg| {
+                finish_test_deny(msg, writer_ref, audit_ref)
+            })
+        ).await.unwrap();
+        let report = monitor.snapshot();
+        assert_eq!(report.admitted, 3);
+        assert_eq!(report.completed, 3);
+        assert!(report.is_clean());
+        for id in 1..=3 {
+            assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == id));
+            assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved {
+                parsed_req, response, ..
+            } if parsed_req.id == id && response.primary == ResponseQueueOutcome::DenyQueued));
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_empty_channel_with_live_sender_is_not_drained() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (tx, rx) = mpsc::channel(1);
+        let run = drain_decision_channel(rx, Some(&lifecycle.gate), |_msg| async {
+            DecisionWorkOutcome::Completed
+        });
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("empty but open Decision channel"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!monitor.snapshot().closed);
+        tx.send(drain_req(1)).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("upstream sender still alive"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(monitor.snapshot().completed, 1);
+        assert!(!monitor.snapshot().is_drained());
+        drop(tx);
+        tokio::time::timeout(DRAIN_TEST_TIMEOUT, run).await.unwrap();
+        assert!(monitor.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_reserved_upstream_send_is_drained_before_close() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let (tx, rx) = mpsc::channel(1);
+        let reserved = tx.reserve_owned().await.unwrap();
+        let run = drain_decision_channel(rx, Some(&lifecycle.gate), |_msg| async {
+            DecisionWorkOutcome::Completed
+        });
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("upstream reservation still live"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!lifecycle.gate.snapshot().closed);
+        drop(reserved.send(drain_req(1)));
+        tokio::time::timeout(DRAIN_TEST_TIMEOUT, run).await.unwrap();
+        assert_eq!(lifecycle.gate.snapshot().completed, 1);
+        assert!(lifecycle.gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_audit_backpressure_holds_permit_until_handoff() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(drain_req(1)).await.unwrap();
+        tx.send(drain_req(2)).await.unwrap();
+        drop(tx);
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        let (audit, mut events) = mpsc::channel(1);
+        let writer_ref = &writer;
+        let audit_ref = &audit;
+        let run = drain_decision_channel(rx, Some(&lifecycle.gate), move |msg| {
+            finish_test_deny(msg, writer_ref, audit_ref)
+        });
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("second audit event has no queue capacity"),
+            _ = std::future::ready(()) => {}
+        }
+        let report = monitor.snapshot();
+        assert_eq!(report.admitted, 2);
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.in_flight(), 1);
+        assert!(!report.closed);
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(1)));
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(2)));
+        assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved { parsed_req, .. } if parsed_req.id == 1));
+        tokio::time::timeout(DRAIN_TEST_TIMEOUT, run).await.unwrap();
+        assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved { parsed_req, .. } if parsed_req.id == 2));
+        assert!(monitor.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_response_backpressure_holds_permit_before_audit() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(drain_req(1)).await.unwrap();
+        drop(tx);
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        let capacity = responses.capacity();
+        for i in 0..capacity {
+            writer.send_deny(100 + i as u64).await.unwrap();
+        }
+        let (audit, mut events) = mpsc::channel(1);
+        let writer_ref = &writer;
+        let audit_ref = &audit;
+        let run = drain_decision_channel(rx, Some(&lifecycle.gate), move |msg| {
+            finish_test_deny(msg, writer_ref, audit_ref)
+        });
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("response queue has no capacity"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(lifecycle.gate.snapshot().in_flight(), 1);
+        assert!(!lifecycle.gate.snapshot().closed);
+        assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(100)));
+        tokio::time::timeout(DRAIN_TEST_TIMEOUT, run).await.unwrap();
+        for i in 1..capacity {
+            assert!(matches!(responses.try_recv().unwrap(),
+                NetlinkSendRequest::Deny(id) if id == 100 + i as u64));
+        }
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(1)));
+        assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved { parsed_req, .. } if parsed_req.id == 1));
+        assert!(lifecycle.gate.snapshot().is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_failed_handoffs_do_not_stop_remaining_work() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(drain_req(1)).await.unwrap();
+        tx.send(drain_req(2)).await.unwrap();
+        drop(tx);
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        let (audit, events) = mpsc::channel(1);
+        drop(events);
+        let writer_ref = &writer;
+        let audit_ref = &audit;
+        tokio::time::timeout(DRAIN_TEST_TIMEOUT,
+            drain_decision_channel(rx, Some(&lifecycle.gate), move |msg| {
+                finish_test_deny(msg, writer_ref, audit_ref)
+            })
+        ).await.unwrap();
+        let report = lifecycle.gate.snapshot();
+        assert_eq!(report.admitted, 2);
+        assert_eq!(report.failed, 2);
+        assert!(report.is_drained());
+        assert!(!report.is_clean());
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(1)));
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(2)));
+        assert!(matches!(responses.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_cancelled_handoff_cannot_report_clean_drain() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(drain_req(1)).await.unwrap();
+        tx.send(drain_req(2)).await.unwrap();
+        drop(tx);
+        let (writer, _responses) = ticket_transition_test_writer(EPOCH);
+        let (audit, _events) = mpsc::channel(1);
+        let writer_ref = &writer;
+        let audit_ref = &audit;
+        let mut run = Box::pin(drain_decision_channel(rx, Some(&lifecycle.gate), move |msg| {
+            finish_test_deny(msg, writer_ref, audit_ref)
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("second audit handoff still blocked"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(monitor.snapshot().in_flight(), 1);
+        drop(run);
+        let report = monitor.snapshot();
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.abandoned, 1);
+        assert_eq!(report.in_flight(), 0);
+        assert!(!report.closed);
+        assert!(!report.is_drained());
+        assert!(!report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_response_failure_still_delegates_evidence() {
+        let (writer, responses) = ticket_transition_test_writer(EPOCH);
+        drop(responses);
+        let (audit, mut events) = mpsc::channel(1);
+        let outcome = finish_test_deny(drain_req(10), &writer, &audit).await;
+        assert_eq!(outcome, DecisionWorkOutcome::Failed);
+        assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved {
+            response, ..
+        } if response.primary == ResponseQueueOutcome::DenyFailed
+            && response.fallback_deny == Some(QueueAdmission::Failed)));
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_audit_handoff_failure_does_not_repeat_response() {
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        let (audit, events) = mpsc::channel(1);
+        drop(events);
+        let outcome = finish_test_deny(drain_req(11), &writer, &audit).await;
+        assert_eq!(outcome, DecisionWorkOutcome::Failed);
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(11)));
+        assert!(matches!(responses.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_optional_cache_skip_and_mpa_epoch_deny_are_not_failures() {
+        let req = request();
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH + 1);
+        let (audit, mut events) = mpsc::channel(2);
+        let policy = ResolvedAuditPolicy::capture(EPOCH, None, chrono::Utc::now());
+        let outcome = finish_decision_message(&writer, &audit, String::new(),
+            req.clone(), build_not_managed_result(&req, EPOCH), policy.clone()).await;
+        assert_eq!(outcome, DecisionWorkOutcome::Completed);
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Approve(i, EPOCH) if i == req.id));
+        assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved { response, .. }
+            if response.primary == ResponseQueueOutcome::ApproveQueued && response.cache == CacheQueueOutcome::NotQueued));
+
+        let result = mpa_result(&req, "T-999999982");
+        let id = req.id;
+        let outcome = finish_decision_message(&writer, &audit, String::new(), req, result, policy).await;
+        assert_eq!(outcome, DecisionWorkOutcome::Completed);
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(i) if i == id));
+        assert!(matches!(events.try_recv().unwrap(), InternalEvent::Resolved { response, .. }
+            if response.primary == ResponseQueueOutcome::DenyQueued && response.mpa_epoch_rejected));
+        assert!(matches!(responses.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_stale_request_counts_actual_deny_handoff() {
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        assert_eq!(queue_stale_deny(&writer, 12).await, DecisionWorkOutcome::Completed);
+        assert!(matches!(responses.try_recv().unwrap(), NetlinkSendRequest::Deny(12)));
+        drop(responses);
+        assert_eq!(queue_stale_deny(&writer, 13).await, DecisionWorkOutcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn c5c5b2_tracked_entry_reports_unexpected_message_as_failure() {
+        let lifecycle = DecisionWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(TealNetlinkMessage::Info(crate::netlink::TealInfo::TicketConsumed(
+            crate::netlink::TicketInfo::default()
+        ))).await.unwrap();
+        drop(tx);
+        let (writer, mut responses) = ticket_transition_test_writer(EPOCH);
+        let (audit, mut events) = mpsc::channel(1);
+        let report = tokio::time::timeout(DRAIN_TEST_TIMEOUT,
+            lifecycle.run(rx, audit, writer)
+        ).await.unwrap();
+        assert_eq!(monitor.snapshot(), report);
+        assert_eq!(report.admitted, 1);
+        assert_eq!(report.failed, 1);
+        assert!(report.is_drained());
+        assert!(!report.is_clean());
+        assert!(responses.try_recv().is_err());
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]
