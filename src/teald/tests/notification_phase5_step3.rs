@@ -274,6 +274,13 @@ async fn recovered_pending_job_is_delivered_after_restart_with_same_id() {
         .unwrap()
         .unwrap();
     assert_eq!(delivered, "PERSIST-THROUGH-RESTART");
+    // The server writing its response is not the sender observing acceptance.
+    // Wait for that observation before testing an empty shutdown snapshot.
+    timeout(Duration::from_secs(2), async {
+        while second.handle().stats().ai_accepted == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
     second.shutdown().await.unwrap();
     let store = RecoveryStore::open(&c).unwrap();
     assert!(store.restore_pending().unwrap().is_empty());

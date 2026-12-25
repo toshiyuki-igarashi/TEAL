@@ -8,8 +8,8 @@
 //! Bounded, non-blocking AI and DENY submission to independent IPC workers.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock, Weak,
 };
 use teal_notify_protocol::{NotificationPayload, NotificationRequest};
 use tokio::sync::mpsc;
@@ -52,6 +52,8 @@ pub struct NotificationCounters {
     pub ai_emergency_queued: AtomicU64,
     pub ai_spool_failed: AtomicU64,
     pub ai_save_failed: AtomicU64,
+    pub undelivered_saved: AtomicU64,
+    pub emergency_saved: AtomicU64,
     pub deny_save_failed: AtomicU64,
 }
 
@@ -70,6 +72,8 @@ pub struct NotificationStats {
     pub ai_emergency_queued: u64,
     pub ai_spool_failed: u64,
     pub ai_save_failed: u64,
+    pub undelivered_saved: u64,
+    pub emergency_saved: u64,
     pub deny_save_failed: u64,
 }
 
@@ -90,6 +94,8 @@ impl NotificationCounters {
             ai_emergency_queued: load(&self.ai_emergency_queued),
             ai_spool_failed: load(&self.ai_spool_failed),
             ai_save_failed: load(&self.ai_save_failed),
+            undelivered_saved: load(&self.undelivered_saved),
+            emergency_saved: load(&self.emergency_saved),
             deny_save_failed: load(&self.deny_save_failed),
         }
     }
@@ -132,7 +138,8 @@ pub struct NotificationHandle {
     deny_tx: mpsc::Sender<NotificationRequest>,
     pub(crate) counters: Arc<NotificationCounters>,
     emergency_tx: Option<mpsc::Sender<NotificationRequest>>,
-    accepting: Arc<AtomicBool>,
+    accepting: Arc<Mutex<bool>>,
+    aggregator: Arc<OnceLock<Weak<super::aggregation::AggregationDispatcher>>>,
 }
 
 impl NotificationHandle {
@@ -146,7 +153,8 @@ impl NotificationHandle {
             deny_tx,
             counters,
             emergency_tx: None,
-            accepting: Arc::new(AtomicBool::new(true)),
+            accepting: Arc::new(Mutex::new(true)),
+            aggregator: Arc::new(OnceLock::new()),
         }
     }
 
@@ -158,7 +166,24 @@ impl NotificationHandle {
         self
     }
     pub(crate) fn stop_accepting(&self) {
-        self.accepting.store(false, Ordering::Release);
+        *self.accepting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    // A short synchronous boundary: never hold it across an await or I/O.
+    pub(crate) fn with_admission<T>(&self, f: impl FnOnce() -> T) -> Result<T, EnqueueError> {
+        let accepting = self.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        if !*accepting {
+            return Err(EnqueueError::QueueClosed);
+        }
+        Ok(f())
+    }
+
+    pub(crate) fn install_aggregator(&self, dispatcher: &Arc<super::aggregation::AggregationDispatcher>) {
+        assert!(self.aggregator.set(Arc::downgrade(dispatcher)).is_ok());
+    }
+
+    pub(crate) fn aggregator(&self) -> Option<Arc<super::aggregation::AggregationDispatcher>> {
+        self.aggregator.get()?.upgrade()
     }
 
     /// Safe for use in the decision/AI event processing path: never awaits IPC.
@@ -176,9 +201,15 @@ impl NotificationHandle {
         kind: NotificationKind,
         request: NotificationRequest,
     ) -> Result<(), EnqueueError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EnqueueError::QueueClosed);
-        }
+        self.with_admission(|| self.enqueue_admitted(kind, request))?
+    }
+
+    // Only call while holding the admission boundary.
+    pub(super) fn enqueue_admitted(
+        &self,
+        kind: NotificationKind,
+        request: NotificationRequest,
+    ) -> Result<(), EnqueueError> {
         if NotificationKind::from_request(&request) != kind {
             return Err(EnqueueError::WrongKind);
         }

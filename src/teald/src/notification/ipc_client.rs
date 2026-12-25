@@ -201,11 +201,17 @@ pub async fn run_sender_managed(
                 Failed(String),
             }
             let result = tokio::select! {
+                biased;
                 _ = stopping(&mut shutdown) => None,
                 value = tokio::time::timeout(Duration::from_millis(remaining_ms), send_notification(&config, &job.request)) => Some(value),
             };
             // The send future is dropped before we move `job` into the snapshot.
             let Some(result) = result else {
+                // IPC may have reached the mailer before cancellation.
+                job.delivery_uncertain = true;
+                job.attempts = job.attempts.saturating_add(1);
+                job.last_attempt_ms = Some(now_ms());
+                job.last_error = Some("SHUTDOWN_IPC_UNCERTAIN".into());
                 stopped = true;
                 leftover.push(job);
                 break;
@@ -324,6 +330,7 @@ pub async fn run_sender_managed(
         }
     }
     leftover.extend(initial);
+    rx.close();
     while let Ok(msg) = rx.try_recv() {
         leftover.push(super::recovery::PendingNotification::fresh(msg));
     }
@@ -345,10 +352,13 @@ async fn fail_to_undelivered(
         )
         .await;
         match saved {
-            Ok(Ok(())) => eprintln!(
-                "[TEAL][notify][{:?}] undelivered saved: id={:?} attempts={}",
-                kind, job.request.notification_id, job.attempts
-            ),
+            Ok(Ok(())) => {
+                counters.undelivered_saved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "[TEAL][notify][{:?}] undelivered saved: id={:?} attempts={}",
+                    kind, job.request.notification_id, job.attempts
+                );
+            },
             other => {
                 counters.increment_save_failed(kind);
                 eprintln!(

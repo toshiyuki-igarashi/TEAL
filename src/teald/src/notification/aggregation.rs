@@ -22,7 +22,7 @@ use std::{
 use teal_notify_protocol::{NotificationPayload, NotificationRequest, MAX_TARGET_SAMPLES};
 use tokio::time::MissedTickBehavior;
 
-use super::{EnqueueError, NotificationHandle};
+use super::{EnqueueError, NotificationHandle, NotificationKind};
 
 pub const DENY_WINDOW: Duration = Duration::from_secs(300);
 pub const DENY_MAX_GROUPS: usize = 1000;
@@ -304,30 +304,28 @@ impl AggregationDispatcher {
         }
     }
 
-    pub fn submit(&self, request: NotificationRequest) {
-        let now = Instant::now();
-        let outgoing = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .add_event(request, now);
-        self.dispatch(outgoing, now);
+    pub fn submit(&self, request: NotificationRequest) -> Result<(), EnqueueError> {
+        self.handle.with_admission(|| {
+            let now = Instant::now();
+            let outgoing = self.state.lock().unwrap_or_else(|e| e.into_inner())
+                .add_event(request, now);
+            self.dispatch(outgoing, now);
+        })
     }
 
     pub fn tick(&self) {
-        let now = Instant::now();
-        let outgoing = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .flush_expired(now);
-        self.dispatch(outgoing, now);
+        let _ = self.handle.with_admission(|| {
+            let now = Instant::now();
+            let outgoing = self.state.lock().unwrap_or_else(|e| e.into_inner())
+                .flush_expired(now);
+            self.dispatch(outgoing, now);
+        });
     }
 
     fn dispatch(&self, outgoing: Vec<NotificationRequest>, now: Instant) {
         for request in outgoing {
             // This work is non-blocking: mpsc::Sender::try_send only.
-            match self.handle.try_enqueue_deny(request.clone()) {
+            match self.handle.enqueue_admitted(NotificationKind::Deny, request.clone()) {
                 Ok(()) => {}
                 Err(EnqueueError::QueueFull) => {
                     self.overflow_attempts.fetch_add(1, Ordering::Relaxed);
@@ -369,13 +367,17 @@ impl AggregationDispatcher {
         )
     }
 
-    pub async fn run_sweeper(self: Arc<Self>) {
+    pub async fn run_sweeper(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_report = Instant::now();
         loop {
-            interval.tick().await;
-            self.tick();
+            if *shutdown.borrow() { break; }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = interval.tick() => self.tick(),
+            }
             if last_report.elapsed() >= Duration::from_secs(60) {
                 let (overflows, losses) = self.overflow_stats();
                 if overflows > 0 || losses > 0 {
@@ -511,14 +513,14 @@ mod tests {
         let handle =
             NotificationHandle::new(ai_tx, deny_tx, Arc::new(NotificationCounters::default()));
         let d = AggregationDispatcher::new(handle, AggregationConfig::default());
-        d.submit(request("01", "a", 1));
-        d.submit(request("02", "b", 1));
+        d.submit(request("01", "a", 1)).unwrap();
+        d.submit(request("02", "b", 1)).unwrap();
         assert_eq!(deny_rx.try_recv().unwrap().notification_id, "DENY-01");
         // Wait until the real monotonic 300s window expires is impractical;
         // exercise the no-blocking queue-full restoration directly.
         let another = request("03", "c", 2);
         d.handle.try_enqueue_deny(another).unwrap();
-        d.submit(request("04", "d", 3));
+        d.submit(request("04", "d", 3)).unwrap();
         assert_eq!(d.overflow_stats().0, 1);
         assert_eq!(d.overflow_stats().1, 0);
     }

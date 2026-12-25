@@ -11,17 +11,13 @@
 //! DENY decision has been confirmed. Time-window aggregation is handled by
 //! aggregation.rs; role-to-Bcc resolution remains a separate step.
 
-use std::{
-    path::Path,
-    sync::{Arc, OnceLock},
-};
+use std::{path::Path, sync::OnceLock};
 
 use teal_notify_protocol::{
     DenyNotification, NotificationPayload, NotificationRequest, MAX_RECIPIENTS, PROTOCOL_VERSION,
 };
 
 use super::{
-    aggregation::{AggregationConfig, AggregationDispatcher},
     global_handle, EnqueueError, NotificationHandle,
 };
 
@@ -33,16 +29,6 @@ const MAX_TARGET_BYTES: usize = 4096;
 const MAX_RULE_BYTES: usize = 256;
 const MAX_TIMESTAMP_BYTES: usize = 64;
 const MAX_EMAIL_BYTES: usize = 320;
-
-static GLOBAL_AGGREGATOR: OnceLock<Arc<AggregationDispatcher>> = OnceLock::new();
-
-/// Save partial DENY aggregate counts on graceful shutdown.
-pub fn drain_aggregation_on_shutdown() -> Vec<NotificationRequest> {
-    GLOBAL_AGGREGATOR
-        .get()
-        .map(|dispatcher| dispatcher.drain_pending_for_shutdown())
-        .unwrap_or_default()
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConfirmedDenyEvent<'a> {
@@ -177,16 +163,8 @@ pub fn submit(
 ) -> Result<(), DenySubmitError> {
     let handle = global_handle().ok_or(DenySubmitError::Uninitialized)?;
     let request = build_request(event, bcc_recipients)?;
-    let dispatcher = GLOBAL_AGGREGATOR.get_or_init(|| {
-        let dispatcher = Arc::new(AggregationDispatcher::new(
-            handle.clone(),
-            AggregationConfig::default(),
-        ));
-        tokio::spawn(Arc::clone(&dispatcher).run_sweeper());
-        dispatcher
-    });
-    dispatcher.submit(request);
-    Ok(())
+    let dispatcher = handle.aggregator().ok_or(DenySubmitError::Enqueue(EnqueueError::QueueClosed))?;
+    dispatcher.submit(request).map_err(DenySubmitError::Enqueue)
 }
 
 /// Direct, non-aggregated enqueue for isolated transport tests only.

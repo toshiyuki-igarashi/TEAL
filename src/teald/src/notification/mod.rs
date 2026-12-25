@@ -21,7 +21,8 @@ pub mod recovery;
 mod shutdown_save;
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::{mpsc, watch}, task::JoinHandle};
+use std::{io, time::Instant};
 
 pub use ai_event::{AiAttackEvent, AiSubmitError};
 pub use config::NotificationTransportConfig;
@@ -71,18 +72,62 @@ pub fn install_global(handle: NotificationHandle) -> Result<(), NotificationHand
     GLOBAL_NOTIFIER.set(handle)
 }
 
-/// Owns AI/DENY independent senders, the emergency writer and the shared
-/// shutdown protocol. The handle clones remain usable by audit producers,
-/// but become immediately non-accepting when graceful shutdown begins.
+/// The durable snapshot result is separate from worker completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotOutcome {
+    Saved,
+    Failed(String),
+    Uncertain(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationShutdownReport {
+    pub ai_joined: bool,
+    pub deny_joined: bool,
+    pub emergency_joined: bool,
+    pub sweeper_joined: bool,
+    pub pending: usize,
+    pub pending_uncertain: usize,
+    pub stats: NotificationStats,
+    pub unrecoverable_deny_events: u64,
+    pub snapshot: SnapshotOutcome,
+    pub deadline_exceeded: bool,
+}
+
+impl NotificationShutdownReport {
+    pub fn is_clean(&self) -> bool {
+        self.ai_joined && self.deny_joined && self.emergency_joined && self.sweeper_joined
+            && self.snapshot == SnapshotOutcome::Saved
+            && !self.deadline_exceeded
+            && self.stats.ai_spool_failed == 0
+            && self.stats.ai_save_failed == 0 && self.stats.deny_save_failed == 0
+            && self.unrecoverable_deny_events == 0
+    }
+}
+
+#[derive(Debug)]
+struct Workers {
+    ai: JoinHandle<Vec<recovery::PendingNotification>>,
+    deny: JoinHandle<Vec<recovery::PendingNotification>>,
+    emergency: JoinHandle<Vec<recovery::PendingNotification>>,
+    sweeper: JoinHandle<()>,
+    stop: watch::Sender<bool>,
+    dispatcher: Arc<aggregation::AggregationDispatcher>,
+    storage: Arc<recovery::RecoveryStore>,
+}
+
+#[derive(Debug)]
+enum Completion {
+    Running(JoinHandle<NotificationShutdownReport>),
+    Finished(Result<NotificationShutdownReport, String>),
+}
+
+/// The runtime retains the supervisor and its outcome across cancelled waits.
 #[derive(Debug)]
 pub struct NotificationRuntime {
     handle: NotificationHandle,
-    ai_worker: JoinHandle<Vec<recovery::PendingNotification>>,
-    deny_worker: JoinHandle<Vec<recovery::PendingNotification>>,
-    emergency_worker: JoinHandle<()>,
-    sender_shutdown: tokio::sync::watch::Sender<bool>,
-    emergency_shutdown: tokio::sync::watch::Sender<bool>,
-    storage: Arc<recovery::RecoveryStore>,
+    workers: Mutex<Option<Workers>>,
+    completion: tokio::sync::Mutex<Option<Completion>>,
     config: NotificationTransportConfig,
 }
 
@@ -91,82 +136,105 @@ impl NotificationRuntime {
         self.handle.clone()
     }
 
-    pub async fn shutdown(self) -> std::io::Result<()> {
-        use tokio::time::timeout;
-        self.handle.stop_accepting();
-        let grace = self.config.shutdown_grace;
-        let NotificationRuntime {
-            ai_worker,
-            deny_worker,
-            mut emergency_worker,
-            sender_shutdown,
-            emergency_shutdown,
-            storage,
-            config,
-            ..
-        } = self;
-        // Finish or spool all emergency requests before freezing the AI sender.
-        let _ = emergency_shutdown.send(true);
-        match timeout(grace, &mut emergency_worker).await {
-            Ok(Ok(())) => {}
-            other => {
-                eprintln!("[TEAL][notify][ERROR] emergency shutdown incomplete: {other:?}");
-                emergency_worker.abort();
-            }
+    /// Call only after all notification producers have completed. A timeout
+    /// does not cancel the supervisor or prove that blocking storage stopped.
+    pub async fn shutdown_until(&self, deadline: Instant) -> io::Result<NotificationShutdownReport> {
+        let mut completion = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline), self.completion.lock()
+        ).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+            "notification shutdown wait deadline exceeded"))?;
+        if completion.is_none() {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner())
+                .take().expect("notification workers owned once");
+            self.handle.stop_accepting();
+            workers.stop.send_replace(true);
+            *completion = Some(Completion::Running(tokio::spawn(finish_shutdown(
+                workers, self.handle.clone(), self.config.clone(), deadline,
+            ))));
         }
-        let _ = sender_shutdown.send(true);
-        let ai_jobs = join_sender(ai_worker, grace, "AI").await?;
-        let mut pending = ai_jobs;
-        pending.extend(join_sender(deny_worker, grace, "DENY").await?);
-        // Aggregate in-flight 5-minute DENY windows into a recoverable summary.
-        // The partial window will be delivered once after restart.
-        pending.extend(
-            deny_event::drain_aggregation_on_shutdown()
-                .into_iter()
-                .map(recovery::PendingNotification::fresh),
-        );
-        // One shared 15-second deadline across ALL save attempts and delays.
-        // The configured max attempts (3 by default) is an independent cap.
-        let result = shutdown_save::persist_with_retry(&config, || {
-            let store = Arc::clone(&storage);
-            let jobs = pending.clone();
-            async move { store.save_pending_async(jobs).await }
-        })
-        .await;
-        match result {
-            Ok(()) => {
-                eprintln!(
-                    "[TEAL][notify] shutdown snapshot saved: pending={}",
-                    pending.len()
-                );
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!(
-                    "[TEAL][notify][ERROR] shutdown snapshot SAVE_FAILED: pending={} error={error}",
-                    pending.len()
-                );
-                Err(error)
-            }
+        if let Some(Completion::Running(task)) = &mut *completion {
+            let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+                    "notification shutdown incomplete; worker or persistence may still be running"))?;
+            *completion = Some(Completion::Finished(result.map_err(|e| e.to_string())));
+        }
+        match completion.as_ref().expect("shutdown started") {
+            Completion::Finished(Ok(report)) => Ok(report.clone()),
+            Completion::Finished(Err(error)) => Err(io::Error::other(error.clone())),
+            Completion::Running(_) => unreachable!(),
+        }
+    }
+
+    /// Compatibility entry point. A timed-out shutdown is not successful.
+    pub async fn shutdown(self) -> io::Result<()> {
+        let deadline = Instant::now() + self.config.shutdown_grace;
+        let report = self.shutdown_until(deadline).await?;
+        if report.is_clean() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("notification shutdown incomplete: {report:?}")))
         }
     }
 }
 
-async fn join_sender(
-    mut task: JoinHandle<Vec<recovery::PendingNotification>>,
-    limit: std::time::Duration,
-    name: &str,
-) -> std::io::Result<Vec<recovery::PendingNotification>> {
-    match tokio::time::timeout(limit, &mut task).await {
-        Ok(Ok(jobs)) => Ok(jobs),
-        other => {
-            task.abort();
-            eprintln!("[TEAL][notify][ERROR] {name} sender shutdown incomplete: {other:?}");
-            Err(std::io::Error::other(
-                "notification sender shutdown incomplete",
-            ))
+async fn finish_shutdown(
+    workers: Workers,
+    handle: NotificationHandle,
+    config: NotificationTransportConfig,
+    deadline: Instant,
+) -> NotificationShutdownReport {
+    let Workers { ai, deny, emergency, sweeper, stop: _stop, dispatcher, storage } = workers;
+    // All external and emergency->AI admissions are closed before signalling.
+    // Join independently: a panic in one lane never skips the others.
+    let (a, d, e, s) = tokio::join!(ai, deny, emergency, sweeper);
+    let (ai_joined, deny_joined, emergency_joined, sweeper_joined) =
+        (a.is_ok(), d.is_ok(), e.is_ok(), s.is_ok());
+    let mut pending = Vec::new();
+    for result in [a, d, e] {
+        match result {
+            Ok(jobs) => pending.extend(jobs),
+            Err(error) => eprintln!("[TEAL][notify][ERROR] worker join: {error}"),
         }
     }
+    if let Err(error) = s {
+        eprintln!("[TEAL][notify][ERROR] sweeper join: {error}");
+    }
+    pending.extend(dispatcher.drain_pending_for_shutdown().into_iter()
+        .map(recovery::PendingNotification::fresh));
+    let (_, unrecoverable_deny_events) = dispatcher.overflow_stats();
+    let pending_uncertain = pending.iter().filter(|job| job.delivery_uncertain).count();
+
+    // After a caller deadline overrun, make a best-effort save anyway. This
+    // cannot turn an incomplete shutdown into a clean one. No concurrent save
+    // retry is launched after an uncertain blocking operation.
+    let save_deadline = if Instant::now() >= deadline {
+        tokio::time::Instant::now() + config.shutdown_grace
+    } else {
+        tokio::time::Instant::from_std(deadline)
+    };
+    let result = shutdown_save::persist_until(&config, save_deadline, || {
+        let store = Arc::clone(&storage);
+        let jobs = pending.clone();
+        async move { store.save_pending_async(jobs).await }
+    }).await;
+    let snapshot = match result {
+        Ok(()) => SnapshotOutcome::Saved,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut =>
+            SnapshotOutcome::Uncertain(error.to_string()),
+        Err(error) => SnapshotOutcome::Failed(error.to_string()),
+    };
+    let report = NotificationShutdownReport {
+        ai_joined, deny_joined, emergency_joined, sweeper_joined,
+        pending: pending.len(), pending_uncertain, stats: handle.stats(),
+        unrecoverable_deny_events, snapshot, deadline_exceeded: Instant::now() >= deadline,
+    };
+    if report.is_clean() {
+        eprintln!("[TEAL][notify] shutdown snapshot saved: pending={} uncertain={}", report.pending, report.pending_uncertain);
+    } else {
+        eprintln!("[TEAL][notify][ERROR] shutdown incomplete: {report:?}");
+    }
+    report
 }
 
 async fn run_emergency_writer(
@@ -174,19 +242,27 @@ async fn run_emergency_writer(
     ai_tx: mpsc::Sender<teal_notify_protocol::NotificationRequest>,
     store: Arc<recovery::RecoveryStore>,
     counters: Arc<NotificationCounters>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
+    mut shutdown: watch::Receiver<bool>,
+    handle: NotificationHandle,
+) -> Vec<recovery::PendingNotification> {
     use std::sync::atomic::Ordering;
+    let mut pending = Vec::new();
     loop {
         let req = tokio::select! {
             biased;
-            _ = shutdown.changed() => {
+            _ = async { if !*shutdown.borrow() { let _ = shutdown.changed().await; } } => {
+                rx.close();
                 // The emergency channel has a fixed capacity (64 by default).
                 // Flush all queued requests to disk without blocking producers.
                 while let Ok(req) = rx.try_recv() {
-                    if let Err(e) = store.spool_ai_async(recovery::PendingNotification::fresh(req)).await {
-                        counters.ai_spool_failed.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("[TEAL][notify][AI][ERROR] emergency shutdown spool failed: {e}");
+                    let job = recovery::PendingNotification::fresh(req);
+                    match store.spool_ai_async(job.clone()).await {
+                        Ok(()) => { counters.emergency_saved.fetch_add(1, Ordering::Relaxed); }
+                        Err(e) => {
+                            counters.ai_spool_failed.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("[TEAL][notify][AI][ERROR] emergency shutdown spool failed: {e}");
+                            pending.push(job);
+                        }
                     }
                 }
                 break;
@@ -200,23 +276,32 @@ async fn run_emergency_writer(
         {
             counters.ai_spool_failed.fetch_add(1, Ordering::Relaxed);
             eprintln!("[TEAL][notify][AI][ERROR] emergency spool failed: id={id:?} error={e}");
+            if handle.with_admission(|| ()).is_err() {
+                pending.push(recovery::PendingNotification::fresh(req));
+            }
             continue;
         }
+        counters.emergency_saved.fetch_add(1, Ordering::Relaxed);
         // Requeue in-process as soon as capacity is available. On shutdown the
         // saved emergency record stays for next-start recovery.
         let placed = tokio::select! {
             biased;
-            _ = shutdown.changed() => false,
-            result = ai_tx.send(req) => result.is_ok(),
+            _ = async { if !*shutdown.borrow() { let _ = shutdown.changed().await; } } => false,
+            result = ai_tx.reserve() => match result {
+                Ok(permit) => handle.with_admission(|| permit.send(req)).is_ok(),
+                Err(_) => false,
+            },
         };
         if placed {
             if let Err(e) = store.clear_spooled_async(id.clone()).await {
+                counters.increment_save_failed(NotificationKind::Ai);
                 eprintln!(
                     "[TEAL][notify][AI][WARN] emergency cleanup uncertain: id={id:?} error={e}"
                 );
             }
         }
     }
+    pending
 }
 
 pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime, &'static str> {
@@ -236,8 +321,12 @@ pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime,
     let counters = Arc::new(NotificationCounters::default());
     let handle = NotificationHandle::new(ai_tx.clone(), deny_tx, counters.clone())
         .with_emergency(emergency_tx);
-    let (sender_shutdown, sender_stop_rx) = tokio::sync::watch::channel(false);
-    let (emergency_shutdown, emergency_stop_rx) = tokio::sync::watch::channel(false);
+    let (stop, stop_rx) = watch::channel(false);
+    let dispatcher = Arc::new(aggregation::AggregationDispatcher::new(
+        handle.clone(), aggregation::AggregationConfig::default(),
+    ));
+    handle.install_aggregator(&dispatcher);
+    let sweeper = tokio::spawn(Arc::clone(&dispatcher).run_sweeper(stop_rx.clone()));
 
     let (ai_saved, deny_saved): (Vec<_>, Vec<_>) = restored.into_iter().partition(|job| {
         queue::NotificationKind::from_request(&job.request) == NotificationKind::Ai
@@ -248,7 +337,7 @@ pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime,
         config.clone(),
         counters.clone(),
         Some(Arc::clone(&storage)),
-        Some(sender_stop_rx.clone()),
+        Some(stop_rx.clone()),
         ai_saved,
     ));
     let deny_worker = tokio::spawn(ipc_client::run_sender_managed(
@@ -257,7 +346,7 @@ pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime,
         config.clone(),
         counters.clone(),
         Some(Arc::clone(&storage)),
-        Some(sender_stop_rx),
+        Some(stop_rx.clone()),
         deny_saved,
     ));
     let emergency_worker = tokio::spawn(run_emergency_writer(
@@ -265,17 +354,20 @@ pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime,
         ai_tx,
         Arc::clone(&storage),
         counters,
-        emergency_stop_rx,
+        stop_rx,
+        handle.clone(),
     ));
     publish_admin_recovery_store(&storage, &config);
     Ok(NotificationRuntime {
         handle,
-        ai_worker,
-        deny_worker,
-        emergency_worker,
-        sender_shutdown,
-        emergency_shutdown,
-        storage,
+        workers: Mutex::new(Some(Workers {
+            ai: ai_worker, deny: deny_worker, emergency: emergency_worker,
+            sweeper, stop, dispatcher, storage,
+        })),
+        completion: tokio::sync::Mutex::new(None),
         config,
     })
 }
+
+#[cfg(test)]
+mod lifecycle_tests;

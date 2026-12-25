@@ -14,19 +14,30 @@ fn deadline_error() -> io::Error {
     )
 }
 
+#[cfg(test)]
 pub(super) async fn persist_with_retry<F, Fut>(
     config: &NotificationTransportConfig,
+    save: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<()>>,
+{
+    persist_until(config, Instant::now() + config.shutdown_grace, save).await
+}
+
+pub(super) async fn persist_until<F, Fut>(
+    config: &NotificationTransportConfig,
+    deadline: Instant,
     mut save: F,
 ) -> io::Result<()>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = io::Result<()>>,
 {
-    // One budget across ALL save attempts and inter-attempt sleeps.
-    // This does not reset for the second or third attempt.
-    let deadline = Instant::now() + config.shutdown_grace;
     let mut last_error = io::Error::other("notification snapshot save was not attempted");
     for attempt in 0..config.shutdown_save_max_attempts {
+        if Instant::now() >= deadline { return Err(deadline_error()); }
         match timeout_at(deadline, save()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => last_error = error,
