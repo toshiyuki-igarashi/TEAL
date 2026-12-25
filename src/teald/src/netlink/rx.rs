@@ -245,6 +245,7 @@ impl<S: Send + 'static> RxWorker<S> {
         socket: S,
         decision: mpsc::Sender<TealNetlinkMessage>,
         audit: mpsc::Sender<TealNetlinkMessage>,
+        info: Option<mpsc::Sender<TealNetlinkMessage>>,
         mut receive: impl FnMut(&mut S) -> Received + Send + 'static,
     ) -> std::io::Result<Self> {
         let control = RxControl::default();
@@ -255,7 +256,7 @@ impl<S: Send + 'static> RxWorker<S> {
             let mut exit = ExitGuard { control: thread_control.clone(), clean_exit: false };
             // This mutex is used only for transport ownership. Control
             // never needs it, even when recv is waiting.
-            run_rx(&thread_control, decision, audit, || {
+            run_rx(&thread_control, decision, audit, info, || {
                 receive(&mut *thread_socket.lock().unwrap())
             });
             exit.clean_exit = true;
@@ -294,18 +295,24 @@ fn run_rx(
     control: &RxControl,
     decision: mpsc::Sender<TealNetlinkMessage>,
     audit: mpsc::Sender<TealNetlinkMessage>,
+    info: Option<mpsc::Sender<TealNetlinkMessage>>,
     mut receive: impl FnMut() -> Received,
 ) {
-    // Decision has only REQ input, so drop its sender once that lane is
-    // closed AND the current handoff has returned. The shared AUDIT queue
-    // must remain alive for INFO; C5c5d will manage its REQ drain separately.
+    // Drop REQ senders only after the current admitted handoff returns.
+    // In the managed split path the AUDIT REQ sender is independent of
+    // INFO, allowing the Audit REQ producer to finish before TX closes.
+    // The RX-only compatibility path still retains the shared sender.
     let mut decision = Some(decision);
+    let mut audit = Some(audit);
     loop {
         if control.expire_if_due() {
             break;
         }
         if control.shared.requests.snapshot().closed {
             decision.take();
+            if info.is_some() {
+                audit.take();
+            }
         }
         if control.shared.info.snapshot().closed {
             break;
@@ -348,7 +355,12 @@ fn run_rx(
             TealNetlinkMessage::Req(req) if (req.flags & 1) == 0 => {
                 decision.as_ref().expect("admitted REQ retains Decision sender")
             }
-            _ => &audit,
+            TealNetlinkMessage::Req(_) => {
+                audit.as_ref().expect("admitted AUDIT REQ retains sender")
+            }
+            TealNetlinkMessage::Info(_) => {
+                info.as_ref().or(audit.as_ref()).expect("INFO retains sender")
+            }
         };
         if handoff(control, sender, msg) {
             permit.complete();
@@ -399,6 +411,7 @@ mod tests {
             FakeTransport { input: input_rx, dropped: dropped.clone() },
             decision_tx,
             audit_tx,
+            None,
             |transport| match transport.input.recv_timeout(Duration::from_millis(10)) {
                 Ok(message) => message,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => Received::Idle,
@@ -511,13 +524,61 @@ mod tests {
     }
 
     #[test]
+    fn c5c5d2_split_req_eof_preserves_admitted_handoff_and_later_info() {
+        let (input, input_rx) = std_mpsc::channel();
+        let (decision_tx, mut decision) = mpsc::channel(1);
+        let (audit_tx, mut audit) = mpsc::channel(1);
+        let (info_tx, mut information) = mpsc::channel(1);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let worker = RxWorker::spawn(
+            FakeTransport { input: input_rx, dropped: dropped.clone() },
+            decision_tx, audit_tx, Some(info_tx),
+            |transport| match transport.input.recv_timeout(Duration::from_millis(10)) {
+                Ok(message) => message,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => Received::Idle,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => Received::Fatal("disconnected".into()),
+            },
+        ).unwrap();
+        let control = worker.control();
+        input.send(req(1, false)).unwrap();
+        assert_req(recv(&mut decision), 1);
+        input.send(req(2, true)).unwrap();
+        input.send(req(3, true)).unwrap();
+        until(|| control.snapshot().requests.in_flight() == 1
+            && control.snapshot().requests.completed == 2);
+        assert!(control.close_requests(Instant::now() + TEST_TIMEOUT));
+        assert!(!audit.is_closed());
+        assert_req(recv(&mut audit), 2);
+        assert_req(recv(&mut audit), 3);
+        until(|| audit.is_closed() && decision.is_closed());
+        assert!(matches!(audit.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+        assert!(control.snapshot().requests.is_clean());
+        assert!(!information.is_closed());
+        input.send(req(4, true)).unwrap();
+        input.send(info(5)).unwrap();
+        match recv(&mut information) {
+            TealNetlinkMessage::Info(TealInfo::TicketConsumed(info)) => {
+                assert_eq!(info.ticket_id, 5);
+            }
+            other => panic!("unexpected INFO lane message: {other:?}"),
+        }
+        until(|| control.snapshot().info.completed == 1);
+        assert_eq!(control.snapshot().requests_after_boundary, 1);
+        assert!(control.close_info());
+        let stopped = finish(worker);
+        assert!(information.is_closed());
+        assert!(stopped.joined_ok && stopped.progress.is_clean());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn c5c5c2_receive_in_progress_does_not_cross_admission_boundary() {
         let (decision_tx, mut decision) = mpsc::channel(1);
         let (audit_tx, _audit) = mpsc::channel(1);
         let (entered_tx, entered) = std_mpsc::channel();
         let (release, release_rx) = std_mpsc::channel();
         let mut first = true;
-        let worker = RxWorker::spawn((), decision_tx, audit_tx, move |_| {
+        let worker = RxWorker::spawn((), decision_tx, audit_tx, None, move |_| {
             if first {
                 first = false;
                 entered_tx.send(()).unwrap();
@@ -632,7 +693,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let (_tx, input) = std_mpsc::channel();
         let worker = RxWorker::spawn(
-            FakeTransport { input, dropped: dropped.clone() }, decision, audit,
+            FakeTransport { input, dropped: dropped.clone() }, decision, audit, None,
             |_| panic!("injected RX panic"),
         ).unwrap();
         let stopped = finish(worker);

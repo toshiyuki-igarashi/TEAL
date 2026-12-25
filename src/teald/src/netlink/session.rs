@@ -140,7 +140,7 @@ impl<R, T> NetlinkSession<R, T> {
 
     /// Call ONLY after all upstream TX-producing tasks (including Audit REQ
     /// and any startup/preload tasks) have stopped producing TX. Do not
-    /// wait for the shared Audit INFO channel to close to establish this.
+    /// wait for the independent Audit INFO channel to close to establish this.
     /// This checks the necessary local REQ handoff boundary as well.
     pub fn close_tx_after_producers_drained(&mut self) -> Result<(), SessionError> {
         self.poll();
@@ -291,7 +291,7 @@ mod tests {
         let rx_dropped = Arc::new(AtomicBool::new(false));
         let tx_dropped = Arc::new(AtomicBool::new(false));
         let receiver = rx::RxWorker::spawn(
-            TrackedDrop(rx_dropped.clone()), decision_tx, audit_tx,
+            TrackedDrop(rx_dropped.clone()), decision_tx, audit_tx, None,
             move |_| match input_rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(message) => message,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => rx::Received::Idle,

@@ -1083,7 +1083,7 @@ pub async fn init_socket() -> Result<(
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
 )> {
-    let (writer, decision, audit, _, _) = init_socket_inner(false, false).await?;
+    let (writer, decision, audit, _, _, _) = init_socket_inner(false, false, false).await?;
     Ok((writer, decision, audit))
 }
 
@@ -1096,26 +1096,30 @@ pub async fn init_socket_tracked_rx() -> Result<(
     mpsc::Receiver<TealNetlinkMessage>,
     NetlinkRxWorker,
 )> {
-    let (writer, decision, audit, rx, _) = init_socket_inner(true, false).await?;
+    let (writer, decision, audit, _, rx, _) = init_socket_inner(true, false, false).await?;
     Ok((writer, decision, audit, rx.expect("tracked RX requested")))
 }
 
-/// Optional managed transport. No normal-runtime integration yet.
+/// Optional managed transport with independent AUDIT REQ and INFO receivers.
+/// Order: writer, Decision REQ, Audit REQ, INFO, session.
+/// No normal-runtime integration yet.
 pub async fn init_socket_tracked() -> Result<(
     NlWriter,
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
+    mpsc::Receiver<TealNetlinkMessage>,
     ManagedNetlinkSession,
 )> {
-    let (writer, decision, audit, rx, tx) = init_socket_inner(true, true).await?;
+    let (writer, decision, audit, info, rx, tx) = init_socket_inner(true, true, true).await?;
     let session = session::NetlinkSession::new(rx.expect("tracked RX"), tx.expect("tracked TX"));
-    Ok((writer, decision, audit, session))
+    Ok((writer, decision, audit, info.expect("split INFO requested"), session))
 }
 
-async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool) -> Result<(
+async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool) -> Result<(
     NlWriter,
     mpsc::Receiver<TealNetlinkMessage>,
     mpsc::Receiver<TealNetlinkMessage>,
+    Option<mpsc::Receiver<TealNetlinkMessage>>,
     Option<NetlinkRxWorker>,
     Option<NetlinkTxWorker>,
 )> {
@@ -1315,6 +1319,12 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool) -> Result<(
     let ticket_transition = Arc::new(AtomicBool::new(false));
     let (tx_decision, rx_decision) = mpsc::channel(1024);
     let (tx_audit, rx_audit) = mpsc::channel(1024);
+    let (tx_info, rx_info) = if split_audit {
+        let (sender, receiver) = mpsc::channel(1024);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
 
     let (send_tx, tx_worker) = if tracked_tx {
         let (sender, receiver, control) = tx::TxSender::tracked(10240);
@@ -1351,9 +1361,9 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool) -> Result<(
         // If RX creation fails, dropping the writer closes the TX input;
         // no receiver thread was launched and no READY was published.
         let rx_worker = rx::RxWorker::spawn(
-            rx_sock, tx_decision, tx_audit, receive_tracked_rx,
+            rx_sock, tx_decision, tx_audit, tx_info, receive_tracked_rx,
         ).context("spawn tracked Netlink RX")?;
-        return Ok((nl_tx, rx_decision, rx_audit, Some(rx_worker), tx_worker));
+        return Ok((nl_tx, rx_decision, rx_audit, rx_info, Some(rx_worker), tx_worker));
     }
 
     // RX REGISTER supplied the kernel-owned runtime mode. Never send
@@ -1429,7 +1439,7 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool) -> Result<(
     });
 
     // 準備が整った nl_tx (Sender内包) を返す
-    Ok((nl_tx, rx_decision, rx_audit, None, None))
+    Ok((nl_tx, rx_decision, rx_audit, None, None, None))
 }
 
 // Bounded idle wakeup for managed RX only. The normal RX path and

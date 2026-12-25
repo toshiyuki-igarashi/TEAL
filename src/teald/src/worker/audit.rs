@@ -4,6 +4,9 @@
  *
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
+mod lifecycle;
+pub use lifecycle::{AuditLaneProgress, AuditWorkerLifecycle, AuditWorkerMonitor, AuditWorkerProgress};
+
 use anyhow::Result;
 use std::fs;
 use std::sync::atomic::Ordering;

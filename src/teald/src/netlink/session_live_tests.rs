@@ -65,11 +65,11 @@ async fn poll_until(
 }
 
 async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u32> {
-    let (writer, mut decision, mut audit, mut session) = init_socket_tracked().await?;
+    let (writer, mut decision, mut audit, mut info, mut session) = init_socket_tracked().await?;
     ensure_ready_supported()?;
     anyhow::ensure!(kernel_runtime_mode()? == 0, "REGISTER did not preserve AUDIT");
 
-    // Drain both actual receivers throughout the fixture. Only the test
+    // Drain all three actual receivers throughout the fixture. Only the test
     // path is forwarded to a bounded observation queue. No audit file is
     // written and no request is authorized by this fixture.
     let decision_task = tokio::spawn(async move {
@@ -81,19 +81,25 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
     });
     let (probe_tx, mut probes) = mpsc::channel::<Box<TealReq>>(64);
     let audit_task = tokio::spawn(async move {
-        let (mut reqs, mut infos) = (0u64, 0u64);
+        let mut reqs = 0u64;
         while let Some(message) = audit.recv().await {
-            match message {
-                TealNetlinkMessage::Req(req) => {
-                    reqs += 1;
-                    if req.target == PROBE_PATH && req.action == "READ" {
-                        probe_tx.try_send(req).expect("probe observation queue overflow");
-                    }
-                }
-                TealNetlinkMessage::Info(_) => infos += 1,
+            let TealNetlinkMessage::Req(req) = message else {
+                panic!("INFO routed into AUDIT REQ lane");
+            };
+            reqs += 1;
+            if req.target == PROBE_PATH && req.action == "READ" {
+                probe_tx.try_send(req).expect("probe observation queue overflow");
             }
         }
-        (reqs, infos)
+        reqs
+    });
+    let info_task = tokio::spawn(async move {
+        let mut infos = 0u64;
+        while let Some(message) = info.recv().await {
+            assert!(matches!(message, TealNetlinkMessage::Info(_)));
+            infos += 1;
+        }
+        infos
     });
 
     // The previous real daemon must already have committed this exact
@@ -151,6 +157,13 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
     println!("C5c5c5 REQ_DRAINED epoch={epoch} admitted={} after_boundary={}",
         boundary.rx.requests.admitted, boundary.rx.requests_after_boundary);
 
+    // EOF of both REQ lanes must be independent of INFO and TX closure.
+    let decision_count = tokio::time::timeout(STEP_TIMEOUT, decision_task).await??;
+    let reqs = tokio::time::timeout(STEP_TIMEOUT, audit_task).await??;
+    anyhow::ensure!(decision_count == 0 && reqs == boundary.rx.requests.completed
+        && !info_task.is_finished(), "independent REQ drain mismatch");
+    println!("C5c5d2 REQ_LANES_JOINED epoch={epoch} req={reqs} INFO remains open");
+
     // Model a previously admitted reservation, whose actual dispatch
     // is delayed until after the logical TX admission gate has closed.
     // The ACK receiver may wake before the dispatcher updates its
@@ -190,8 +203,7 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
     anyhow::ensure!(report.is_clean(), "unclean transport release: {report:?}");
     anyhow::ensure!(session.release().is_err(), "duplicate release succeeded");
     drop(writer);
-    let decision_count = tokio::time::timeout(STEP_TIMEOUT, decision_task).await??;
-    let (reqs, infos) = tokio::time::timeout(STEP_TIMEOUT, audit_task).await??;
+    let infos = tokio::time::timeout(STEP_TIMEOUT, info_task).await??;
     anyhow::ensure!(decision_count == 0 && reqs == report.rx.requests.completed
         && infos == report.rx.info.completed,
         "receiver count mismatch: decision={decision_count}, req={reqs}, info={infos}, report={report:?}");
