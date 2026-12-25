@@ -84,6 +84,8 @@ enum Commands {
     Start,
     /// Stop Enforce mode and start Audit mode
     Stop,
+    /// Request MPA-authorized daemon shutdown (execution not yet connected)
+    Shutdown,
     /// Show policy differences and security impact
     Diff {
         #[arg(long)]
@@ -261,6 +263,9 @@ fn main() -> Result<()> {
         }
         Commands::Stop => {
             run_signed_decision(DecisionKind::Stop, "", None)?;
+        }
+        Commands::Shutdown => {
+            run_signed_decision(DecisionKind::Shutdown, "", None)?;
         }
         Commands::Diff { html } => {
             cmd::diff::run(html.clone())?;
@@ -449,6 +454,10 @@ fn build_signed_decision_payload(
     // protocol identifier for management command recognition and signatures.
     let id = if id.eq_ignore_ascii_case("POLICY_UPDATE") {
         "POLICY_UPDATE"
+    } else if id.eq_ignore_ascii_case("SHUTDOWN")
+        && matches!(kind, DecisionKind::Approve | DecisionKind::Deny)
+    {
+        "SHUTDOWN"
     } else {
         id
     };
@@ -462,7 +471,10 @@ fn build_signed_decision_payload(
         anyhow::bail!("audit_id is only valid for management APPROVE/DENY");
     }
     if let Some(value) = audit_id {
-        Uuid::parse_str(value).context("Invalid audit_id UUID")?;
+        let uuid = Uuid::parse_str(value).context("Invalid audit_id UUID")?;
+        if is_mgmt_decision && id == "SHUTDOWN" && uuid.to_string() != value {
+            anyhow::bail!("SHUTDOWN audit_id must be a canonical UUID");
+        }
     }
 
     let is_policy_approval =
@@ -476,11 +488,11 @@ fn build_signed_decision_payload(
         anyhow::bail!("staged_hash is only valid for POLICY_UPDATE approval");
     }
 
-    if kind == DecisionKind::Flush {
+    if matches!(kind, DecisionKind::Flush | DecisionKind::Shutdown) {
         if !id.is_empty() {
-            anyhow::bail!("FLUSH does not accept an id");
+            anyhow::bail!("{} does not accept an id", kind.as_str());
         }
-        return Ok(("FLUSH:".into(), "FLUSH ".into()));
+        return Ok((format!("{}:", kind.as_str()), format!("{} ", kind.as_str())));
     }
 
     // 署名対象と送信コマンドを同じ条件で生成する
@@ -829,5 +841,34 @@ mod signed_flush_tests {
         assert!(
             build_signed_decision_payload(DecisionKind::Flush, "", None, Some("extra")).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod c5c5f1b_shutdown_cli_tests {
+    use super::*;
+    const AUDIT: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn c5c5f1b_shutdown_cli_request() {
+        let cli = Cli::try_parse_from(["teal-cli", "shutdown"]).unwrap();
+        assert!(matches!(cli.command, Commands::Shutdown));
+        assert!(Cli::try_parse_from(["teal-cli", "shutdown", "extra"]).is_err());
+        assert_eq!(build_signed_decision_payload(DecisionKind::Shutdown, "", None, None).unwrap(),
+            ("SHUTDOWN:".into(), "SHUTDOWN ".into()));
+        assert!(build_signed_decision_payload(DecisionKind::Shutdown, "extra", None, None).is_err());
+    }
+
+    #[test]
+    fn c5c5f1b_shutdown_cli_votes_bind_audit_id() {
+        for kind in [DecisionKind::Approve, DecisionKind::Deny] {
+            assert_eq!(
+                build_signed_decision_payload(kind, "shutdown", Some(AUDIT), None).unwrap(),
+                (format!("{}:SHUTDOWN:{AUDIT}", kind.as_str()),
+                 format!("{} SHUTDOWN {AUDIT} ", kind.as_str())));
+            assert!(build_signed_decision_payload(kind, "shutdown", None, None).is_err());
+            assert!(build_signed_decision_payload(kind, "shutdown", Some("invalid"), None).is_err());
+            assert!(build_signed_decision_payload(kind, "shutdown", Some(AUDIT), Some("hash")).is_err());
+        }
     }
 }

@@ -42,6 +42,7 @@ pub enum DecisionKind {
     Ticket,
     Start,
     Stop,
+    Shutdown,
     PolicyUpdate,
     Flush,
 }
@@ -54,6 +55,7 @@ impl DecisionKind {
             DecisionKind::Ticket => "TICKET",
             DecisionKind::Start => "START",
             DecisionKind::Stop => "STOP",
+            DecisionKind::Shutdown => "SHUTDOWN",
             DecisionKind::PolicyUpdate => "POLICY_UPDATE",
             DecisionKind::Flush => "FLUSH",
         }
@@ -64,7 +66,7 @@ pub fn is_mgmt_id(id: &str) -> bool {
     let id_upper = id.to_uppercase();
     matches!(
         id_upper.as_str(),
-        "START" | "STOP" | "POLICY_UPDATE" | "FLUSH"
+        "START" | "STOP" | "POLICY_UPDATE" | "FLUSH" | "SHUTDOWN"
     )
 }
 

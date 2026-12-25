@@ -626,6 +626,11 @@ impl EvidenceManager {
                 "system:mode/audit",
                 "stop".to_string(),
             ),
+            MgmtCtlKind::Shutdown => (
+                "request daemon shutdown",
+                "system:daemon/shutdown",
+                "shutdown".to_string(),
+            ),
             MgmtCtlKind::PolicyUpdate => (
                 "update policies",
                 "system:policy/update",

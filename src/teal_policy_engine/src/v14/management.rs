@@ -468,6 +468,17 @@ pub fn compile_management(
                         "management.controls.shutdown.mpa.threshold cannot be met independently of initiator UID {initiator}"
                     )));
                 }
+                // MpaState::is_fulfilled also requires ALL configured roles.
+                for role in &mpa.approver_roles {
+                    let role_uids = resolve_role_uids(
+                        role, "management.controls.shutdown.mpa.approver_roles",
+                    )?;
+                    if !role_uids.iter().any(|uid| uid != initiator) {
+                        return Err(CompileError::InvalidValue(format!(
+                            "management.controls.shutdown.mpa role {role} cannot be covered independently of initiator UID {initiator}"
+                        )));
+                    }
+                }
             }
             Some(control)
         }
@@ -601,12 +612,18 @@ mod notify_tests {
         ))).unwrap();
         assert!(compile_management(raw, &root_roles).is_err());
 
-        // Overlapping roles are permitted when every initiator still has a
-        // sufficient independent approver set. Runtime must reject self-votes.
-        let raw = serde_json::from_value(shutdown_json(Some(
+        // Although the threshold alone is reachable, every required role
+        // must be covered by independent approvers.
+        let raw: RawManagement = serde_json::from_value(shutdown_json(Some(
             shutdown_control(&["ops", "security"], &["ops", "security"], 1)
         ))).unwrap();
-        assert!(compile_management(raw, &roles()).is_ok());
+        assert!(compile_management(raw.clone(), &roles()).is_err());
+
+        // Overlap remains legal when independent voters cover every role.
+        let mut overlapping = roles();
+        overlapping.assignments.uid_roles.insert(1001, HashSet::from(["ops".into(), "security".into()]));
+        overlapping.assignments.uid_roles.insert(1002, HashSet::from(["ops".into(), "security".into()]));
+        assert!(compile_management(raw, &overlapping).is_ok());
     }
 
     #[test]

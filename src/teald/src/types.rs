@@ -487,6 +487,7 @@ mod c2a_approved_epoch_tests {
 pub enum MgmtCtlKind {
     Start,
     Stop,
+    Shutdown,
     PolicyUpdate,
     Flush,
 }
@@ -496,6 +497,7 @@ impl MgmtCtlKind {
         match self {
             MgmtCtlKind::Start => "START",
             MgmtCtlKind::Stop => "STOP",
+            MgmtCtlKind::Shutdown => "SHUTDOWN",
             MgmtCtlKind::PolicyUpdate => "POLICY_UPDATE",
             MgmtCtlKind::Flush => "FLUSH",
         }
@@ -513,6 +515,8 @@ pub struct MgmtPendingCtl {
     pub epoch: u32,
     pub mpa_state: MpaState, // MPAの承認状態
     pub timeout_minutes: u32,
+    /// Monotonic expiry for SHUTDOWN only; never serialized or renewed.
+    pub shutdown_deadline: Option<Instant>,
 }
 
 // 3. SlowState は、この単一の Option を持つように変更

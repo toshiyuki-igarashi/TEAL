@@ -1306,7 +1306,7 @@ mod c5c5d3_tests {
         let pending_ctl = MgmtPendingCtl {
             kind: MgmtCtlKind::Stop, initiator_uid: 1001, initiator_user: "tealadmin".into(),
             audit_id: "ctl-audit".into(), target_hash: "-".into(), epoch: 37,
-            mpa_state: Default::default(), timeout_minutes: 30,
+            mpa_state: Default::default(), timeout_minutes: 30, shutdown_deadline: None,
         };
         vec![
             (InternalEvent::MpaApproved { draft: draft.clone(), ticket }, LogType::TicketIssued),
