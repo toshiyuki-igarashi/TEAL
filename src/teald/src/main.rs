@@ -416,7 +416,7 @@ async fn main() -> Result<()> {
     };
 
     // Install the global notification transport before AI workers can run.
-    EvidenceManager::init(1024, ai_runtime);
+    EvidenceManager::init(1024, ai_runtime)?;
 
     // ソケット配置ディレクトリの作成と権限設定
     if let Err(e) = std::fs::create_dir_all(TEAL_SOCKET_ROOT) {

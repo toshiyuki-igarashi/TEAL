@@ -6,6 +6,8 @@
  */
 
 mod context;
+mod lifecycle;
+pub use lifecycle::EvidenceShutdownReport;
 pub mod schema;
 mod storage;
 
@@ -24,7 +26,6 @@ use sha2::{Digest, Sha256};
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio::task;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use teal_policy_engine::types::Effect;
@@ -51,45 +52,50 @@ static AI_EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// 監査ログ管理マネージャー
 /// メインスレッドとログ書き込みタスク（バックグラウンド）をつなぐ役割を持つ
-pub struct EvidenceManager {
-    /// ログエントリをバックグラウンドタスクへ送るための送信端
-    /// バッファがいっぱいの場合は、送信側で待機(backpressure)が発生する
-    tx: Mutex<Option<mpsc::Sender<AuditLogEntry>>>,
-    writer_handle: Mutex<Option<JoinHandle<()>>>,
+enum EvidenceBackend {
+    Managed(lifecycle::ManagedEvidence),
+    // Existing audit integration tests intentionally observe queue handoffs
+    // without a file writer or global singleton.
+    #[cfg(test)]
+    Isolated(Mutex<Option<mpsc::Sender<AuditLogEntry>>>),
 }
 
+pub struct EvidenceManager {
+    backend: EvidenceBackend,
+}
+
+// Serialize startup before constructing any worker, including AI workers.
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
 impl EvidenceManager {
-    const FLUSH_INTERVAL_MS: u64 = 1000; // 1秒
+    const FLUSH_INTERVAL_MS: u64 = 1000;
 
-    /// 初期化関数 (main.rs の冒頭で一度だけ呼ぶ)
-    pub fn init(buffer_size: usize, ai_runtime: Option<AiRuntime>) {
-        let (tx, mut rx) = mpsc::channel(buffer_size);
+    pub fn init(buffer_size: usize, ai_runtime: Option<AiRuntime>) -> io::Result<()> {
+        let _init = INIT_LOCK.lock().map_err(|_| io::Error::other("Evidence init lock poisoned"))?;
+        if GLOBAL_MANAGER.get().is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "EvidenceManager is already initialized"));
+        }
 
-        // AI無効時はキューとワーカーを生成しない。
-        let ai_tx = ai_runtime.map(|runtime| {
+        let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        // Construct channels first, but do not spawn AI tasks until successful
+        // Evidence startup. C5c5e3 will manage those tasks independently.
+        let (ai_tx, ai_start) = if let Some(runtime) = ai_runtime {
             let (ai_tx, ai_rx) = mpsc::channel::<AiEvent>(runtime.event_queue_capacity);
             let (analysis_tx, analysis_rx) = mpsc::channel(runtime.analysis_queue_capacity);
             let collector = AiCollector::new(get_hostname(), runtime.collector);
+            (Some(ai_tx), Some((collector, ai_rx, analysis_tx, runtime.engine, analysis_rx)))
+        } else {
+            (None, None)
+        };
 
-            task::spawn(collector.run(ai_rx, analysis_tx));
-            task::spawn(run_ai_analysis_worker(runtime.engine, analysis_rx));
-            ai_tx
-        });
-
-        // 1. ログ書き込みタスク
-        let writer_handle = task::spawn(async move {
-            while let Some(entry) = rx.recv().await {
-                if let Err(e) = storage::write_log(&entry) {
-                    if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired | LogType::EpochMismatch) {
-                        crate::types::INFO_WRITE_FAILED.fetch_add(1, Ordering::Relaxed);
-                    }
-                    eprintln!("{}[ERROR] Log Write Error: {}", ktime_prefix(), e);
-                    continue;
-                }
-
-                // AIが有効なときだけ変換・配送する。
+        let managed = lifecycle::ManagedEvidence::start(
+            buffer_size,
+            Arc::new(storage::FileStorage::default()),
+            Some(sighup),
+            std::time::Duration::from_millis(Self::FLUSH_INTERVAL_MS),
+            move |entry| {
                 if let Some(ai_tx) = &ai_tx {
-                    if let Some(ai_event) = collect_ai_event(&entry) {
+                    if let Some(ai_event) = collect_ai_event(entry) {
                         match ai_tx.try_send(ai_event) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -101,55 +107,21 @@ impl EvidenceManager {
                         }
                     }
                 }
-            }
-        });
-
-        // 2. 定期同期タスク (1秒おき)
-        task::spawn(async move {
-            let mut interval =
-                tokio::time::interval(tokio::time::Duration::from_millis(Self::FLUSH_INTERVAL_MS));
-            loop {
-                interval.tick().await;
-                if let Err(e) = storage::force_flush() {
-                    eprintln!("{}[ERROR] Log Flush Error: {}", ktime_prefix(), e);
+            },
+            |entry| {
+                if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired | LogType::EpochMismatch) {
+                    crate::types::INFO_WRITE_FAILED.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-        });
-
-        // 3. SIGHUP 監視タスク (ローテーション用)
-        // EvidenceManagerの責務として「ログの鮮度と継続性」を管理する
-        task::spawn(async move {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sighup = signal(SignalKind::hangup()).expect("Failed to setup SIGHUP handler");
-
-            loop {
-                sighup.recv().await;
-                eprintln!(
-                    "{}[INFO] SIGHUP received. Reopening audit log...",
-                    ktime_prefix()
-                );
-                if let Err(e) = storage::reopen_log() {
-                    eprintln!(
-                        "{}[ERROR] Failed to rotate log via SIGHUP: {}",
-                        ktime_prefix(),
-                        e
-                    );
-                }
-            }
-        });
-
-        // GLOBAL_MANAGER にセット (2回呼ぶとパニックまたはエラーになる)
-        GLOBAL_MANAGER
-            .set(EvidenceManager {
-                tx: Mutex::new(Some(tx)),
-                writer_handle: Mutex::new(Some(writer_handle)),
-            })
-            .unwrap_or_else(|_| {
-                eprintln!(
-                    "{}[ERROR]EvidenceManager is already initialized!",
-                    ktime_prefix()
-                );
-            });
+            },
+        )?;
+        // INIT_LOCK guarantees exclusive publication.
+        GLOBAL_MANAGER.set(Self { backend: EvidenceBackend::Managed(managed) })
+            .unwrap_or_else(|_| unreachable!("Evidence init serialized"));
+        if let Some((collector, ai_rx, analysis_tx, engine, analysis_rx)) = ai_start {
+            task::spawn(collector.run(ai_rx, analysis_tx));
+            task::spawn(run_ai_analysis_worker(engine, analysis_rx));
+        }
+        Ok(())
     }
 
     // ==========================================
@@ -231,7 +203,7 @@ impl EvidenceManager {
     #[cfg(test)]
     pub(crate) fn isolated_test_manager(capacity: usize) -> (Self, mpsc::Receiver<AuditLogEntry>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (Self { tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None) }, rx)
+        (Self { backend: EvidenceBackend::Isolated(Mutex::new(Some(tx))) }, rx)
     }
 
     /// 便利関数: インスタンス取得すら隠蔽して直接ログを打てるようにする
@@ -734,43 +706,57 @@ impl EvidenceManager {
 
     /// Success means queue admission, not persistence or fsync.
     async fn send_entry_checked(&self, entry: AuditLogEntry) -> anyhow::Result<()> {
-        let tx = self.tx.lock()
-            .map_err(|_| anyhow::anyhow!("EvidenceManager lock poisoned"))?
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Audit event produced after logger shutdown"))?;
-        tx.send(entry).await
-            .map_err(|_| anyhow::anyhow!("Evidence writer channel closed"))
-    }
-
-    pub async fn shutdown_global() -> std::io::Result<()> {
-        let manager = Self::instance();
-
-        // 送信側を破棄し、チャネルを閉じる
-        manager
-            .tx
-            .lock()
-            .map_err(|_| std::io::Error::other("Evidence tx lock poisoned"))?
-            .take();
-
-        // 書き込みワーカーの JoinHandle を取得
-        let handle = manager
-            .writer_handle
-            .lock()
-            .map_err(|_| std::io::Error::other("Evidence writer lock poisoned"))?
-            .take();
-
-        // キュー内のログがすべて書き込まれるまで待つ
-        if let Some(handle) = handle {
-            handle
-                .await
-                .map_err(|e| std::io::Error::other(format!("Evidence writer task failed: {e}")))?;
+        match &self.backend {
+            EvidenceBackend::Managed(managed) => managed.send(entry).await,
+            #[cfg(test)]
+            EvidenceBackend::Isolated(root) => {
+                let tx = root.lock()
+                    .map_err(|_| anyhow::anyhow!("EvidenceManager lock poisoned"))?
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Audit event produced after logger shutdown"))?;
+                tx.send(entry).await
+                    .map_err(|_| anyhow::anyhow!("Evidence writer channel closed"))
+            }
         }
-
-        // 最後にバッファとファイルを同期する
-        storage::force_flush()?;
-
-        Ok(())
     }
+
+    fn managed(&self) -> io::Result<&lifecycle::ManagedEvidence> {
+        match &self.backend {
+            EvidenceBackend::Managed(managed) => Ok(managed),
+            #[cfg(test)]
+            EvidenceBackend::Isolated(_) => Err(io::Error::other("isolated Evidence has no persistence worker")),
+        }
+    }
+
+    /// Close only after all upstream audit producers are drained.
+    pub fn close_admission(&self) -> io::Result<()> {
+        self.managed()?.close()
+    }
+
+    /// Queue/write progress; completed records have not necessarily been synced.
+    pub fn progress(&self) -> io::Result<crate::shutdown::worker::WorkerProgress> {
+        Ok(self.managed()?.progress())
+    }
+
+    /// The future coordinator supplies its existing absolute deadline.
+    /// A timeout does not cancel I/O or discard the original join outcome.
+    pub async fn shutdown_until(&self, deadline: std::time::Instant) -> io::Result<EvidenceShutdownReport> {
+        self.managed()?.shutdown_until(deadline).await
+    }
+
+    /// Compatibility entry point for the current main, pending C5c5f2.
+    pub async fn shutdown_global() -> io::Result<()> {
+        let managed = Self::instance().managed()?;
+        managed.close()?;
+        let report = managed.wait().await?;
+        eprintln!("[TEAL][evidence] shutdown: {report:?}");
+        if report.is_clean() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("Evidence shutdown incomplete: {report:?}")))
+        }
+    }
+
 }
 
 /// ホスト名を取得 (簡易実装)
@@ -1410,17 +1396,16 @@ mod c4d4_ticket_info_evidence_tests {
 
     #[tokio::test]
     async fn c4d4_evidence_admission_reports_queue_failure() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let manager = EvidenceManager {
-            tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None),
-        };
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
         let entry = || EvidenceManager::fast_path_entry(LogType::TicketConsumed, &wire_info(), None).unwrap();
         manager.send_entry_checked(entry()).await.unwrap();
         let queued = rx.recv().await.unwrap();
         assert_eq!(queued.epoch, 15);
         drop(rx);
         assert!(manager.send_entry_checked(entry()).await.is_err());
-        manager.tx.lock().unwrap().take();
+        if let EvidenceBackend::Isolated(root) = &manager.backend {
+            root.lock().unwrap().take();
+        }
         assert!(manager.send_entry_checked(entry()).await.is_err());
     }
 }
@@ -1434,10 +1419,7 @@ mod c5c3_resolved_evidence_tests {
 
     #[tokio::test]
     async fn c5c3_evidence_preserves_response_and_reports_admission_failure() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let manager = EvidenceManager {
-            tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None),
-        };
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
         let at = chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap();
         let req = Request::from_teal_req(TealReq {
             trans_id: 42, uid: 1001, action: "READ".into(), ..Default::default()
@@ -1566,10 +1548,7 @@ mod c5c4_mpa_requirement_tests {
         let removed = ResolvedAuditPolicy::capture(22, Some(&rule), at);
         drop(rule);
 
-        let (tx, mut rx) = mpsc::channel(1);
-        let manager = EvidenceManager {
-            tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None),
-        };
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
         for (policy, epoch, kind, primary, log, threshold, roles, grant) in [
             (original.clone(), 20, ResolvedDecisionKind::NeedApproval, ResponseQueueOutcome::DenyQueued,
              LogType::AccessDenied, 1, HashSet::from(["security_officer".into()]), None),

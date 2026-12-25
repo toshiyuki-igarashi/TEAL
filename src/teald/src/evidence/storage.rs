@@ -4,95 +4,76 @@
  *
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
+use super::lifecycle::EvidenceStorage;
 use super::schema::AuditLogEntry;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::sync::{OnceLock, RwLock, RwLockWriteGuard};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
-/// グローバルなログライター保持。
-/// OnceLock で場所を固定し、RwLock で中身（BufWriter）の交換を許可する。
-static LOG_WRITER: OnceLock<RwLock<BufWriter<File>>> = OnceLock::new();
 const LOG_PATH: &str = "/var/log/teal/audit.jsonl";
 
-/// 内部ヘルパー：書き込み用ガードを安全に取得する（遅延初期化付き）
-fn get_writer_mut() -> io::Result<RwLockWriteGuard<'static, BufWriter<File>>> {
-    // すでに初期化済みなら、ロックを取得して返す (毎回実行されるが高速)
-    if let Some(rwlock) = LOG_WRITER.get() {
-        return rwlock
-            .write()
-            .map_err(|_| io::Error::other("Audit log lock poisoned"));
+/// Owned by one Evidence runtime. The mutex serializes write/sync/rotation,
+/// and no guard is held across async work. Preserve lazy file opening.
+pub(crate) struct FileStorage {
+    path: PathBuf,
+    writer: Mutex<Option<BufWriter<File>>>,
+}
+
+impl Default for FileStorage {
+    fn default() -> Self {
+        Self::new(LOG_PATH)
+    }
+}
+
+impl FileStorage {
+    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), writer: Mutex::new(None) }
     }
 
-    // --- 初回アクセス時のみ実行される初期化ロジック ---
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(LOG_PATH)?;
+    fn open(&self) -> io::Result<BufWriter<File>> {
+        Ok(BufWriter::new(OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?))
+    }
 
-    let writer = RwLock::new(BufWriter::new(file));
+    fn with_writer<T>(&self, f: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
+        let mut guard = self.writer.lock()
+            .map_err(|_| io::Error::other("Audit log lock poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(self.open()?);
+        }
+        f(guard.as_mut().expect("writer initialized"))
+    }
 
-    // OnceLockにセット (他スレッドとの競合時はセットせず既存の物を使う)
-    let _ = LOG_WRITER.set(writer);
-
-    // セットされた箱から改めてロックを取得して返す
-    LOG_WRITER
-        .get()
-        .ok_or_else(|| io::Error::other("Logger initialization race condition"))?
-        .write()
-        .map_err(|_| io::Error::other("Audit log lock poisoned after init"))
+    fn sync_writer(writer: &mut BufWriter<File>) -> io::Result<()> {
+        writer.flush()?;
+        writer.get_ref().sync_all()
+    }
 }
 
-/// ログ書き込み
-/// JSON全体をメモリ上で構築してからファイルに書き込む
-pub fn write_log(entry: &AuditLogEntry) -> io::Result<()> {
-    // 1. 完全なJSONレコードをメモリ上で生成
-    let mut record = serde_json::to_vec(entry)
-        .map_err(|e| io::Error::other(format!("JSON serialisation error: {}", e)))?;
+impl EvidenceStorage for FileStorage {
+    fn write(&self, entry: &AuditLogEntry) -> io::Result<()> {
+        // Serialize a complete JSONL record before locking the file.
+        let mut record = serde_json::to_vec(entry)
+            .map_err(|e| io::Error::other(format!("JSON serialisation error: {e}")))?;
+        record.push(b'\n');
+        self.with_writer(|writer| writer.write_all(&record))
+    }
 
-    // 2. JSONL形式の改行を追加
-    record.push(b'\n');
+    fn sync(&self) -> io::Result<()> {
+        self.with_writer(Self::sync_writer)
+    }
 
-    // 3. 書き込みロックを取得
-    let mut guard = get_writer_mut()?;
-
-    // 4. 完成済みレコードを書き込む
-    guard.write_all(&record)?;
-
-    Ok(())
-}
-
-/// 定期的な強制フラッシュ (sync_all)
-/// ※ これを別スレッドから 1秒〜数秒おきに呼ぶ
-pub fn force_flush() -> io::Result<()> {
-    // 1. 書き込みロックを取得
-    let mut writer = get_writer_mut()?;
-
-    // 2. まず BufWriter のメモリバッファを OS のページキャッシュへ送る
-    writer.flush()?;
-
-    // 3. get_ref() で内部の File にアクセスし、
-    //    OS のページキャッシュから物理ディスクへの同期（fsync）を強制する
-    writer.get_ref().sync_all()?;
-
-    Ok(())
-}
-
-/// ログファイルを閉じて、新しいファイルで開き直す（ローテーション）
-pub fn reopen_log() -> io::Result<()> {
-    // 1. 書込ロックを取得。この間、他のスレッドによる log_event は待機状態になる
-    let mut writer_guard = get_writer_mut()?;
-
-    // 2. 既存のバッファを強制フラッシュしてディスクに確実に書き出す
-    writer_guard.flush()?;
-
-    // 3. 新しいファイルを開く (logrotateによって古いファイルはリネーム済みの想定)
-    let new_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(LOG_PATH)?;
-
-    // 4. 中身を入れ替える！ (古い BufWriter はここでドロップされる)
-    *writer_guard = BufWriter::new(new_file);
-
-    Ok(())
+    fn rotate(&self) -> io::Result<()> {
+        self.with_writer(|writer| {
+            // The old file must be synced before we release it. Failure of
+            // either sync or open leaves the old writer installed.
+            Self::sync_writer(writer)?;
+            let new_writer = self.open()?;
+            *writer = new_writer;
+            Ok(())
+        })
+    }
 }
