@@ -20,6 +20,12 @@
         "stop":  { "$ref": "#/$defs/control" },
         "policy_update": { "$ref": "#/$defs/control" },
         "flush": { "$ref": "#/$defs/control" },
+        "shutdown": {
+          "allOf": [
+            { "$ref": "#/$defs/control" },
+            { "properties": { "mpa": { "properties": { "enabled": { "const": true } } } } }
+          ]
+        },
         "notify": { "$ref": "#/$defs/control" },
         "guard_verify": {
           "allOf": [

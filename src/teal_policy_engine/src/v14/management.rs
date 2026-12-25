@@ -27,6 +27,10 @@ pub struct RawMgmtControls {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush: Option<RawMgmtControl>,
 
+    /// Optional, explicitly MPA-protected daemon shutdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown: Option<RawMgmtControl>,
+
     /// 未配送通知管理。省略時は管理操作を許可しない (fail-closed)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<RawMgmtControl>,
@@ -81,6 +85,7 @@ pub struct CompiledMgmtControls {
     pub stop: CompiledMgmtControl,
     pub policy_update: Option<CompiledMgmtControl>,
     pub flush: Option<CompiledMgmtControl>,
+    pub shutdown: Option<CompiledMgmtControl>,
     /// None は notify 管理操作を許可しないことを表す。
     pub notify: Option<CompiledMgmtControl>,
     pub guard_verify: Option<CompiledMgmtControl>,
@@ -417,12 +422,65 @@ pub fn compile_management(
         None => None,
     };
 
+    // SHUTDOWN is optional for compatibility, but never a single-party action.
+    // A valid configuration must be satisfiable for each eligible initiator
+    // using distinct, non-root approver UIDs other than that initiator.
+    let shutdown = match raw.controls.shutdown {
+        Some(c) => {
+            if !c.mpa.enabled {
+                return Err(CompileError::InvalidValue(
+                    "management.controls.shutdown.mpa.enabled must be true".into(),
+                ));
+            }
+            let control = compile_control(
+                "shutdown",
+                c,
+                &mut warnings,
+                &mut resolve_role_uids,
+            )?;
+            if control.initiator_uids.contains(&0) {
+                return Err(CompileError::InvalidValue(
+                    "management.controls.shutdown must not authorize UID 0".into(),
+                ));
+            }
+            let CompiledMgmtMpa::Enabled(mpa) = &control.mpa else {
+                return Err(CompileError::InvalidValue(
+                    "management.controls.shutdown requires MPA".into(),
+                ));
+            };
+            let mut approver_uids = HashSet::new();
+            for role in &mpa.approver_roles {
+                approver_uids.extend(resolve_role_uids(
+                    role,
+                    "management.controls.shutdown.mpa.approver_roles",
+                )?);
+            }
+            if approver_uids.contains(&0) {
+                return Err(CompileError::InvalidValue(
+                    "management.controls.shutdown must not authorize UID 0 as approver".into(),
+                ));
+            }
+            for initiator in &control.initiator_uids {
+                let independent_count =
+                    approver_uids.iter().filter(|uid| *uid != initiator).count();
+                if independent_count < mpa.threshold as usize {
+                    return Err(CompileError::InvalidValue(format!(
+                        "management.controls.shutdown.mpa.threshold cannot be met independently of initiator UID {initiator}"
+                    )));
+                }
+            }
+            Some(control)
+        }
+        None => None,
+    };
+
     let compiled = CompiledManagement {
         controls: CompiledMgmtControls {
             start,
             stop,
             policy_update,
             flush,
+            shutdown,
             notify,
             guard_verify,
         },
@@ -480,6 +538,95 @@ mod notify_tests {
             value["controls"]["guard_verify"] = control;
         }
         value
+    }
+
+    fn shutdown_json(control: Option<Value>) -> Value {
+        let mut value = management_json(None);
+        if let Some(control) = control {
+            value["controls"]["shutdown"] = control;
+        }
+        value
+    }
+
+    fn shutdown_control(initiators: &[&str], approvers: &[&str], threshold: u32) -> Value {
+        json!({
+            "initiator_roles": initiators,
+            "mpa": {"enabled": true, "threshold": threshold,
+                "approver_roles": approvers, "timeout_minutes": 30}
+        })
+    }
+
+    #[test]
+    fn c5c5f1_shutdown_optional_and_requires_mpa() {
+        let raw: RawManagement = serde_json::from_value(shutdown_json(None)).unwrap();
+        assert!(raw.controls.shutdown.is_none());
+        assert!(serde_json::to_value(&raw).unwrap()["controls"].get("shutdown").is_none());
+        let (compiled, _) = compile_management(raw, &roles()).unwrap();
+        assert!(compiled.controls.shutdown.is_none());
+
+        let raw = serde_json::from_value(shutdown_json(Some(
+            shutdown_control(&["ops"], &["security"], 1)
+        ))).unwrap();
+        let (compiled, _) = compile_management(raw, &roles()).unwrap();
+        let control = compiled.controls.shutdown.unwrap();
+        assert_eq!(control.initiator_uids, HashSet::from([1001]));
+        let CompiledMgmtMpa::Enabled(mpa) = control.mpa else { panic!("MPA required") };
+        assert_eq!(mpa.threshold, 1);
+        assert_eq!(mpa.approver_roles, HashSet::from(["security".into()]));
+        assert_eq!(mpa.timeout_minutes, 30);
+    }
+
+    #[test]
+    fn c5c5f1_shutdown_rejects_invalid_or_non_independent_mpa() {
+        for control in [
+            json!({"initiator_roles": ["ops"], "mpa": {"enabled": false}}),
+            shutdown_control(&["ops"], &["ops"], 1),
+            shutdown_control(&["ops"], &["ops", "security"], 2),
+            shutdown_control(&["ops", "security"], &["security"], 1),
+            shutdown_control(&["ops"], &["security"], 0),
+            shutdown_control(&["ops"], &["nonexistent"], 1),
+        ] {
+            let raw = serde_json::from_value(shutdown_json(Some(control))).unwrap();
+            assert!(compile_management(raw, &roles()).is_err());
+        }
+
+        let mut root_roles = roles();
+        root_roles.assignments.uid_roles.insert(0, HashSet::from(["ops".into()]));
+        let raw = serde_json::from_value(shutdown_json(Some(
+            shutdown_control(&["ops"], &["security"], 1)
+        ))).unwrap();
+        assert!(compile_management(raw, &root_roles).is_err());
+        let raw = serde_json::from_value(shutdown_json(Some(
+            shutdown_control(&["security"], &["ops"], 1)
+        ))).unwrap();
+        assert!(compile_management(raw, &root_roles).is_err());
+
+        // Overlapping roles are permitted when every initiator still has a
+        // sufficient independent approver set. Runtime must reject self-votes.
+        let raw = serde_json::from_value(shutdown_json(Some(
+            shutdown_control(&["ops", "security"], &["ops", "security"], 1)
+        ))).unwrap();
+        assert!(compile_management(raw, &roles()).is_ok());
+    }
+
+    #[test]
+    fn c5c5f1_shutdown_schema_requires_enabled_complete_mpa() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../schema/management_v1_0.schema.json"
+        )).unwrap();
+        let validate = |value| crate::schema::validate_against_schema(&value, &schema);
+        assert!(validate(shutdown_json(None)).is_ok());
+        assert!(validate(shutdown_json(Some(
+            shutdown_control(&["ops"], &["security"], 1)
+        ))).is_ok());
+        for control in [
+            json!({"initiator_roles": ["ops"], "mpa": {"enabled": false}}),
+            json!({"initiator_roles": ["ops"], "mpa": {"enabled": true}}),
+            shutdown_control(&["ops"], &["security"], 0),
+            shutdown_control(&["ops"], &[], 1),
+        ] {
+            assert!(validate(shutdown_json(Some(control))).is_err());
+        }
     }
 
     #[test]
