@@ -7,17 +7,17 @@
 
 //! C5c5d2: independently drain the three managed audit inputs.
 //! Upstream producers own admission closure. EOF, not queue length or a
-//! shutdown signal, closes each consumer gate. C5c5d3 will propagate all
-//! handler/evidence results; a completed permit here means handler return
-//! without a known failure, not successful evidence handoff or persistence.
+//! shutdown signal, closes each consumer gate. C5c5d3 propagates required
+//! handoff results and separates skips from queue admission and failures.
+//! This is not disk persistence or notification delivery.
 
-use super::{handle_audit_req, handle_internal_event, handle_kernel_info, suppress_drain_request};
+use super::{handle_audit_req, handle_internal_event, handle_kernel_info, suppress_drain_request, AuditOutcome};
 use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::shutdown::worker::{WorkerGate, WorkerProgress};
 use crate::types::{is_drain, InternalEvent, INFO_PROCESS_FAILED};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -25,9 +25,51 @@ use tokio::task::JoinSet;
 // managed-path initial limit, to be measured during regression testing.
 const MAX_LANE_TASKS: usize = 64;
 
+/// Counts of joined, explicitly returned handler outcomes. During runtime
+/// they can lag WorkerGate counters until the JoinSet is reaped. At a
+/// drained boundary all returned outcomes have been collected. Panics
+/// and cancelled work remain in WorkerProgress and child_join_failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuditOutcomeCounts {
+    pub evidence_queued: u64,
+    pub notification_submitted: u64,
+    pub notification_failed: u64,
+    pub drain_skipped: u64,
+    pub epoch_skipped: u64,
+    pub evidence_failed: u64,
+    pub enrichment_failed: u64,
+    pub unexpected_message: u64,
+    pub test_hook_failed: u64,
+}
+
+impl AuditOutcomeCounts {
+    fn record(&mut self, outcome: AuditOutcome) {
+        let counter = match outcome {
+            AuditOutcome::EvidenceQueued => &mut self.evidence_queued,
+            AuditOutcome::NotificationSubmitted | AuditOutcome::NotificationFailed => {
+                // The audit record was queued even if subsequent notification failed.
+                self.evidence_queued = self.evidence_queued.saturating_add(1);
+                if outcome == AuditOutcome::NotificationSubmitted {
+                    &mut self.notification_submitted
+                } else {
+                    &mut self.notification_failed
+                }
+            }
+            AuditOutcome::DrainSkipped => &mut self.drain_skipped,
+            AuditOutcome::EpochSkipped => &mut self.epoch_skipped,
+            AuditOutcome::EvidenceFailed => &mut self.evidence_failed,
+            AuditOutcome::EnrichmentFailed => &mut self.enrichment_failed,
+            AuditOutcome::UnexpectedMessage => &mut self.unexpected_message,
+            AuditOutcome::TestHookFailed => &mut self.test_hook_failed,
+        };
+        *counter = (*counter).saturating_add(1);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditLaneProgress {
     pub work: WorkerProgress,
+    pub outcomes: AuditOutcomeCounts,
     pub children_joined: bool,
     pub child_join_failed: bool,
 }
@@ -39,7 +81,8 @@ impl AuditLaneProgress {
         self.children_joined && self.work.is_drained()
     }
 
-    /// Only C5c5d2 lifecycle accounting, NOT complete audit delivery success.
+    /// Required local handoffs succeeded or were intentionally skipped.
+    /// Not proof of persistence, upstream completeness or notification delivery.
     pub fn handlers_finished_without_known_failure(self) -> bool {
         self.is_drained() && self.work.is_clean() && !self.child_join_failed
     }
@@ -71,6 +114,7 @@ struct Lane {
     gate: WorkerGate,
     children_joined: AtomicBool,
     child_join_failed: AtomicBool,
+    outcomes: Mutex<AuditOutcomeCounts>,
 }
 
 impl Lane {
@@ -79,15 +123,19 @@ impl Lane {
         let children_joined = self.children_joined.load(Ordering::Acquire);
         AuditLaneProgress {
             work: self.gate.snapshot(),
+            outcomes: *self.outcomes.lock().unwrap(),
             children_joined,
             child_join_failed: self.child_join_failed.load(Ordering::Acquire),
         }
     }
 
-    fn record_join(&self, joined: Result<(), tokio::task::JoinError>) {
-        if let Err(error) = joined {
-            self.child_join_failed.store(true, Ordering::Release);
-            eprintln!("[ERROR] Audit handler join failed: {error}");
+    fn record_join(&self, joined: Result<AuditOutcome, tokio::task::JoinError>) {
+        match joined {
+            Ok(outcome) => self.outcomes.lock().unwrap().record(outcome),
+            Err(error) => {
+                self.child_join_failed.store(true, Ordering::Release);
+                eprintln!("[ERROR] Audit handler join failed: {error}");
+            }
         }
     }
 }
@@ -147,14 +195,15 @@ impl AuditWorkerLifecycle {
                 async move {
                     match message {
                         TealNetlinkMessage::Req(req) => {
-                            if !suppressed {
-                                handle_audit_req(*req, writer).await;
+                            if suppressed {
+                                AuditOutcome::DrainSkipped
+                            } else {
+                                handle_audit_req(*req, writer).await
                             }
-                            true // C5c5d3: propagate handler result.
                         }
                         TealNetlinkMessage::Info(_) => {
                             eprintln!("[ERROR] INFO on Audit REQ lane");
-                            false
+                            AuditOutcome::UnexpectedMessage
                         }
                     }
                 }
@@ -165,20 +214,19 @@ impl AuditWorkerLifecycle {
                         if let Err(error) = handle_kernel_info(info).await {
                             INFO_PROCESS_FAILED.fetch_add(1, Ordering::Relaxed);
                             eprintln!("[ERROR] Info processing failed: {error}");
-                            false
+                            AuditOutcome::EvidenceFailed
                         } else {
-                            true
+                            AuditOutcome::EvidenceQueued
                         }
                     }
                     TealNetlinkMessage::Req(_) => {
                         eprintln!("[ERROR] REQ on Audit INFO lane");
-                        false
+                        AuditOutcome::UnexpectedMessage
                     }
                 }
             }),
             drain_lane(&self.lanes.internal, internal, MAX_LANE_TASKS, |event| async move {
-                handle_internal_event(event).await;
-                true // C5c5d3: propagate handler result.
+                handle_internal_event(event).await
             }),
         );
         monitor.snapshot()
@@ -197,7 +245,7 @@ async fn drain_lane<T, F, Fut>(
 ) where
     T: Send + 'static,
     F: FnMut(T) -> Fut,
-    Fut: Future<Output = bool> + Send + 'static,
+    Fut: Future<Output = AuditOutcome> + Send + 'static,
 {
     assert!(limit > 0);
     let mut children = JoinSet::new();
@@ -219,14 +267,15 @@ async fn drain_lane<T, F, Fut>(
                 };
                 let future = process(message);
                 children.spawn(async move {
-                    let success = future.await;
+                    let outcome = future.await;
                     if let Some(permit) = permit {
-                        if success {
+                        if outcome.is_success() {
                             permit.complete();
                         } else {
                             permit.fail();
                         }
                     }
+                    outcome
                 });
             }
             joined = children.join_next(), if !children.is_empty() => {
@@ -261,6 +310,36 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         }).await.expect("audit lifecycle condition timed out");
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_outcomes_distinguish_handoff_skip_and_notification_failure() {
+        let lane = Lane::default();
+        let (sender, receiver) = mpsc::channel(9);
+        for outcome in [
+            AuditOutcome::EvidenceQueued, AuditOutcome::NotificationSubmitted,
+            AuditOutcome::NotificationFailed, AuditOutcome::DrainSkipped,
+            AuditOutcome::EpochSkipped, AuditOutcome::EvidenceFailed,
+            AuditOutcome::EnrichmentFailed, AuditOutcome::UnexpectedMessage,
+            AuditOutcome::TestHookFailed,
+        ] {
+            sender.send(outcome).await.unwrap();
+        }
+        drop(sender);
+        timeout(TIMEOUT, drain_lane(&lane, receiver, 2, |outcome| async move { outcome }))
+            .await.unwrap();
+        let report = lane.snapshot();
+        assert!(report.is_drained());
+        assert!(!report.handlers_finished_without_known_failure());
+        assert_eq!(report.work.admitted, 9);
+        assert_eq!(report.work.completed, 4);
+        assert_eq!(report.work.failed, 5);
+        assert_eq!(report.work.abandoned, 0);
+        assert_eq!(report.outcomes, AuditOutcomeCounts {
+            evidence_queued: 3, notification_submitted: 1, notification_failed: 1,
+            drain_skipped: 1, epoch_skipped: 1, evidence_failed: 1,
+            enrichment_failed: 1, unexpected_message: 1, test_hook_failed: 1,
+        });
     }
 
     #[tokio::test]
@@ -310,6 +389,8 @@ mod tests {
         assert!(report.all_drained());
         assert_eq!(report.requests.work.failed, 1);
         assert_eq!(report.info.work.failed, 1);
+        assert_eq!(report.info.outcomes.unexpected_message, 1);
+        assert_eq!(report.requests.outcomes.unexpected_message, 1);
         assert!(!report.requests.handlers_finished_without_known_failure());
         assert!(!report.info.handlers_finished_without_known_failure());
         assert!(timeout(TIMEOUT, tx_output.recv()).await.unwrap().is_none());
@@ -327,7 +408,7 @@ mod tests {
         let task = tokio::spawn(async move {
             drain_lane(&worker_lane, receiver, 2, move |event| {
                 let out = out.clone();
-                async move { out.send(event).await.is_ok() }
+                async move { if out.send(event).await.is_ok() { AuditOutcome::EvidenceQueued } else { AuditOutcome::EvidenceFailed } }
             }).await;
         });
         assert!(!lane.snapshot().is_drained());
@@ -362,12 +443,12 @@ mod tests {
                     let release = release.clone();
                     async move {
                         release.acquire().await.unwrap().forget();
-                        true
+                        AuditOutcome::EvidenceQueued
                     }
                 }),
                 drain_lane(&worker_lanes.info, info_rx, 1, move |event| {
                     let done = done.clone();
-                    async move { done.send(event).await.is_ok() }
+                    async move { if done.send(event).await.is_ok() { AuditOutcome::EvidenceQueued } else { AuditOutcome::EvidenceFailed } }
                 }),
             );
         });
@@ -395,9 +476,9 @@ mod tests {
         drop(sender);
         timeout(TIMEOUT, drain_lane(&lane, receiver, 2, |n| async move {
             match n {
-                0 => false,
+                0 => AuditOutcome::EvidenceFailed,
                 1 => panic!("injected handler panic"),
-                _ => true,
+                _ => AuditOutcome::EvidenceQueued,
             }
         })).await.unwrap();
         let progress = lane.snapshot();
@@ -423,7 +504,7 @@ mod tests {
                 let entered = entered.take().unwrap();
                 async move {
                     entered.send(()).unwrap();
-                    std::future::pending::<bool>().await
+                    std::future::pending::<AuditOutcome>().await
                 }
             }).await;
         });

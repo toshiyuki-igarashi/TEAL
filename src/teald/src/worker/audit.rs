@@ -5,7 +5,9 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 mod lifecycle;
-pub use lifecycle::{AuditLaneProgress, AuditWorkerLifecycle, AuditWorkerMonitor, AuditWorkerProgress};
+mod sweep;
+pub use sweep::{ticket_audit_sweep_loop, TicketAuditSweepControl, TicketAuditSweepLifecycle, TicketAuditSweepProgress};
+pub use lifecycle::{AuditLaneProgress, AuditOutcomeCounts, AuditWorkerLifecycle, AuditWorkerMonitor, AuditWorkerProgress};
 
 use anyhow::Result;
 use std::fs;
@@ -92,86 +94,60 @@ fn suppress_drain_request(msg: &TealNetlinkMessage, draining: bool) -> bool {
     draining && matches!(msg, TealNetlinkMessage::Req(_))
 }
 
-fn info_health_counters() -> [u64; 5] {
-    use crate::types::{
-        INFO_PARSE_FAILED, INFO_AUDIT_QUEUE_FAILED, TICKET_INFO_METADATA_MISSING,
-        INFO_PROCESS_FAILED, INFO_WRITE_FAILED,
-    };
-    [INFO_PARSE_FAILED.load(Ordering::Relaxed),
-        INFO_AUDIT_QUEUE_FAILED.load(Ordering::Relaxed),
-        TICKET_INFO_METADATA_MISSING.load(Ordering::Relaxed),
-        INFO_PROCESS_FAILED.load(Ordering::Relaxed),
-        INFO_WRITE_FAILED.load(Ordering::Relaxed)]
-}
-
-/// Run independently of AUDIT/ENFORCE/Drain and off the async I/O path.
-/// Log bounded aggregate diagnostics instead of a warning for every skipped
-/// cache at capacity. Counters are per teald process.
-pub async fn ticket_audit_sweep_loop() {
-    use crate::types::{
-        sweep_ticket_audit_records, ticket_audit_capacity_skips,
-        TICKET_AUDIT_GRACE, TICKET_AUDIT_MAX_RECORDS, TICKET_AUDIT_SWEEP_INTERVAL,
-    };
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-    let mut interval = tokio::time::interval(TICKET_AUDIT_SWEEP_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous_skips = 0;
-    let mut retired_total = 0u64;
-    let mut expiry_unconfirmed_total = 0u64;
-    let mut not_sent_total = 0u64;
-    let mut queue_timeout_total = 0u64;
-    let mut previous_info = [0u64; 5];
-    loop {
-        interval.tick().await;
-        let info = info_health_counters();
-        if info != previous_info {
-            eprintln!(
-                "{}[INFO] INFO_AUDIT_HEALTH parse_failed_total={} audit_queue_failed_total={} ticket_metadata_missing_total={} processing_failed_total={} write_failed_total={}",
-                ktime_prefix(), info[0], info[1], info[2], info[3], info[4],
-            );
-            previous_info = info;
-        }
-        match tokio::task::spawn_blocking(|| {
-            let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
-            let stats = sweep_ticket_audit_records(
-                &TICKET_AUDIT_RECORDS, Instant::now(), wall, TICKET_AUDIT_GRACE,
-            );
-            (stats, TICKET_AUDIT_RECORDS.len())
-        }).await {
-            Ok((stats, len)) => {
-                let skips = ticket_audit_capacity_skips();
-                retired_total = retired_total.saturating_add(stats.retired_evicted as u64);
-                expiry_unconfirmed_total = expiry_unconfirmed_total
-                    .saturating_add(stats.expiry_unconfirmed_evicted as u64);
-                not_sent_total = not_sent_total.saturating_add(stats.not_sent_evicted as u64);
-                queue_timeout_total = queue_timeout_total.saturating_add(stats.queue_timeout_evicted as u64);
-                if stats.retired_evicted != 0 || stats.expiry_unconfirmed_evicted != 0
-                    || stats.not_sent_evicted != 0 || stats.queue_timeout_evicted != 0
-                    || skips != previous_skips
-                {
-                    eprintln!(
-                        "{}[INFO] TICKET_AUDIT_SWEEP entries={} capacity={} retired_evicted={} expiry_unconfirmed_evicted={} capacity_skipped={} not_sent_evicted={} queue_timeout_evicted={} retired_evicted_total={} expiry_unconfirmed_evicted_total={} capacity_skipped_total={} not_sent_evicted_total={} queue_timeout_evicted_total={}",
-                        ktime_prefix(), len, TICKET_AUDIT_MAX_RECORDS,
-                        stats.retired_evicted, stats.expiry_unconfirmed_evicted,
-                        skips.saturating_sub(previous_skips), stats.not_sent_evicted,
-                        stats.queue_timeout_evicted, retired_total,
-                        expiry_unconfirmed_total, skips, not_sent_total, queue_timeout_total,
-                    );
-                }
-                previous_skips = skips;
-            }
-            Err(e) => eprintln!("{}[WARN] TICKET_AUDIT_SWEEP failed: {}", ktime_prefix(), e),
-        }
-    }
-}
-
 // =========================================================================
 // イベントとREQのハンドラ
 // =========================================================================
 
-pub async fn handle_internal_event(event: InternalEvent) {
-    match event {
+/// Worker-local terminal results. EvidenceQueued and NotificationSubmitted
+/// refer to handoffs only, never disk persistence or SMTP delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditOutcome {
+    EvidenceQueued,
+    NotificationSubmitted,
+    NotificationFailed,
+    DrainSkipped,
+    EpochSkipped,
+    EvidenceFailed,
+    EnrichmentFailed,
+    UnexpectedMessage,
+    TestHookFailed,
+}
+
+impl AuditOutcome {
+    pub(super) fn is_success(self) -> bool {
+        matches!(self, Self::EvidenceQueued | Self::NotificationSubmitted
+            | Self::DrainSkipped | Self::EpochSkipped)
+    }
+}
+
+fn evidence_outcome(result: Result<()>, context: &'static str) -> AuditOutcome {
+    match result {
+        Ok(()) => AuditOutcome::EvidenceQueued,
+        Err(error) => {
+            eprintln!("{}[ERROR] {context}: {error}", ktime_prefix());
+            AuditOutcome::EvidenceFailed
+        }
+    }
+}
+
+pub async fn handle_internal_event(event: InternalEvent) -> AuditOutcome {
+    match EvidenceManager::checked_instance() {
+        Ok(manager) => handle_internal_event_with(event, manager, |event| {
+            crate::notification::deny_event::submit(event, &[])
+        }).await,
+        Err(error) => evidence_outcome(Err(error), "Internal audit evidence unavailable"),
+    }
+}
+
+// The same production dispatch path accepts an isolated manager and
+// notification submitter for deterministic tests without global startup.
+async fn handle_internal_event_with(
+    event: InternalEvent,
+    manager: &EvidenceManager,
+    submit: impl for<'a> FnOnce(crate::notification::deny_event::ConfirmedDenyEvent<'a>)
+        -> std::result::Result<(), crate::notification::deny_event::DenySubmitError>,
+) -> AuditOutcome {
+    let result = match event {
         InternalEvent::Resolved {
             req_line: _,
             parsed_req,
@@ -183,74 +159,36 @@ pub async fn handle_internal_event(event: InternalEvent) {
             super::c5c4_test_hook::hold_before_evidence(
                 &parsed_req, &response, &audit_policy, ticket_id.as_deref(),
             ).await;
-            process_resolved_event(parsed_req, response, audit_policy, ticket_id).await;
+            return process_resolved_event(parsed_req, response, audit_policy, ticket_id,
+                manager, submit).await;
         }
         InternalEvent::MpaApproved { draft, ticket } => {
-            EvidenceManager::log_ticket_add_static(
-                LogType::TicketIssued,
-                Effect::Allow,
-                &draft,
-                &ticket,
-            )
-            .await;
+            manager.enqueue_ticket_add(LogType::TicketIssued, Effect::Allow, &draft, &ticket).await
         }
-        InternalEvent::EntryApproved {
-            entry,
-            cacheable,
-            ticket_id,
-        } => {
-            EvidenceManager::log_slow_path_static(
-                LogType::InteractiveDecision,
-                Effect::Allow,
-                cacheable,
-                &ticket_id,
-                &entry,
-            )
-            .await;
+        InternalEvent::EntryApproved { entry, cacheable, ticket_id } => {
+            manager.enqueue_slow_path(LogType::InteractiveDecision, Effect::Allow,
+                cacheable, &ticket_id, &entry).await
         }
-        InternalEvent::DraftDenied {
-            draft,
-            denier_uid: _,
-        } => {
-            EvidenceManager::log_draft_denied_static(&draft).await;
+        InternalEvent::DraftDenied { draft, denier_uid: _ } => {
+            manager.enqueue_draft_denied(&draft).await
         }
-        InternalEvent::EntryDenied {
-            entry,
-            denier_uid: _,
-        } => {
-            EvidenceManager::log_slow_path_static(
-                LogType::InteractiveDecision,
-                Effect::Deny,
-                false,
-                "",
-                &entry,
-            )
-            .await;
+        InternalEvent::EntryDenied { entry, denier_uid: _ } => {
+            manager.enqueue_slow_path(LogType::InteractiveDecision, Effect::Deny,
+                false, "", &entry).await
         }
-
-        // ==============================================================
-        // ライフサイクル管理 (Start/Stop/Reload/Flush) 用のパス
-        // ==============================================================
         InternalEvent::CtlApproved { pending_ctl } => {
-            EvidenceManager::log_mgmt_ctl_static(
-                LogType::InteractiveDecision,
-                Effect::Allow,
-                &pending_ctl,
-            )
-            .await;
+            manager.enqueue_mgmt_ctl(LogType::InteractiveDecision, Effect::Allow,
+                &pending_ctl).await
         }
-        InternalEvent::CtlDenied {
-            pending_ctl,
-            denier_uid: _,
-        } => {
-            EvidenceManager::log_mgmt_ctl_static(LogType::AccessDenied, Effect::Deny, &pending_ctl)
-                .await;
+        InternalEvent::CtlDenied { pending_ctl, denier_uid: _ } => {
+            manager.enqueue_mgmt_ctl(LogType::AccessDenied, Effect::Deny, &pending_ctl).await
         }
-    }
+    };
+    evidence_outcome(result, "Internal audit evidence handoff failed")
 }
 
 /// AUDITレーンから流れてきた REQ メッセージを処理し、ログを出力する
-pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
+pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) -> AuditOutcome {
     // 1. 変換: Netlinkリクエストを内部の Request 型にマッピング
     let mut req = Request::from_audit_teal_req(nl_req);
     // Even a stale observation may describe an actual write/unlink/rename.
@@ -258,7 +196,7 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
     invalidate_hash_cache_for_request(&req);
     #[cfg(feature = "c3f-test-hold")]
     if !super::c3f_test_hook::hold_before_evaluation(&req, &nl_tx).await {
-        return; // Test timeout: discard only the selected observation.
+        return AuditOutcome::TestHookFailed; // Test timeout, not a normal skip.
     }
     // Use the SAME immutable snapshot for the admission check and evaluation.
     // A second snapshot lookup here could relabel an old observation.
@@ -271,7 +209,7 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
             ktime_prefix(), req.id, req.request_epoch, current.epoch, req.uid,
             req.pid, req.raw_action, req.raw_program, req.raw_target
         );
-        return;
+        return AuditOutcome::EpochSkipped;
     };
 
     // 3. 送信: キャッシュ登録を全チケット種別で同じ基準で扱う。
@@ -314,8 +252,9 @@ pub async fn handle_audit_req(nl_req: TealReq, nl_tx: netlink::NlWriter) {
         eval_result.effect,
         issued_ticket_id,
         is_cache_issued,
+        EvidenceManager::checked_instance(),
     )
-    .await;
+    .await
 }
 
 pub struct AuditEvalResult {
@@ -506,14 +445,15 @@ fn build_audit_matched_result(req: &Request, r: CompiledRule, epoch: u32) -> Aud
     }
 }
 
-/// ペンディングエントリを作成・エンリッチし、ディスクにログを記録する
+/// ペンディングエントリを作成・エンリッチし、Evidenceキューへ引き渡す
 async fn process_audit_log(
     req: &Request,
     audit_policy: ResolvedAuditPolicy,
     effect: Effect,
     issued_ticket_id: String,
     is_cache_issued: bool,
-) {
+    manager: Result<&EvidenceManager>,
+) -> AuditOutcome {
     let mut pending = PendingEntry::from_resolved_audit(req, audit_policy, effect);
 
     // エンリッチメント処理 (CPUバウンド/同期I/Oの可能性があるため spawn_blocking を使用)
@@ -527,24 +467,28 @@ async fn process_audit_log(
 
         Err(err) if err.is_cancelled() => {
             eprintln!("[WARN] Audit enrichment task cancelled: {}", err);
-            return;
+            return AuditOutcome::EnrichmentFailed;
         }
 
         Err(err) => {
             eprintln!("[ERROR] Audit enrichment task failed: {}", err);
-            return;
+            return AuditOutcome::EnrichmentFailed;
         }
     };
 
-    // ログの保存
-    EvidenceManager::log_slow_path_static(
+    // 必要なEvidence引き渡し（ディスク永続化とは異なる）
+    let manager = match manager {
+        Ok(manager) => manager,
+        Err(error) => return evidence_outcome(Err(error), "AUDIT REQ evidence unavailable"),
+    };
+    evidence_outcome(manager.enqueue_slow_path(
         LogType::AccessAllowed, // システムAUDITモードでは実際にはアクセスは通ったので ALLOW
         effect,                 // 本来のポリシー判定結果
         is_cache_issued,
         &issued_ticket_id,
         &pending,
     )
-    .await;
+    .await, "AUDIT REQ evidence handoff failed")
 }
 
 /// 管理対象外パス用の T-000000000 チケットを生成する
@@ -609,14 +553,22 @@ async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
     if !expired {
         super::c4e_test_hook::hold_before_correlation(&info).await;
     }
-    let ticket = ticket_info_metadata(&TICKET_AUDIT_RECORDS, &info, expired);
+    handle_ticket_info_with(info, expired, &TICKET_AUDIT_RECORDS,
+        EvidenceManager::checked_instance()).await
+}
+
+async fn handle_ticket_info_with(
+    info: TicketInfo, expired: bool, store: &TicketAuditStore,
+    manager: Result<&EvidenceManager>,
+) -> Result<()> {
+    let ticket = ticket_info_metadata(store, &info, expired);
     if ticket.is_none() {
         crate::types::TICKET_INFO_METADATA_MISSING.fetch_add(1, Ordering::Relaxed);
     }
     // The lookup guard has been released before asynchronous evidence admission.
     let log_type = if expired { LogType::TicketExpired } else { LogType::TicketConsumed };
     let event_log = ticket_event_log(&info);
-    EvidenceManager::log_fast_path_static(log_type, &event_log, ticket.as_ref()).await
+    manager?.enqueue_fast_path(log_type, &event_log, ticket.as_ref()).await
 }
 
 /// A zero device number can be meaningful if a nonzero inode is supplied.
@@ -697,11 +649,14 @@ async fn process_resolved_event(
     response: ResolvedResponse,
     audit_policy: ResolvedAuditPolicy,
     ticket_id: Option<String>,
-) {
+    manager: &EvidenceManager,
+    submit: impl for<'a> FnOnce(crate::notification::deny_event::ConfirmedDenyEvent<'a>)
+        -> std::result::Result<(), crate::notification::deny_event::DenySubmitError>,
+) -> AuditOutcome {
     let (mut pending, effect, log_type) = prepare_resolved_audit(&req, &response, audit_policy);
     enrich_pending_entry(&mut pending);
 
-    let audit_enqueued = match EvidenceManager::log_resolved_slow_path_static(
+    let audit_enqueued = match manager.enqueue_resolved_slow_path(
         log_type, effect, ticket_id.as_deref(), &pending, response.clone(),
     ).await {
         Ok(()) => true,
@@ -718,6 +673,9 @@ async fn process_resolved_event(
     let notify = should_notify_resolved_deny(req.is_audit, &response, audit_enqueued);
     #[cfg(feature = "c5c4-test-hold")]
     super::c5c4_test_hook::audit_observed(&pending, audit_enqueued, notify);
+    if !audit_enqueued {
+        return AuditOutcome::EvidenceFailed;
+    }
     if notify {
         let timestamp = pending.timestamp.to_rfc3339();
         let event = crate::notification::deny_event::ConfirmedDenyEvent {
@@ -734,7 +692,7 @@ async fn process_resolved_event(
         };
         // Phase 2 step 2: Bcc resolution via roles.json is not wired yet.
         // A valid empty Bcc still delivers to mailer.json's mandatory To.
-        let submission = crate::notification::deny_event::submit(event, &[]);
+        let submission = submit(event);
         #[cfg(feature = "c5c4-test-hold")]
         super::c5c4_test_hook::notification_observed(&pending, submission.is_ok());
         if let Err(err) = submission {
@@ -758,8 +716,11 @@ async fn process_resolved_event(
                     );
                 }
             }
+            return AuditOutcome::NotificationFailed;
         }
+        return AuditOutcome::NotificationSubmitted;
     }
+    AuditOutcome::EvidenceQueued
 }
 
 // =========================================================================
@@ -1294,5 +1255,179 @@ mod c5c3_response_audit_tests {
             assert!(!should_notify_resolved_deny(true, &response, true));
             assert!(!should_notify_resolved_deny(false, &response, false));
         }
+    }
+}
+
+#[cfg(test)]
+mod c5c5d3_tests {
+    use super::*;
+    use crate::notification::deny_event::DenySubmitError;
+    use crate::types::{ApprovedTicket, CacheQueueOutcome, MgmtCtlKind, MgmtPendingCtl,
+        PreApprovalDraft, ResolvedDecisionKind, ResponseQueueOutcome};
+
+    fn request(is_audit: bool) -> Request {
+        Request::from_teal_req(TealReq {
+            trans_id: 42, uid: 1001, program: "/usr/bin/cat".into(),
+            target: "/opt/teal-test/audit-test".into(), action: "READ".into(),
+            ..Default::default()
+        }, is_audit)
+    }
+
+    fn policy() -> ResolvedAuditPolicy {
+        ResolvedAuditPolicy::capture(37, None,
+            chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap())
+    }
+
+    fn resolved(is_audit: bool, primary: ResponseQueueOutcome) -> InternalEvent {
+        InternalEvent::Resolved {
+            req_line: String::new(),
+            parsed_req: request(is_audit),
+            response: ResolvedResponse {
+                policy_decision: ResolvedDecisionKind::Deny,
+                approval_ticket_id: None, primary, mpa_epoch_rejected: false,
+                fallback_deny: None, cache: CacheQueueOutcome::NotRequested,
+            },
+            audit_policy: policy(), ticket_id: None,
+        }
+    }
+
+    fn other_events() -> Vec<(InternalEvent, LogType)> {
+        let draft = PreApprovalDraft {
+            draft_id: "T-000000042".into(), epoch: 37, audit_id: "draft-audit".into(),
+            rule_id: "test".into(), uid: 1001, origin_program_id: EntityId::default(),
+            origin_script_id: None, origin_applet: None, object_id: EntityId::default(),
+            new_object_id: None, op_mask: 1, mpa_state: Default::default(), ttl_sec: 120,
+            max_uses: 1,
+        };
+        let ticket = ApprovedTicket {
+            epoch: 37, uid: 1001, ticket_id: draft.draft_id.clone(), ..Default::default()
+        };
+        let entry = PendingEntry::from_resolved_audit(&request(false), policy(), Effect::Allow);
+        let pending_ctl = MgmtPendingCtl {
+            kind: MgmtCtlKind::Stop, initiator_uid: 1001, initiator_user: "tealadmin".into(),
+            audit_id: "ctl-audit".into(), target_hash: "-".into(), epoch: 37,
+            mpa_state: Default::default(), timeout_minutes: 30,
+        };
+        vec![
+            (InternalEvent::MpaApproved { draft: draft.clone(), ticket }, LogType::TicketIssued),
+            (InternalEvent::EntryApproved { entry: entry.clone(), cacheable: false,
+                ticket_id: "0".into() }, LogType::InteractiveDecision),
+            (InternalEvent::DraftDenied { draft, denier_uid: 1000 }, LogType::InteractiveDecision),
+            (InternalEvent::EntryDenied { entry, denier_uid: 1000 }, LogType::InteractiveDecision),
+            (InternalEvent::CtlApproved { pending_ctl: pending_ctl.clone() }, LogType::InteractiveDecision),
+            (InternalEvent::CtlDenied { pending_ctl, denier_uid: 1000 }, LogType::AccessDenied),
+        ]
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_each_internal_handler_reports_actual_evidence_admission() {
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
+        for (event, expected) in other_events() {
+            let outcome = handle_internal_event_with(event, &manager, |_| panic!("unexpected notify")).await;
+            assert_eq!(outcome, AuditOutcome::EvidenceQueued);
+            let record = rx.try_recv().unwrap();
+            assert_eq!(record.epoch, 37);
+            assert_eq!(record.log_type, expected);
+            assert!(rx.try_recv().is_err(), "duplicate evidence");
+        }
+        drop(rx);
+        for (event, _) in other_events() {
+            assert_eq!(handle_internal_event_with(event, &manager, |_| panic!("unexpected notify")).await,
+                AuditOutcome::EvidenceFailed);
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_resolved_notification_failure_retains_evidence_and_id() {
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
+        let outcome = handle_internal_event_with(
+            resolved(false, ResponseQueueOutcome::DenyQueued), &manager, |event| {
+                let record = rx.try_recv().expect("evidence must be queued before notification");
+                assert_eq!(record.id, event.audit_id);
+                assert_eq!(record.epoch, event.policy_epoch);
+                assert_eq!(record.ts.to_rfc3339(), event.timestamp);
+                assert_eq!(record.log_type, LogType::AccessDenied);
+                Err(DenySubmitError::Uninitialized)
+            },
+        ).await;
+        assert_eq!(outcome, AuditOutcome::NotificationFailed);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(handle_internal_event_with(resolved(false, ResponseQueueOutcome::DenyQueued),
+            &manager, |_| Ok(())).await, AuditOutcome::NotificationSubmitted);
+        assert_eq!(rx.try_recv().unwrap().log_type, LogType::AccessDenied);
+        drop(rx);
+        assert_eq!(handle_internal_event_with(resolved(false, ResponseQueueOutcome::DenyQueued),
+            &manager, |_| panic!("no notification without evidence")).await, AuditOutcome::EvidenceFailed);
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_response_anomaly_and_audit_mode_are_not_notification_failures() {
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
+        for (audit, response, expected) in [
+            (false, ResponseQueueOutcome::DenyFailed, LogType::ResponseError),
+            (true, ResponseQueueOutcome::DenyQueued, LogType::AccessDenied),
+        ] {
+            let outcome = handle_internal_event_with(resolved(audit, response), &manager,
+                |_| panic!("not ordinary ENFORCE denial")).await;
+            assert_eq!(outcome, AuditOutcome::EvidenceQueued);
+            assert_eq!(rx.try_recv().unwrap().log_type, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_metadata_missing_info_is_success_only_when_queued() {
+        let store = TicketAuditStore::new();
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
+        let info = || TicketInfo {
+            ticket_id: 42, epoch: 37, event_time_ns: 1_765_000_000_123_456_789,
+            uid: 1001, uses_left: 1, prog_dev: 2, prog_ino: 3,
+            target_dev: 4, target_ino: 5, ..Default::default()
+        };
+        handle_ticket_info_with(info(), false, &store, Ok(&manager)).await.unwrap();
+        let record = rx.try_recv().unwrap();
+        assert_eq!(record.epoch, 37);
+        assert_eq!(record.log_type, LogType::TicketConsumed);
+        let value = serde_json::to_value(record).unwrap();
+        assert_eq!(value["ticket_context"]["correlation_status"], "metadata_missing");
+        assert_eq!(value["syscall_context"]["object"]["inode"], 5);
+        drop(rx);
+        assert!(handle_ticket_info_with(info(), true, &store, Ok(&manager)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_audit_req_evidence_preserves_decision_even_without_cache() {
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
+        let req = request(true);
+        let outcome = process_audit_log(&req, policy(), Effect::Deny, "0".into(),
+            false, Ok(&manager)).await;
+        assert_eq!(outcome, AuditOutcome::EvidenceQueued);
+        let record = rx.try_recv().unwrap();
+        assert_eq!(record.log_type, LogType::AccessAllowed);
+        assert_eq!(record.epoch, 37);
+        let value = serde_json::to_value(record).unwrap();
+        assert_eq!(value["policy_eval"]["decision"], "deny");
+        assert!(value["policy_eval"].get("issued_ticket").is_none());
+        drop(rx);
+        assert_eq!(process_audit_log(&req, policy(), Effect::Deny, "0".into(),
+            false, Ok(&manager)).await, AuditOutcome::EvidenceFailed);
+    }
+
+    #[tokio::test]
+    async fn c5c5d3_required_evidence_backpressure_waits_for_admission() {
+        let (manager, mut rx) = EvidenceManager::isolated_test_manager(1);
+        let event = other_events().remove(0).0;
+        assert_eq!(handle_internal_event_with(event.clone(), &manager, |_| panic!()).await,
+            AuditOutcome::EvidenceQueued);
+        let pending = handle_internal_event_with(event, &manager, |_| panic!());
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("completed before capacity became available"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(rx.try_recv().unwrap().log_type, LogType::TicketIssued);
+        assert_eq!(pending.await, AuditOutcome::EvidenceQueued);
+        assert_eq!(rx.try_recv().unwrap().log_type, LogType::TicketIssued);
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -160,7 +160,7 @@ impl EvidenceManager {
     /// Disk persistence is performed by the existing evidence writer.
     pub async fn log_epoch_mismatch_static(event: crate::netlink::EpochMismatchEvent) -> anyhow::Result<()> {
         let entry = Self::epoch_mismatch_entry(event)?;
-        Self::instance().send_entry_checked(entry).await
+        Self::checked_instance()?.send_entry_checked(entry).await
     }
 
     fn epoch_mismatch_entry(event: crate::netlink::EpochMismatchEvent) -> anyhow::Result<AuditLogEntry> {
@@ -223,14 +223,34 @@ impl EvidenceManager {
         })
     }
 
+    /// Checked access for audit producers, including startup/shutdown failure.
+    pub(crate) fn checked_instance() -> anyhow::Result<&'static EvidenceManager> {
+        GLOBAL_MANAGER.get().ok_or_else(|| anyhow::anyhow!("EvidenceManager is not initialized"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_test_manager(capacity: usize) -> (Self, mpsc::Receiver<AuditLogEntry>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx: Mutex::new(Some(tx)), writer_handle: Mutex::new(None) }, rx)
+    }
+
     /// 便利関数: インスタンス取得すら隠蔽して直接ログを打てるようにする
     pub async fn log_fast_path_static(
         log_type: LogType,
         event_log: &KernelEventLog,
         ticket: Option<&TicketAuditMetadata>,
     ) -> anyhow::Result<()> {
+        Self::checked_instance()?.enqueue_fast_path(log_type, event_log, ticket).await
+    }
+
+    pub(crate) async fn enqueue_fast_path(
+        &self,
+        log_type: LogType,
+        event_log: &KernelEventLog,
+        ticket: Option<&TicketAuditMetadata>,
+    ) -> anyhow::Result<()> {
         let entry = Self::fast_path_entry(log_type, event_log, ticket)?;
-        Self::instance().send_entry_checked(entry).await
+        self.send_entry_checked(entry).await
     }
 
     /// The INFO itself is evidence even when its issuance metadata has been
@@ -337,11 +357,11 @@ impl EvidenceManager {
         is_cache: bool,
         ticket_id: &str,
         pending: &PendingEntry,
-    ) {
+    ) -> anyhow::Result<()> {
         // グローバルインスタンス経由で送信
-        Self::instance()
+        Self::checked_instance()?
             .enqueue_slow_path(log_type, decision, is_cache, ticket_id, pending)
-            .await;
+            .await
     }
 
     /// Slow Path (承認時) のログ記録
@@ -353,25 +373,13 @@ impl EvidenceManager {
         is_cache: bool,
         ticket_id: &str,
         pending: &PendingEntry,
-    ) {
+    ) -> anyhow::Result<()> {
         let entry = Self::slow_path_entry(log_type, decision, is_cache, ticket_id, pending);
-        self.send_entry(entry).await;
+        self.send_entry_checked(entry).await
     }
 
     /// C5c3: report queue admission to the caller; this is not disk persistence.
-    pub(crate) async fn log_resolved_slow_path_static(
-        log_type: LogType,
-        decision: Effect,
-        ticket_id: Option<&str>,
-        pending: &PendingEntry,
-        response: ResolvedResponse,
-    ) -> anyhow::Result<()> {
-        Self::instance().enqueue_resolved_slow_path(
-            log_type, decision, ticket_id, pending, response,
-        ).await
-    }
-
-    async fn enqueue_resolved_slow_path(
+    pub(crate) async fn enqueue_resolved_slow_path(
         &self,
         log_type: LogType,
         decision: Effect,
@@ -488,11 +496,11 @@ impl EvidenceManager {
         decision: Effect,
         draft: &PreApprovalDraft,
         ticket: &ApprovedTicket,
-    ) {
+    ) -> anyhow::Result<()> {
         // グローバルインスタンス経由で送信
-        Self::instance()
+        Self::checked_instance()?
             .enqueue_ticket_add(log_type, decision, draft, ticket)
-            .await;
+            .await
     }
 
     /// Ticket Add (承認時) のログ記録
@@ -503,7 +511,7 @@ impl EvidenceManager {
         decision: Effect,
         draft: &PreApprovalDraft,
         ticket: &ApprovedTicket,
-    ) {
+    ) -> anyhow::Result<()> {
         // 2. Hash取得
         let hash = ticket
             .origin_program_sha256
@@ -564,13 +572,17 @@ impl EvidenceManager {
         };
 
         // 4. チャネルに送信 (バッファがいっぱいの場合は待つ or エラーにする)
-        self.send_entry(entry).await;
+        self.send_entry_checked(entry).await
     }
 
     /// A rejected draft is an administrative decision, not an installed
     /// ticket. Never correlate it with the Fast Path observation store.
-    pub async fn log_draft_denied_static(draft: &PreApprovalDraft) {
-        Self::instance().send_entry(Self::draft_denied_entry(draft)).await;
+    pub async fn log_draft_denied_static(draft: &PreApprovalDraft) -> anyhow::Result<()> {
+        Self::checked_instance()?.enqueue_draft_denied(draft).await
+    }
+
+    pub(crate) async fn enqueue_draft_denied(&self, draft: &PreApprovalDraft) -> anyhow::Result<()> {
+        self.send_entry_checked(Self::draft_denied_entry(draft)).await
     }
 
     fn draft_denied_entry(draft: &PreApprovalDraft) -> AuditLogEntry {
@@ -626,11 +638,11 @@ impl EvidenceManager {
         log_type: LogType,
         decision: Effect,
         pending_ctl: &MgmtPendingCtl,
-    ) {
+    ) -> anyhow::Result<()> {
         // グローバルインスタンス経由で送信
-        Self::instance()
+        Self::checked_instance()?
             .enqueue_mgmt_ctl(log_type, decision, pending_ctl)
-            .await;
+            .await
     }
 
     /// ライフサイクル管理（Start/Stop/PolicyUpdate/Flush）のログ記録
@@ -639,7 +651,7 @@ impl EvidenceManager {
         log_type: LogType,
         decision: Effect,
         pending_ctl: &MgmtPendingCtl,
-    ) {
+    ) -> anyhow::Result<()> {
         let hash = get_or_calculate_file_hash("/bin/teal-cli")
             .unwrap_or_else(|_| "HASH_CALC_FAILED".to_string());
 
@@ -713,19 +725,12 @@ impl EvidenceManager {
         };
 
         // チャネルに送信
-        self.send_entry(entry).await;
+        self.send_entry_checked(entry).await
     }
 
     // ==========================================
     // Helpers
     // ==========================================
-
-    /// 共通の送信ロジック
-    async fn send_entry(&self, entry: AuditLogEntry) {
-        if let Err(e) = self.send_entry_checked(entry).await {
-            eprintln!("{}[ERROR] Evidence: Failed to send log: {}", ktime_prefix(), e);
-        }
-    }
 
     /// Success means queue admission, not persistence or fsync.
     async fn send_entry_checked(&self, entry: AuditLogEntry) -> anyhow::Result<()> {
