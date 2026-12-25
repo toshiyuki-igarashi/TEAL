@@ -27,6 +27,7 @@ use teald::netlink::{
     kernel_runtime_mode, NlWriter, TealNetlinkMessage,
 };
 use teald::pam_server::{init_pam_socket, run_pam_listener, PamListener};
+use teald::shutdown::ShutdownCause;
 use teald::ticket::preload_silent_directory_tickets;
 use teald::types::{finish_startup_drain, set_daemon_mode, DaemonMode, InternalEvent};
 
@@ -229,16 +230,34 @@ pub async fn run_workers(
         });
     }
 
-    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = signal::ctrl_c() => {},
-        _ = terminate.recv() => {},
-        _ = teald::worker::audit::ticket_audit_sweep_loop() => {},
+    // External signals remain compatible with OS service management.
+    // They never synthesize STOP or a signed SHUTDOWN authorization.
+    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("install SIGTERM listener")?;
+    let mut interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
+        .context("install SIGINT listener")?;
+    let cause = tokio::select! {
+        value = interrupt.recv() => {
+            value.context("SIGINT listener closed unexpectedly")?;
+            ShutdownCause::Sigint
+        },
+        value = terminate.recv() => {
+            value.context("SIGTERM listener closed unexpectedly")?;
+            ShutdownCause::Sigterm
+        },
+        _ = teald::worker::audit::ticket_audit_sweep_loop() => ShutdownCause::UnexpectedWorkerExit,
         res = async { tokio::try_join!(audit_handle, decision_handle, admin_handle, pam_handle) } => {
             if let Err(e) = res {
                 eprintln!("{}[ERROR] A worker panicked: {}", ktime_prefix(), e);
             }
+            ShutdownCause::UnexpectedWorkerExit
         }
+    };
+
+    // Emit before the existing shutdown cleanup. Keep this independent of
+    // the queues that may already be unavailable during a daemon failure.
+    if let Some(alert) = cause.external_signal_alert(policy_snapshot().epoch, std::process::id()) {
+        eprintln!("{}[WARN] {alert}", ktime_prefix());
     }
 
     Ok(())

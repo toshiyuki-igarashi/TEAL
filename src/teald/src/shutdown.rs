@@ -29,10 +29,27 @@ pub(crate) struct AuthorizedShutdown {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownCause {
+    AuthorizedManagement,
     Sigint,
     Sigterm,
     UnexpectedWorkerExit,
     StartupFailure,
+}
+
+impl ShutdownCause {
+    /// External signals are not signed management requests. This local alert
+    /// is independent of Evidence and Notification queues and does not claim
+    /// that the signal was malicious or that cleanup has completed.
+    pub fn external_signal_alert(self, observed_epoch: u32, pid: u32) -> Option<String> {
+        let signal = match self {
+            Self::Sigint => "SIGINT",
+            Self::Sigterm => "SIGTERM",
+            _ => return None,
+        };
+        Some(format!(
+            "TEAL_SHUTDOWN_ALERT event=EXTERNAL_SIGNAL cause={signal} mpa_authorized=false pid={pid} observed_epoch={observed_epoch}"
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,5 +375,53 @@ mod tests {
         assert_eq!(state.cause(), None);
         assert_eq!(state.record_issue(ShutdownIssueKind::WorkerFailed),
                    Err(ShutdownStateError::NotActive));
+    }
+}
+
+#[cfg(test)]
+mod c5c5f1d_tests {
+    use super::*;
+
+    #[test]
+    fn c5c5f1d_external_signals_are_distinct_from_mpa_shutdown() {
+        for (cause, name) in [
+            (ShutdownCause::Sigint, "SIGINT"),
+            (ShutdownCause::Sigterm, "SIGTERM"),
+        ] {
+            assert_eq!(
+                cause.external_signal_alert(42, 1234),
+                Some(format!(
+                    "TEAL_SHUTDOWN_ALERT event=EXTERNAL_SIGNAL cause={name} mpa_authorized=false pid=1234 observed_epoch=42"
+                ))
+            );
+        }
+        for cause in [
+            ShutdownCause::AuthorizedManagement,
+            ShutdownCause::UnexpectedWorkerExit,
+            ShutdownCause::StartupFailure,
+        ] {
+            assert_eq!(cause.external_signal_alert(42, 1234), None);
+        }
+    }
+
+    #[test]
+    fn c5c5f1d_signal_cleanup_does_not_imply_mpa_authorization() {
+        let now = Instant::now();
+        let mut state = ShutdownState::default();
+        assert_eq!(
+            state.begin(ShutdownCause::Sigterm, now, Duration::from_secs(10)),
+            Ok(true)
+        );
+        assert_eq!(
+            state.begin(ShutdownCause::AuthorizedManagement, now, Duration::from_secs(10)),
+            Ok(false)
+        );
+        while !state.phase().is_terminal() {
+            state.complete_phase(state.phase(), now).unwrap();
+        }
+        assert_eq!(state.phase(), ShutdownPhase::Complete);
+        assert_eq!(state.cause(), Some(ShutdownCause::Sigterm));
+        assert!(state.issues().is_empty());
+        assert!(state.cause().unwrap().external_signal_alert(42, 1234).is_some());
     }
 }
