@@ -5,15 +5,19 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C5c5c5: opt-in, exclusive, real-kernel AUDIT transport regression.
+//! C5c5c5/C5c5d4: opt-in, exclusive, real-kernel AUDIT transport regression.
 //! No policy edit, MODE_SWITCH, authorization response or ticket issuance.
-//! This fixture discards audit messages after observing handoff; it is NOT
-//! a replacement daemon and must never be run on a production system.
+//! Selected REQs use test-only AuditOnly observations and in-memory Evidence;
+//! other REQs are deliberately skipped. Not a replacement daemon.
 
 use super::*;
 use super::session::{SessionPhase, SessionProgress};
 use crate::bundle::{load_bundle_from_dir, DEFAULT_TEAL_DIR};
 use std::process::{Command, Stdio};
+use crate::evidence::{schema::{AuditLogEntry, LogType}, EvidenceManager};
+use crate::types::TicketAuditStore;
+use crate::worker::audit::{AuditOutcome, AuditWorkerLifecycle};
+use crate::worker::audit::shutdown_test_support as fixture;
 
 const PROBE_PATH: &str = "/opt/teal-test/b054-normal.txt";
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
@@ -49,9 +53,9 @@ async fn read_probe() -> Result<u32> {
 
 async fn poll_until(
     session: &mut ManagedNetlinkSession,
+    deadline: Instant,
     predicate: impl Fn(SessionProgress) -> bool,
 ) -> Result<SessionProgress> {
-    let deadline = Instant::now() + SHUTDOWN_BUDGET;
     loop {
         let progress = session.poll();
         anyhow::ensure!(!progress.deadline_exceeded && !progress.unexpected_exit,
@@ -65,13 +69,13 @@ async fn poll_until(
 }
 
 async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u32> {
-    let (writer, mut decision, mut audit, mut info, mut session) = init_socket_tracked().await?;
+    let (writer, mut decision, audit, info, mut session) = init_socket_tracked().await?;
     ensure_ready_supported()?;
     anyhow::ensure!(kernel_runtime_mode()? == 0, "REGISTER did not preserve AUDIT");
 
-    // Drain all three actual receivers throughout the fixture. Only the test
-    // path is forwarded to a bounded observation queue. No audit file is
-    // written and no request is authorized by this fixture.
+    // Actual RX split receivers feed the same Audit lane driver as runtime.
+    // Only the probe path becomes a test-only AuditOnly record. Other REQs
+    // are fixture skips, not real daemon DRAIN suppression or policy decisions.
     let decision_task = tokio::spawn(async move {
         let mut count = 0u64;
         while decision.recv().await.is_some() {
@@ -79,27 +83,53 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
         }
         count
     });
-    let (probe_tx, mut probes) = mpsc::channel::<Box<TealReq>>(64);
-    let audit_task = tokio::spawn(async move {
+    let (manager, mut evidence_rx) = EvidenceManager::isolated_test_manager(64);
+    let manager = Arc::new(manager);
+    let r = manager.clone();
+    let i = manager.clone();
+    let store = Arc::new(TicketAuditStore::new());
+    let (internal_tx, internal_rx) = mpsc::channel(1);
+    let lifecycle = AuditWorkerLifecycle::new();
+    let monitor = lifecycle.monitor();
+    let audit_task = tokio::spawn(lifecycle.run_with_handlers(audit, info, internal_rx,
+        move |msg| {
+            let r = r.clone();
+            async move {
+                let TealNetlinkMessage::Req(req) = msg else { return AuditOutcome::UnexpectedMessage };
+                if req.target != PROBE_PATH || req.action != "READ" {
+                    return AuditOutcome::DrainSkipped; // fixture-only skip
+                }
+                if req.flags & 1 == 0 {
+                    return AuditOutcome::UnexpectedMessage;
+                }
+                fixture::observe_req(*req, &r).await
+            }
+        },
+        move |msg| {
+            let (i, store) = (i.clone(), store.clone());
+            async move { fixture::observe_info(msg, &store, &i).await }
+        },
+        move |event| {
+            let manager = manager.clone();
+            async move { fixture::observe_internal(event, &manager).await }
+        },
+    ));
+    let (probe_tx, mut probes) = mpsc::channel::<AuditLogEntry>(64);
+    let evidence_task = tokio::spawn(async move {
         let mut reqs = 0u64;
-        while let Some(message) = audit.recv().await {
-            let TealNetlinkMessage::Req(req) = message else {
-                panic!("INFO routed into AUDIT REQ lane");
-            };
-            reqs += 1;
-            if req.target == PROBE_PATH && req.action == "READ" {
-                probe_tx.try_send(req).expect("probe observation queue overflow");
+        let mut infos = 0u64;
+        while let Some(record) = evidence_rx.recv().await {
+            match &record.log_type {
+                LogType::AccessAllowed => {
+                    reqs += 1;
+                    assert_eq!(record.syscall_context.object.path, PROBE_PATH);
+                    probe_tx.try_send(record).expect("probe evidence observation overflow");
+                }
+                LogType::TicketConsumed | LogType::TicketExpired => infos += 1,
+                _ => panic!("unexpected fixture evidence type"),
             }
         }
-        reqs
-    });
-    let info_task = tokio::spawn(async move {
-        let mut infos = 0u64;
-        while let Some(message) = info.recv().await {
-            assert!(matches!(message, TealNetlinkMessage::Info(_)));
-            infos += 1;
-        }
-        infos
+        (reqs, infos)
     });
 
     // The previous real daemon must already have committed this exact
@@ -126,30 +156,35 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
     let pid = read_probe().await?;
     let req = tokio::time::timeout(STEP_TIMEOUT, async {
         while let Some(req) = probes.recv().await {
-            if req.pid == pid {
+            if req.syscall_context.pid == pid {
                 return Ok(req);
             }
         }
         anyhow::bail!("audit observation channel closed")
     }).await??;
-    anyhow::ensure!(req.request_epoch == Some(epoch) && req.flags & 1 != 0,
-        "actual AUDIT REQ has wrong epoch or mode: {req:?}");
-    println!("C5c5c5 AUDIT_REQ epoch={epoch} pid={pid}");
+    anyhow::ensure!(req.epoch == epoch && req.transaction_id.is_some()
+        && req.syscall_context.action == "READ",
+        "actual AUDIT REQ evidence mismatch: {req:?}");
+    let evidence = serde_json::to_value(&req)?;
+    anyhow::ensure!(evidence["policy_eval"].get("issued_ticket").is_none(),
+        "fixture unexpectedly created a cache record");
+    println!("C5c5d4 AUDIT_EVIDENCE_QUEUED epoch={epoch} pid={pid} trans_id={:?}", req.transaction_id);
 
     let deadline = Instant::now() + SHUTDOWN_BUDGET;
     session.begin_shutdown(deadline)?;
-    let drained = poll_until(&mut session, |p| p.rx.requests.is_drained()).await?;
+    let drained = poll_until(&mut session, deadline, |p| p.rx.requests.is_drained()).await?;
     anyhow::ensure!(drained.phase == SessionPhase::DrainingProducers
         && drained.rx.requests.is_clean() && !drained.rx.info.closed
         && !drained.tx.work.closed, "REQ boundary mismatch: {drained:?}");
     anyhow::ensure!(session.release().is_err(), "released sockets before workers joined");
-    let live = writer.guard_status().await?;
+    let live = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+        writer.guard_status()).await??;
     anyhow::ensure!(live.daemon_ready && live.matches_generation(epoch, 0, manifest.sha256),
         "TX not usable during REQ drain");
     // This read is intentionally after the local boundary. The test
     // requires observation of a discarded REQ, not kernel quiescence.
-    read_probe().await?;
-    let boundary = poll_until(&mut session, |p| {
+    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), read_probe()).await??;
+    let boundary = poll_until(&mut session, deadline, |p| {
         p.rx.requests_after_boundary > drained.rx.requests_after_boundary
     }).await?;
     anyhow::ensure!(boundary.rx.requests.admitted == drained.rx.requests.admitted,
@@ -158,32 +193,42 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
         boundary.rx.requests.admitted, boundary.rx.requests_after_boundary);
 
     // EOF of both REQ lanes must be independent of INFO and TX closure.
-    let decision_count = tokio::time::timeout(STEP_TIMEOUT, decision_task).await??;
-    let reqs = tokio::time::timeout(STEP_TIMEOUT, audit_task).await??;
+    let decision_count = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+        decision_task).await??;
+    // TX cannot close merely because the RX handoffs are terminal.
+    // Wait for the actual Audit REQ handlers and their Evidence admissions.
+    poll_until(&mut session, deadline, |_| monitor.snapshot().request_producer_drained()).await?;
+    let req_progress = monitor.snapshot();
+    let reqs = req_progress.requests.work.admitted;
     anyhow::ensure!(decision_count == 0 && reqs == boundary.rx.requests.completed
-        && !info_task.is_finished(), "independent REQ drain mismatch");
-    println!("C5c5d2 REQ_LANES_JOINED epoch={epoch} req={reqs} INFO remains open");
+        && req_progress.requests.handlers_finished_without_known_failure()
+        && req_progress.requests.outcomes.evidence_queued > 0
+        && !req_progress.info.work.closed && !req_progress.internal.work.closed
+        && !audit_task.is_finished(), "independent Audit REQ drain mismatch: {req_progress:?}");
+    println!("C5c5d4 AUDIT_REQ_DRAINED epoch={epoch} req={reqs} INFO/Internal open");
 
     // Model a previously admitted reservation, whose actual dispatch
     // is delayed until after the logical TX admission gate has closed.
     // The ACK receiver may wake before the dispatcher updates its
     // completion counters. Establish idle before the held reservation.
-    let idle = poll_until(&mut session, |p| p.tx.work.in_flight() == 0).await?;
+    let idle = poll_until(&mut session, deadline, |p| p.tx.work.in_flight() == 0).await?;
     let confirmed_before = idle.tx.confirmed;
-    let held = writer.tx.reserve().await?;
+    let held = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+        writer.tx.reserve()).await??;
     session.close_tx_after_producers_drained()?;
     let closing = session.progress();
     anyhow::ensure!(closing.phase == SessionPhase::DrainingTx
         && closing.tx.work.closed && closing.tx.work.in_flight() == 1
         && !closing.rx.info.closed, "TX reservation/INFO lifetime mismatch: {closing:?}");
-    anyhow::ensure!(writer.guard_status().await.is_err(), "new TX work admitted after close");
+    anyhow::ensure!(tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+        writer.guard_status()).await?.is_err(), "new TX work admitted after close");
     let (ack, reply) = oneshot::channel();
     held.send(NetlinkSendRequest::GuardStatus(ack))?;
-    let status = tokio::time::timeout(STEP_TIMEOUT, reply).await???;
+    let status = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply).await???;
     anyhow::ensure!(status.daemon_ready && status.matches_generation(epoch, 0, manifest.sha256),
         "previously admitted real TX query did not complete correctly");
 
-    let joined = poll_until(&mut session, |p| p.phase == SessionPhase::ReadyToRelease).await?;
+    let joined = poll_until(&mut session, deadline, |p| p.phase == SessionPhase::ReadyToRelease).await?;
     anyhow::ensure!(joined.tx_joined_ok == Some(true) && joined.rx_joined_ok == Some(true)
         && joined.tx.confirmed == confirmed_before + 1
         && joined.rx.is_clean() && joined.tx.is_clean(),
@@ -203,11 +248,28 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
     anyhow::ensure!(report.is_clean(), "unclean transport release: {report:?}");
     anyhow::ensure!(session.release().is_err(), "duplicate release succeeded");
     drop(writer);
-    let infos = tokio::time::timeout(STEP_TIMEOUT, info_task).await??;
-    anyhow::ensure!(decision_count == 0 && reqs == report.rx.requests.completed
-        && infos == report.rx.info.completed,
-        "receiver count mismatch: decision={decision_count}, req={reqs}, info={infos}, report={report:?}");
+    // Internal EOF is independent of socket release. All fixture Evidence
+    // senders are owned by the audit task; its join closes the memory queue.
+    anyhow::ensure!(!audit_task.is_finished(), "internal input closed prematurely");
+    drop(internal_tx);
+    let audited = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), audit_task).await??;
+    let (req_evidence, info_evidence) = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline), evidence_task).await??;
+    anyhow::ensure!(Instant::now() < deadline, "shutdown fixture exceeded shared deadline");
+    let infos = audited.info.work.admitted;
+    anyhow::ensure!(audited.all_drained()
+        && audited.requests.handlers_finished_without_known_failure()
+        && audited.info.handlers_finished_without_known_failure()
+        && audited.internal.handlers_finished_without_known_failure()
+        && audited.internal.work.admitted == 0
+        && reqs == report.rx.requests.completed && infos == report.rx.info.completed
+        && req_evidence == audited.requests.outcomes.evidence_queued
+        && req_evidence + audited.requests.outcomes.drain_skipped == reqs
+        && info_evidence == infos && info_evidence == audited.info.outcomes.evidence_queued,
+        "audit drain mismatch: transport={report:?}, audit={audited:?}, req_evidence={req_evidence}, info_evidence={info_evidence}");
     println!("C5c5c5 RELEASED epoch={epoch} clean=true req={reqs} info={infos}");
+    println!("C5c5d4 AUDIT_JOINED epoch={epoch} req_evidence={req_evidence} info_evidence={info_evidence} fixture_skipped={} clean=true",
+        audited.requests.outcomes.drain_skipped);
     Ok(epoch)
 }
 
@@ -220,6 +282,6 @@ async fn c5c5c5_live_registered_session_shutdown() -> Result<()> {
     let first = cycle(&manifest, None).await?;
     let second = cycle(&manifest, Some(first)).await?;
     anyhow::ensure!(first.checked_add(1) == Some(second), "re-registration epoch mismatch");
-    println!("C5c5c5 PASS first_epoch={first} second_epoch={second}; restart normal teald");
+    println!("C5c5d4 PASS first_epoch={first} second_epoch={second}; restart normal teald");
     Ok(())
 }

@@ -36,6 +36,8 @@ pub mod tx;
 pub mod session;
 #[cfg(test)]
 mod session_live_tests;
+#[cfg(test)]
+mod audit_session_tests;
 pub type ManagedNetlinkSession = session::NetlinkSession<NlSocketHandle, NlSocketHandle>;
 pub type NetlinkTxWorker = tx::TxWorker<NlSocketHandle>;
 pub type NetlinkRxWorker = rx::RxWorker<NlSocketHandle>;

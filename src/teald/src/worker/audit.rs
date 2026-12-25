@@ -1431,3 +1431,58 @@ mod c5c5d3_tests {
         assert!(rx.try_recv().is_err());
     }
 }
+
+// Isolated lab-only handlers: exercise the actual evidence constructors and
+// queue admission without loading global policy, granting access or sending
+// tickets/notifications. No records leave the fixture's in-memory queue.
+#[cfg(test)]
+pub(crate) mod shutdown_test_support {
+    use super::*;
+    use crate::types::{CacheQueueOutcome, ResolvedDecisionKind, ResponseQueueOutcome};
+
+    pub(crate) async fn observe_req(req: TealReq, manager: &EvidenceManager) -> AuditOutcome {
+        let Some(epoch) = req.request_epoch.filter(|&epoch| epoch != 0) else {
+            return AuditOutcome::UnexpectedMessage;
+        };
+        let req = Request::from_audit_teal_req(req);
+        process_audit_log(&req, ResolvedAuditPolicy::capture(epoch, None, chrono::Utc::now()),
+            Effect::AuditOnly, "0".into(), false, Ok(manager)).await
+    }
+
+    pub(crate) async fn observe_info(msg: TealNetlinkMessage, store: &TicketAuditStore,
+        manager: &EvidenceManager) -> AuditOutcome {
+        let (info, expired) = match msg {
+            TealNetlinkMessage::Info(TealInfo::TicketConsumed(info)) => (info, false),
+            TealNetlinkMessage::Info(TealInfo::TicketExpired(info)) => (info, true),
+            // An epoch-mismatch rejection is unexpected in this AUDIT-only
+            // fixture. Do not silently drop it as a successful observation.
+            _ => return AuditOutcome::UnexpectedMessage,
+        };
+        evidence_outcome(handle_ticket_info_with(info, expired, store, Ok(manager)).await,
+            "Fixture INFO evidence handoff failed")
+    }
+
+    pub(crate) fn resolved(id: u64, epoch: u32) -> InternalEvent {
+        InternalEvent::Resolved {
+            req_line: String::new(),
+            parsed_req: Request::from_teal_req(TealReq {
+                trans_id: id, request_epoch: Some(epoch), uid: 1001,
+                action: "READ".into(), program: "/usr/bin/cat".into(),
+                target: "/opt/teal-test/c5c5d4-fixture".into(), ..Default::default()
+            }, false),
+            response: ResolvedResponse {
+                policy_decision: ResolvedDecisionKind::Allow,
+                approval_ticket_id: None, primary: ResponseQueueOutcome::ApproveQueued,
+                mpa_epoch_rejected: false, fallback_deny: None, cache: CacheQueueOutcome::NotRequested,
+            },
+            audit_policy: ResolvedAuditPolicy::capture(epoch, None,
+                chrono::DateTime::from_timestamp(1_765_000_000, 123).unwrap()),
+            ticket_id: None,
+        }
+    }
+
+    pub(crate) async fn observe_internal(event: InternalEvent, manager: &EvidenceManager)
+        -> AuditOutcome {
+        handle_internal_event_with(event, manager, |_| panic!("fixture must not notify")).await
+    }
+}

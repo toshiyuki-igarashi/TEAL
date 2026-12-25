@@ -186,9 +186,7 @@ impl AuditWorkerLifecycle {
         internal: mpsc::Receiver<InternalEvent>,
         nl_tx: NlWriter,
     ) -> AuditWorkerProgress {
-        let monitor = self.monitor();
-        tokio::join!(
-            drain_lane(&self.lanes.requests, requests, MAX_LANE_TASKS, move |message| {
+        self.run_with_handlers(requests, info, internal, move |message| {
                 let writer = nl_tx.clone();
                 // Preserve the existing DRAIN admission check at dequeue.
                 let suppressed = suppress_drain_request(&message, is_drain());
@@ -207,8 +205,8 @@ impl AuditWorkerLifecycle {
                         }
                     }
                 }
-            }),
-            drain_lane(&self.lanes.info, info, MAX_LANE_TASKS, |message| async move {
+            },
+            |message| async move {
                 match message {
                     TealNetlinkMessage::Info(info) => {
                         if let Err(error) = handle_kernel_info(info).await {
@@ -224,10 +222,35 @@ impl AuditWorkerLifecycle {
                         AuditOutcome::UnexpectedMessage
                     }
                 }
-            }),
-            drain_lane(&self.lanes.internal, internal, MAX_LANE_TASKS, |event| async move {
-                handle_internal_event(event).await
-            }),
+            },
+            |event| async move { handle_internal_event(event).await },
+        ).await
+    }
+
+    // The same lane ownership and completion boundaries are exercised by the
+    // isolated transport fixtures. Production supplies the normal handlers.
+    pub(crate) async fn run_with_handlers<R, I, E, RF, IF, EF>(
+        self,
+        requests: mpsc::Receiver<TealNetlinkMessage>,
+        info: mpsc::Receiver<TealNetlinkMessage>,
+        internal: mpsc::Receiver<InternalEvent>,
+        request_handler: R,
+        info_handler: I,
+        internal_handler: E,
+    ) -> AuditWorkerProgress
+    where
+        R: FnMut(TealNetlinkMessage) -> RF,
+        I: FnMut(TealNetlinkMessage) -> IF,
+        E: FnMut(InternalEvent) -> EF,
+        RF: Future<Output = AuditOutcome> + Send + 'static,
+        IF: Future<Output = AuditOutcome> + Send + 'static,
+        EF: Future<Output = AuditOutcome> + Send + 'static,
+    {
+        let monitor = self.monitor();
+        tokio::join!(
+            drain_lane(&self.lanes.requests, requests, MAX_LANE_TASKS, request_handler),
+            drain_lane(&self.lanes.info, info, MAX_LANE_TASKS, info_handler),
+            drain_lane(&self.lanes.internal, internal, MAX_LANE_TASKS, internal_handler),
         );
         monitor.snapshot()
     }
