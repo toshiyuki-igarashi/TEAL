@@ -13,7 +13,9 @@ use tokio::time::{self, Duration, Instant};
 use uuid::Uuid;
 
 use crate::ai::engine::AiAnalysisEngine;
-use crate::ai::results::{append_result, AiStoredAnalysis};
+use crate::ai::results::AiStoredAnalysis;
+use super::lifecycle::{AiStop, ProductionSink, ResultSink};
+pub use super::notify_bridge::NotificationReport;
 use crate::ai::types::AiAnalysisRequest;
 use crate::ai::types::AiEvent;
 use crate::evidence::schema::{AuditLogEntry, AuthInfo};
@@ -78,66 +80,100 @@ impl AiCollector {
         })
     }
 
-    /// AI分析要求をキューへ送る
-    fn submit(request: AiAnalysisRequest, tx: &mpsc::Sender<AiAnalysisRequest>) {
+    /// Nonblocking optional handoff; account for both batches and events.
+    fn submit(
+        request: AiAnalysisRequest,
+        tx: &mpsc::Sender<AiAnalysisRequest>,
+        stop: Option<&AiStop>,
+        report: &mut CollectorReport,
+    ) {
+        let count = request.events.len() as u64;
+        if stop.is_some_and(AiStop::requested) {
+            report.shutdown_skipped_events += count;
+            report.shutdown_skipped_batches += 1;
+            return;
+        }
         match tx.try_send(request) {
-            Ok(()) => {}
-
+            Ok(()) => {
+                report.submitted_batches += 1;
+                report.submitted_events += count;
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 eprintln!("[WARN] AI analysis queue full; analysis batch dropped");
                 AI_ANALYSIS_BATCHES_DROPPED.fetch_add(1, Ordering::Relaxed);
+                report.full_dropped_batches += 1;
+                report.full_dropped_events += count;
             }
-
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 eprintln!("[WARN] AI analysis receiver closed");
+                report.closed_dropped_batches += 1;
+                report.closed_dropped_events += count;
             }
         }
     }
 
-    /// EvidenceManagerからのイベントを継続収集する
-    pub async fn run(
+    /// Existing standalone interface (including smoke test): normal EOF
+    /// still flushes the last window. Managed shutdown uses explicit stop.
+    pub async fn run(self, rx: mpsc::Receiver<AiEvent>, analysis_tx: mpsc::Sender<AiAnalysisRequest>) {
+        let _ = self.run_managed(rx, analysis_tx, None).await;
+    }
+
+    pub(crate) async fn run_managed(
         mut self,
         mut rx: mpsc::Receiver<AiEvent>,
         analysis_tx: mpsc::Sender<AiAnalysisRequest>,
-    ) {
+        stop: Option<AiStop>,
+    ) -> CollectorReport {
+        let mut report = CollectorReport::default();
         let window = self.config.window;
-
         let mut interval = time::interval_at(Instant::now() + window, window);
-
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-
+        let mut quiescing = false;
         loop {
+            if quiescing || stop.as_ref().is_some_and(AiStop::requested) {
+                // Discard the local window, then drain all previously queued
+                // events until Evidence drops its sender. Never flush to AI.
+                report.shutdown_skipped_events += self.events.len() as u64;
+                self.events.clear();
+                while rx.recv().await.is_some() {
+                    report.received_events += 1;
+                    report.shutdown_skipped_events += 1;
+                }
+                break;
+            }
+
             tokio::select! {
+                // Preserve the original unbiased event/timer scheduling.
+                _ = wait_stop(stop.as_ref()) => { quiescing = true; }
                 event = rx.recv() => {
                     match event {
                         Some(event) => {
+                            report.received_events += 1;
                             self.events.push(event);
-
                             if self.events.len() >= self.config.max_events {
                                 if let Some(request) = self.flush(Utc::now()) {
-                                    Self::submit(request, &analysis_tx);
+                                    Self::submit(request, &analysis_tx, stop.as_ref(), &mut report);
                                 }
                             }
                         }
-
                         None => {
-                            // チャネル終了時に残りを処理
                             if let Some(request) = self.flush(Utc::now()) {
-                                Self::submit(request, &analysis_tx);
+                                Self::submit(request, &analysis_tx, stop.as_ref(), &mut report);
                             }
                             break;
                         }
                     }
                 }
-
                 _ = interval.tick() => {
                     if let Some(request) = self.flush(Utc::now()) {
-                        Self::submit(request, &analysis_tx);
+                        Self::submit(request, &analysis_tx, stop.as_ref(), &mut report);
                     }
                 }
             }
         }
+        report
     }
+
 }
 
 /// 管理対象外パスへのアクションを示す特殊チケットID
@@ -190,43 +226,138 @@ pub fn collect_ai_event(log: &AuditLogEntry) -> Option<AiEvent> {
     }
 }
 
-/// AI分析要求を順次処理するワーカー
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CollectorReport {
+    pub received_events: u64,
+    pub submitted_batches: u64,
+    pub submitted_events: u64,
+    pub full_dropped_batches: u64,
+    pub full_dropped_events: u64,
+    pub closed_dropped_batches: u64,
+    pub closed_dropped_events: u64,
+    // Already formed batches discarded at the stop boundary. Other skipped
+    // events may never have formed a batch.
+    pub shutdown_skipped_batches: u64,
+    pub shutdown_skipped_events: u64,
+}
+
+impl CollectorReport {
+    pub fn is_accounted(&self) -> bool {
+        self.received_events == self.submitted_events + self.full_dropped_events
+            + self.closed_dropped_events + self.shutdown_skipped_events
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisReport {
+    pub received_batches: u64,
+    pub received_events: u64,
+    pub skipped_batches: u64,
+    pub skipped_events: u64,
+    pub cancelled_batches: u64,
+    pub cancelled_events: u64,
+    pub analysis_failed_batches: u64,
+    pub analysis_failed_events: u64,
+    pub results_obtained: u64,
+    pub analysed_events: u64,
+    pub saved: u64,
+    pub save_failed: u64,
+    pub anomalies: u64,
+    pub notifications: NotificationReport,
+}
+
+impl AnalysisReport {
+    pub fn is_accounted(&self) -> bool {
+        self.received_batches == self.skipped_batches + self.cancelled_batches
+            + self.analysis_failed_batches + self.results_obtained
+            && self.received_events == self.skipped_events + self.cancelled_events
+                + self.analysis_failed_events + self.analysed_events
+            && self.results_obtained == self.saved + self.save_failed
+            && self.anomalies == self.notifications.submitted
+                + self.notifications.filtered + self.notifications.failed
+    }
+}
+
+async fn wait_stop(stop: Option<&AiStop>) {
+    match stop {
+        Some(stop) => stop.wait().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Existing standalone worker API; managed mode records completion.
 pub async fn run_ai_analysis_worker(
     engine: Arc<AiAnalysisEngine>,
-    mut rx: mpsc::Receiver<AiAnalysisRequest>,
+    rx: mpsc::Receiver<AiAnalysisRequest>,
 ) {
+    let _ = run_analysis_managed(engine, rx, None, Arc::new(ProductionSink)).await;
+}
+
+pub(crate) async fn run_analysis_managed(
+    engine: Arc<AiAnalysisEngine>,
+    mut rx: mpsc::Receiver<AiAnalysisRequest>,
+    stop: Option<AiStop>,
+    sink: Arc<dyn ResultSink>,
+) -> AnalysisReport {
+    let mut report = AnalysisReport::default();
     while let Some(request) = rx.recv().await {
-        match engine.analyze_with_provenance(&request).await {
-            Ok(outcome) => {
-                crate::ai::notify_bridge::emit_notifications(&request, &outcome);
-                let record =
-                    AiStoredAnalysis::from_outcome(&request, engine.provider_name(), outcome);
+        let count = request.events.len() as u64;
+        report.received_batches += 1;
+        report.received_events += count;
+        if stop.as_ref().is_some_and(AiStop::requested) {
+            report.skipped_batches += 1;
+            report.skipped_events += count;
+            continue;
+        }
+
+        // A ready stop wins over a result not yet observed. Once an outcome
+        // is obtained, do NOT select cancellation around notify or save.
+        let result = tokio::select! {
+            biased;
+            _ = wait_stop(stop.as_ref()) => Ok(None),
+            result = engine.analyze_controlled(&request, stop.as_ref()) => result,
+        };
+        match result {
+            Ok(Some(outcome)) => {
+                report.results_obtained += 1;
+                report.analysed_events += count;
+                report.anomalies += outcome.result.anomalies.len() as u64;
+                let notifications = sink.notify(&request, &outcome);
+                report.notifications.submitted += notifications.submitted;
+                report.notifications.filtered += notifications.filtered;
+                report.notifications.failed += notifications.failed;
+
+                let record = AiStoredAnalysis::from_outcome(&request, engine.provider_name(), outcome);
                 let id = record.result.analysis_id.clone();
                 let anomaly_count = record.result.anomalies.len();
-                // ファイルI/OがTokioワーカーをブロックしないよう分離する。
-                match tokio::task::spawn_blocking(move || append_result(&record)).await {
-                    Ok(Ok(())) => eprintln!(
-                        "[INFO] AI analysis saved: id={}, anomalies={}",
-                        id, anomaly_count
-                    ),
-                    Ok(Err(e)) => {
-                        eprintln!("[ERROR] AI analysis save failed: id={}, error={}", id, e)
+                let sink = sink.clone();
+                match tokio::task::spawn_blocking(move || sink.save(&record)).await {
+                    Ok(Ok(())) => {
+                        report.saved += 1;
+                        eprintln!("[INFO] AI analysis saved: id={}, anomalies={}", id, anomaly_count);
                     }
-                    Err(e) => eprintln!(
-                        "[ERROR] AI analysis storage task failed: id={}, error={}",
-                        id, e
-                    ),
+                    Ok(Err(e)) => {
+                        report.save_failed += 1;
+                        eprintln!("[ERROR] AI analysis save failed: id={}, error={}", id, e);
+                    }
+                    Err(e) => {
+                        report.save_failed += 1;
+                        eprintln!("[ERROR] AI analysis storage task failed: id={}, error={}", id, e);
+                    }
                 }
             }
-
+            Ok(None) => {
+                report.cancelled_batches += 1;
+                report.cancelled_events += count;
+            }
             Err(e) => {
-                eprintln!(
-                    "[WARN] AI analysis failed: id={}, error={}",
-                    request.analysis_id, e
-                );
+                report.analysis_failed_batches += 1;
+                report.analysis_failed_events += count;
+                eprintln!("[WARN] AI analysis failed: id={}, error={}", request.analysis_id, e);
             }
         }
     }
+    report
 }
 
 #[cfg(test)]

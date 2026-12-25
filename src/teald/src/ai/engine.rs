@@ -58,6 +58,16 @@ impl AiAnalysisEngine {
         &self,
         request: &AiAnalysisRequest,
     ) -> Result<AiAnalysisOutcome, AiError> {
+        // No shutdown control for the existing standalone API.
+        Ok(self.analyze_controlled(request, None).await?
+            .expect("uncontrolled analysis cannot be cancelled"))
+    }
+
+    pub(crate) async fn analyze_controlled(
+        &self,
+        request: &AiAnalysisRequest,
+        stop: Option<&super::lifecycle::AiStop>,
+    ) -> Result<Option<AiAnalysisOutcome>, AiError> {
         // 分析要求を検証
         Self::validate_request(request)?;
 
@@ -87,16 +97,23 @@ impl AiAnalysisEngine {
         };
 
         // AIプロバイダーによる分析
-        let result = self.provider.analyze(&provider_request).await?;
+        let result = if let Some(stop) = stop {
+            match stop.poll_provider(self.provider.analyze(&provider_request)).await {
+                Some(result) => result?,
+                None => return Ok(None),
+            }
+        } else {
+            self.provider.analyze(&provider_request).await?
+        };
 
         // 分析結果を検証
         Self::validate_result(&sorted_request, &provider_request, &result)?;
 
-        Ok(AiAnalysisOutcome {
+        Ok(Some(AiAnalysisOutcome {
             result,
             source_event_ids: aggregation.source_event_ids,
             aggregated_event_count: provider_request.events.len(),
-        })
+        }))
     }
 
     /// 分析要求の基本的な整合性検証

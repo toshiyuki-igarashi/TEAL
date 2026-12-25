@@ -17,15 +17,15 @@ use once_cell::sync::Lazy;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
 use chrono::Utc;
+#[cfg(test)]
 use tokio::sync::mpsc;
-use tokio::task;
 use uuid::Uuid;
 
 use teal_policy_engine::types::Effect;
@@ -35,8 +35,8 @@ use self::schema::{
     AuditLogEntry, AuthInfo, IssuedTicketInfo, LogType, ObjectInfo, PolicyEvalResult, SubjectInfo,
     SyscallContext, TicketRef, KernelRejectionInfo, KernelProgramIdentity, TicketCorrelationStatus,
 };
-use crate::ai::collector::{collect_ai_event, run_ai_analysis_worker, AiCollector};
-use crate::ai::types::AiEvent;
+use crate::ai::collector::collect_ai_event;
+use crate::ai::lifecycle::{AiShutdownReport, ManagedAi, PendingAi, ProductionSink};
 use crate::ai::AiRuntime;
 use crate::types::{to_kernel_dev, EntityId};
 use crate::types::{
@@ -46,9 +46,6 @@ use crate::types::{
 
 // グローバルなシングルトンインスタンス
 static GLOBAL_MANAGER: OnceLock<EvidenceManager> = OnceLock::new();
-
-/// ドロップ件数を追跡するメトリクス
-static AI_EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// 監査ログ管理マネージャー
 /// メインスレッドとログ書き込みタスク（バックグラウンド）をつなぐ役割を持つ
@@ -62,6 +59,7 @@ enum EvidenceBackend {
 
 pub struct EvidenceManager {
     backend: EvidenceBackend,
+    ai: Option<ManagedAi>,
 }
 
 // Serialize startup before constructing any worker, including AI workers.
@@ -77,13 +75,11 @@ impl EvidenceManager {
         }
 
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-        // Construct channels first, but do not spawn AI tasks until successful
-        // Evidence startup. C5c5e3 will manage those tasks independently.
-        let (ai_tx, ai_start) = if let Some(runtime) = ai_runtime {
-            let (ai_tx, ai_rx) = mpsc::channel::<AiEvent>(runtime.event_queue_capacity);
-            let (analysis_tx, analysis_rx) = mpsc::channel(runtime.analysis_queue_capacity);
-            let collector = AiCollector::new(get_hostname(), runtime.collector);
-            (Some(ai_tx), Some((collector, ai_rx, analysis_tx, runtime.engine, analysis_rx)))
+        // Construct channels first, but start AI tasks only after Evidence
+        // startup succeeds. The writer owns the sole AI input sender.
+        let (ai_input, ai_pending) = if let Some(runtime) = ai_runtime {
+            let (input, pending) = PendingAi::prepare(runtime, get_hostname());
+            (Some(input), Some(pending))
         } else {
             (None, None)
         };
@@ -94,17 +90,9 @@ impl EvidenceManager {
             Some(sighup),
             std::time::Duration::from_millis(Self::FLUSH_INTERVAL_MS),
             move |entry| {
-                if let Some(ai_tx) = &ai_tx {
-                    if let Some(ai_event) = collect_ai_event(entry) {
-                        match ai_tx.try_send(ai_event) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                AI_EVENTS_DROPPED.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                eprintln!("{}[WARN] AI event receiver closed", ktime_prefix());
-                            }
-                        }
+                if let Some(input) = &ai_input {
+                    if let Some(event) = collect_ai_event(entry) {
+                        input.offer(event);
                     }
                 }
             },
@@ -114,13 +102,10 @@ impl EvidenceManager {
                 }
             },
         )?;
+        let ai = ai_pending.map(|pending| pending.start(Arc::new(ProductionSink)));
         // INIT_LOCK guarantees exclusive publication.
-        GLOBAL_MANAGER.set(Self { backend: EvidenceBackend::Managed(managed) })
+        GLOBAL_MANAGER.set(Self { backend: EvidenceBackend::Managed(managed), ai })
             .unwrap_or_else(|_| unreachable!("Evidence init serialized"));
-        if let Some((collector, ai_rx, analysis_tx, engine, analysis_rx)) = ai_start {
-            task::spawn(collector.run(ai_rx, analysis_tx));
-            task::spawn(run_ai_analysis_worker(engine, analysis_rx));
-        }
         Ok(())
     }
 
@@ -203,7 +188,7 @@ impl EvidenceManager {
     #[cfg(test)]
     pub(crate) fn isolated_test_manager(capacity: usize) -> (Self, mpsc::Receiver<AuditLogEntry>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (Self { backend: EvidenceBackend::Isolated(Mutex::new(Some(tx))) }, rx)
+        (Self { backend: EvidenceBackend::Isolated(Mutex::new(Some(tx))), ai: None }, rx)
     }
 
     /// 便利関数: インスタンス取得すら隠蔽して直接ログを打てるようにする
@@ -744,18 +729,49 @@ impl EvidenceManager {
         self.managed()?.shutdown_until(deadline).await
     }
 
+    /// Quiesce AI at the beginning of an authorized process shutdown,
+    /// before Evidence admission closes. Disabled AI is a normal no-op.
+    pub fn quiesce_ai(&self) {
+        if let Some(ai) = &self.ai {
+            ai.quiesce();
+        }
+    }
+
+    /// Call after Evidence drain has established AI input EOF. A timeout
+    /// does not cancel acquired-result storage or lose the join outcome.
+    pub async fn shutdown_ai_until(&self, deadline: std::time::Instant) -> io::Result<Option<AiShutdownReport>> {
+        match &self.ai {
+            Some(ai) => ai.shutdown_until(deadline).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Compatibility entry point for the current main, pending C5c5f2.
+    /// The full production producer/notification ordering will be integrated
+    /// separately; here we own and join Evidence and optional AI workers.
     pub async fn shutdown_global() -> io::Result<()> {
-        let managed = Self::instance().managed()?;
+        let manager = Self::instance();
+        let managed = manager.managed()?;
+        manager.quiesce_ai();
         managed.close()?;
         let report = managed.wait().await?;
         eprintln!("[TEAL][evidence] shutdown: {report:?}");
-        if report.is_clean() {
+        // The writer has terminated and its AI input sender has dropped,
+        // even when record writes or final sync failed.
+        let ai_clean = if let Some(ai) = &manager.ai {
+            let ai_report = ai.wait().await?;
+            eprintln!("[TEAL][AI] shutdown: {ai_report:?}");
+            ai_report.is_clean()
+        } else {
+            true
+        };
+        if report.is_clean() && ai_clean {
             Ok(())
         } else {
-            Err(io::Error::other(format!("Evidence shutdown incomplete: {report:?}")))
+            Err(io::Error::other(format!("Evidence/AI shutdown incomplete: evidence={report:?}, ai_clean={ai_clean}")))
         }
     }
+
 
 }
 
