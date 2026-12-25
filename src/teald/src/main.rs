@@ -11,8 +11,11 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 use tokio::net::UnixListener;
+#[cfg(not(feature = "c5c5f2-managed-startup"))]
 use tokio::signal;
+#[cfg(not(feature = "c5c5f2-managed-startup"))]
 use tokio::sync::{mpsc, oneshot};
+use tokio::sync::watch;
 
 use anyhow::{Context, Result};
 
@@ -23,13 +26,24 @@ use teald::bundle::{
 use teald::evidence::EvidenceManager;
 use teald::management::load_from_management;
 use teald::netlink::{
-    compile_guard_manifest, get_netlink_socket_metrics, init_socket, kernel_next_epoch,
-    kernel_runtime_mode, NlWriter, TealNetlinkMessage,
+    compile_guard_manifest, get_netlink_socket_metrics, kernel_next_epoch,
+    kernel_runtime_mode, NlWriter,
 };
-use teald::pam_server::{init_pam_socket, run_pam_listener, PamListener};
-use teald::shutdown::ShutdownCause;
+use teald::pam_server::init_pam_socket;
+#[cfg(not(feature = "c5c5f2-managed-startup"))]
+use teald::{
+    netlink::{init_socket, TealNetlinkMessage},
+    pam_server::{run_pam_listener, PamListener},
+    shutdown::ShutdownCause,
+    types::InternalEvent,
+};
+#[cfg(feature = "c5c5f2-managed-startup")]
+use teald::netlink::init_socket_tracked;
 use teald::ticket::preload_silent_directory_tickets;
-use teald::types::{finish_startup_drain, set_daemon_mode, DaemonMode, InternalEvent};
+use teald::types::{finish_startup_drain, set_daemon_mode, DaemonMode};
+
+#[cfg(feature = "c5c5f2-managed-startup")]
+mod supervisor;
 
 use teal_common::{TEALD_ADMIN_SOCKET_PATH, TEAL_SOCKET_ROOT};
 use teal_policy_engine::util::ktime_prefix;
@@ -127,6 +141,7 @@ async fn init_admin_socket(socket_path: &str) -> Result<UnixListener> {
 }
 
 /// 3) メインのワーカー群を起動し、待機する
+#[cfg(not(feature = "c5c5f2-managed-startup"))]
 pub async fn run_workers(
     nl_tx: NlWriter,                                 // ★ 送信用ハンドル
     rx_decision: mpsc::Receiver<TealNetlinkMessage>, // ★ Decision用受信
@@ -190,44 +205,13 @@ pub async fn run_workers(
     )
     .context("Worker startup failed before DAEMON_READY")?;
 
-    let snapshot = policy_snapshot();
-    let guard = compile_guard_manifest(&snapshot.bundle)
-        .context("Failed to compile Guard before DAEMON_READY")?;
-    if inherited_kernel_mode == 1 {
-        set_daemon_mode(DaemonMode::Enforce);
-    }
-    // Exact GUARD_STATUS verification is mandatory, even if ACK was lost.
-    if let Err(e) = nl_tx
-        .daemon_ready_verified(snapshot.epoch, guard.sha256, inherited_kernel_mode)
-        .await
-    {
-        set_daemon_mode(DaemonMode::Drain);
-        return Err(e).context("DAEMON_READY handshake not verified; stopping teald");
-    }
-    eprintln!(
-        "{}[INFO] DAEMON_READY confirmed: epoch={}, kernel_mode={}",
-        ktime_prefix(),
-        snapshot.epoch,
-        if inherited_kernel_mode == 1 {
-            "ENFORCE"
-        } else {
-            "AUDIT"
-        }
-    );
+    confirm_ready(&nl_tx, inherited_kernel_mode).await?;
     // Management commands and startup preloading are released only after verified READY.
     let _ = admin_release_tx.send(());
     let _ = pam_release_tx.send(());
     let _ = startup_ready_tx.send(());
     if inherited_kernel_mode == 1 {
-        let nl_tx_preload = nl_tx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = preload_silent_directory_tickets(&nl_tx_preload).await {
-                eprintln!(
-                    "{}[WARN] ENFORCE recovery ticket preload failed: {e}",
-                    ktime_prefix()
-                );
-            }
-        });
+        tokio::spawn(startup_followup(nl_tx, inherited_kernel_mode, None));
     }
 
     // External signals remain compatible with OS service management.
@@ -263,6 +247,35 @@ pub async fn run_workers(
     Ok(())
 }
 
+/// The legacy and managed startup paths share the same READY proof.
+async fn confirm_ready(nl_tx: &NlWriter, inherited_kernel_mode: u32) -> Result<()> {
+    let snapshot = policy_snapshot();
+    let guard = compile_guard_manifest(&snapshot.bundle)
+        .context("Failed to compile Guard before DAEMON_READY")?;
+    if inherited_kernel_mode == 1 {
+        set_daemon_mode(DaemonMode::Enforce);
+    }
+    // Exact GUARD_STATUS verification is mandatory, even if ACK was lost.
+    if let Err(e) = nl_tx
+        .daemon_ready_verified(snapshot.epoch, guard.sha256, inherited_kernel_mode)
+        .await
+    {
+        set_daemon_mode(DaemonMode::Drain);
+        return Err(e).context("DAEMON_READY handshake not verified; stopping teald");
+    }
+    eprintln!(
+        "{}[INFO] DAEMON_READY confirmed: epoch={}, kernel_mode={}",
+        ktime_prefix(),
+        snapshot.epoch,
+        if inherited_kernel_mode == 1 {
+            "ENFORCE"
+        } else {
+            "AUDIT"
+        }
+    );
+    Ok(())
+}
+
 // --- 定数定義 ---
 /// ログストーム観測用の初期待ち時間（秒）
 const INIT_WAIT: Duration = Duration::from_secs(15);
@@ -276,6 +289,70 @@ const SETTLED_BUFFER_THRESHOLD_PCT: f64 = 5.0;
 /// 収束と判定するために必要な連続成功回数（3秒連続）
 const SETTLED_CONSECUTIVE_THRESHOLD: u32 = 3;
 
+/// Wait for the managed startup task's cooperative stop request.
+/// An admitted preload is not cancelled; its owner must join it later.
+async fn startup_stop(stop: &mut Option<watch::Receiver<bool>>) {
+    if let Some(stop) = stop {
+        let _ = stop.wait_for(|value| *value).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn startup_followup(
+    nl_tx: NlWriter,
+    inherited_kernel_mode: u32,
+    mut stop: Option<watch::Receiver<bool>>,
+) {
+    if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return;
+    }
+    if inherited_kernel_mode == 1 {
+        if let Err(e) = preload_silent_directory_tickets(&nl_tx).await {
+            eprintln!("{}[WARN] ENFORCE recovery ticket preload failed: {e}", ktime_prefix());
+        }
+        return;
+    }
+
+    eprintln!("{}[INFO] teald: Started in DRAIN mode. Absorbing boot storm...", ktime_prefix());
+    if let Err(e) = preload_silent_directory_tickets(&nl_tx).await {
+        eprintln!("{}[WARN] Failed to preload directory tickets: {e}", ktime_prefix());
+    }
+    // Do not retain a TX producer after the preload has returned.
+    drop(nl_tx);
+
+    tokio::select! {
+        biased;
+        _ = startup_stop(&mut stop) => return,
+        _ = tokio::time::sleep(INIT_WAIT) => {}
+    }
+    eprintln!("{}[INFO] teald: Monitoring Netlink buffer settle...", ktime_prefix());
+    let mut settled_consecutive = 0;
+    let mut interval = tokio::time::interval(POLL_INTERVAL);
+    let (_, mut prev_drops) = get_netlink_socket_metrics();
+    loop {
+        tokio::select! {
+            biased;
+            _ = startup_stop(&mut stop) => return,
+            _ = interval.tick() => {}
+        }
+        let (usage_pct, current_drops) = get_netlink_socket_metrics();
+        let drops_delta = current_drops.saturating_sub(prev_drops);
+        prev_drops = current_drops;
+        if usage_pct < SETTLED_BUFFER_THRESHOLD_PCT && drops_delta == 0 {
+            settled_consecutive += 1;
+            if settled_consecutive >= SETTLED_CONSECUTIVE_THRESHOLD {
+                if finish_startup_drain() {
+                    eprintln!("{}[INFO] teald: Log storm settled. Transitioning to AUDIT mode.", ktime_prefix());
+                }
+                return;
+            }
+        } else {
+            settled_consecutive = 0;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     eprintln!(
@@ -288,6 +365,14 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "c4e-test-hold")]
     eprintln!("{}[WARN] C4E_TEST_BUILD: lab only; opt in with TEAL_C4E_TEST_HOLD=1", ktime_prefix());
+
+    #[cfg(feature = "c5c5f2-managed-startup")]
+    anyhow::ensure!(
+        std::env::var("TEAL_C5C5F2_MANAGED_STARTUP").ok().as_deref() == Some("1"),
+        "C5c5f2 managed startup is lab-only; ordered shutdown is not yet integrated"
+    );
+    #[cfg(feature = "c5c5f2-managed-startup")]
+    eprintln!("{}[WARN] C5C5F2_MANAGED_STARTUP: lab only; shutdown is incomplete in this build", ktime_prefix());
 
     // Until kernel mode and Guard are verified, discard AUDIT REQs, not INFO.
     // Kernel ENFORCE, if previously set, remains active throughout.
@@ -303,6 +388,12 @@ async fn main() -> Result<()> {
     // ==============================================================
     // Generic Netlink 初期化処理
     // ==============================================================
+    #[cfg(feature = "c5c5f2-managed-startup")]
+    let (nl_tx, rx_decision, rx_audit, rx_info, session) = init_socket_tracked()
+        .await
+        .context("Failed to initialize managed Netlink session")?;
+
+    #[cfg(not(feature = "c5c5f2-managed-startup"))]
     let (nl_tx, rx_decision, rx_audit) = init_socket()
         .await
         .context("Failed to initialize Netlink socket")?;
@@ -454,104 +545,78 @@ async fn main() -> Result<()> {
     let admin_listener = init_admin_socket(TEALD_ADMIN_SOCKET_PATH).await?;
     let pam_listener = init_pam_socket().context("Failed to initialize PAM socket")?;
 
-    // The startup monitor/preloader is dormant until the kernel confirms READY.
-    let (startup_ready_tx, startup_ready_rx) = oneshot::channel::<()>();
     if inherited_kernel_mode == 1 {
         eprintln!(
             "{}[INFO] ENFORCE recovery: waiting for worker startup and DAEMON_READY, epoch={}",
             ktime_prefix(),
             next_epoch
         );
-    } else {
-        let nl_tx_monitor = nl_tx.clone();
+    }
 
-        // ==============================================================
-        // ログストーム収束監視タスク (Drain -> Audit for AUDIT-only boot)
-        // ==============================================================
-        tokio::spawn(async move {
-            // No initial audit preload until handshake has completed.
-            if startup_ready_rx.await.is_err() {
-                return;
-            }
-            eprintln!(
-                "{}[INFO] teald: Started in DRAIN mode. Absorbing boot storm...",
-                ktime_prefix()
-            );
+    #[cfg(feature = "c5c5f2-managed-startup")]
+    {
+        supervisor::run_managed(
+            nl_tx, rx_decision, rx_audit, rx_info, session,
+            admin_listener, pam_listener, inherited_kernel_mode, notification_runtime,
+        ).await
+    }
 
-            // ★ ここで silent_io かつ prefix: なディレクトリ包括チケットを一括投入！
-            if let Err(e) = preload_silent_directory_tickets(&nl_tx_monitor).await {
-                eprintln!(
-                    "{}[WARN] Failed to preload directory tickets: {}",
-                    ktime_prefix(),
-                    e
-                );
-            }
-
-            // 1. 起動直後の過渡期を無条件待機 (この間にチケットがカーネルに定着する)
-            tokio::time::sleep(INIT_WAIT).await;
-
-            eprintln!(
-                "{}[INFO] teald: Monitoring Netlink buffer settle...",
-                ktime_prefix()
-            );
-            let mut settled_consecutive = 0;
-            let mut interval = tokio::time::interval(POLL_INTERVAL);
-
-            // 監視タスク専用の前回ドロップ数保持（admin.rs と競合させない）
-            let (_, mut prev_drops) = get_netlink_socket_metrics();
-
-            loop {
-                interval.tick().await;
-
-                let (usage_pct, current_drops) = get_netlink_socket_metrics();
-                let drops_delta = current_drops.saturating_sub(prev_drops);
-                prev_drops = current_drops;
-
-                // バッファ使用率が 5% 未満、かつ新たなパケットドロップが 0
-                if usage_pct < SETTLED_BUFFER_THRESHOLD_PCT && drops_delta == 0 {
-                    settled_consecutive += 1;
-
-                    if settled_consecutive >= SETTLED_CONSECUTIVE_THRESHOLD {
-                        // A delayed startup monitor must never overwrite an
-                        // already committed START (ENFORCE) or STOP.
-                        if finish_startup_drain() {
-                            eprintln!(
-                                "{}[INFO] teald: Log storm settled. Transitioning to AUDIT mode.",
-                                ktime_prefix()
-                            );
-                        }
-                        break;
-                    }
-                } else {
-                    settled_consecutive = 0;
+    #[cfg(not(feature = "c5c5f2-managed-startup"))]
+    {
+        let (startup_ready_tx, startup_ready_rx) = oneshot::channel::<()>();
+        if inherited_kernel_mode != 1 {
+            let nl_tx_monitor = nl_tx.clone();
+            tokio::spawn(async move {
+                if startup_ready_rx.await.is_ok() {
+                    startup_followup(nl_tx_monitor, inherited_kernel_mode, None).await;
                 }
-            }
-        });
-    }
-
-    // メインワーカー起動へ
-    let worker_result = run_workers(
-        nl_tx,
-        rx_decision,
-        rx_audit,
-        admin_listener,
-        pam_listener,
-        inherited_kernel_mode,
-        startup_ready_tx,
-    )
-    .await;
-
-    // 通知システムの終了処理
-    if let Some(runtime) = notification_runtime {
-        if let Err(e) = runtime.shutdown().await {
-            eprintln!("[TEAL][notify][ERROR] graceful notification save failed: {e}");
+            });
         }
+        // メインワーカー起動へ
+        let worker_result = run_workers(
+            nl_tx,
+            rx_decision,
+            rx_audit,
+            admin_listener,
+            pam_listener,
+            inherited_kernel_mode,
+            startup_ready_tx,
+        )
+        .await;
+
+        // 通知システムの終了処理
+        if let Some(runtime) = notification_runtime {
+            if let Err(e) = runtime.shutdown().await {
+                eprintln!("[TEAL][notify][ERROR] graceful notification save failed: {e}");
+            }
+        }
+
+        // 監査ログの終了処理
+        if let Err(e) = EvidenceManager::shutdown_global().await {
+            eprintln!("[TEAL][audit][ERROR] graceful shutdown failed: {e}");
+        }
+
+        worker_result
+    }
+}
+
+#[cfg(test)]
+mod c5c5f2b_startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn c5c5f2b_startup_stop_observes_prior_request() {
+        let (tx, rx) = watch::channel(false);
+        tx.send_replace(true);
+        let mut stop = Some(rx);
+        tokio::time::timeout(Duration::from_secs(2), startup_stop(&mut stop))
+            .await.unwrap();
     }
 
-    // 監査ログの終了処理
-    if let Err(e) = EvidenceManager::shutdown_global().await {
-        eprintln!("[TEAL][audit][ERROR] graceful shutdown failed: {e}");
+    #[tokio::test]
+    async fn c5c5f2b_startup_stop_is_disabled_for_legacy_path() {
+        let mut stop = None;
+        assert!(tokio::time::timeout(Duration::from_millis(10), startup_stop(&mut stop))
+            .await.is_err());
     }
-
-    worker_result
 }

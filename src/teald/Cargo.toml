@@ -41,6 +41,8 @@ c3f-test-hold = []
 c4e-test-hold = []
 # Lab-only deterministic C5c4 delayed-Resolved integration test.
 c5c4-test-hold = []
+# Lab-only managed startup path; ordered shutdown is not yet integrated.
+c5c5f2-managed-startup = []
 ai-worker-smoke = []
 ai-notify-smoke = []
 [[bin]]
