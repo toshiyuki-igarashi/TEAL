@@ -12,6 +12,8 @@ pub mod engine;
 pub mod error;
 pub mod lifecycle;
 mod notify_bridge;
+#[cfg(test)]
+pub(crate) use notify_bridge::emit_notifications_with;
 pub mod provider;
 pub mod results;
 pub mod types;

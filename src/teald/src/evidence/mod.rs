@@ -10,6 +10,8 @@ mod lifecycle;
 pub use lifecycle::EvidenceShutdownReport;
 pub mod schema;
 mod storage;
+#[cfg(test)]
+mod shutdown_integration_tests;
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;

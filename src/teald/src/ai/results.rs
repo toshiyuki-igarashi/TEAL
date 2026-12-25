@@ -61,7 +61,7 @@ pub fn append_result(record: &AiStoredAnalysis) -> io::Result<()> {
     append_result_to(Path::new(AI_RESULTS_PATH), record)
 }
 
-fn append_result_to(path: &Path, record: &AiStoredAnalysis) -> io::Result<()> {
+pub(crate) fn append_result_to(path: &Path, record: &AiStoredAnalysis) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
     bytes.push(b'\n');
     let mut file = OpenOptions::new()

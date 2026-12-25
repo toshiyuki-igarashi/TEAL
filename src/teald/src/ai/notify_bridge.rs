@@ -97,7 +97,7 @@ pub(super) fn emit_notifications(request: &AiAnalysisRequest, outcome: &AiAnalys
 
 // Inject only the transport handoff for isolated tests; validation, IDs,
 // filtering and classification are shared with production.
-fn emit_notifications_with(
+pub(crate) fn emit_notifications_with(
     request: &AiAnalysisRequest,
     outcome: &AiAnalysisOutcome,
     mut submit_one: impl for<'a> FnMut(AiAttackEvent<'a>) -> Result<(), AiSubmitError>,

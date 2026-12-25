@@ -305,6 +305,16 @@ async fn run_emergency_writer(
 }
 
 pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime, &'static str> {
+    start_inner(config, true)
+}
+
+// Integration tests must not replace the daemon's process-global admin store.
+#[cfg(test)]
+pub(crate) fn start_isolated(config: NotificationTransportConfig) -> Result<NotificationRuntime, &'static str> {
+    start_inner(config, false)
+}
+
+fn start_inner(config: NotificationTransportConfig, publish_admin: bool) -> Result<NotificationRuntime, &'static str> {
     config.validate()?;
     let _ = deny_event::cached_hostname();
     let storage = recovery::RecoveryStore::open(&config).map_err(|err| {
@@ -357,7 +367,9 @@ pub fn start(config: NotificationTransportConfig) -> Result<NotificationRuntime,
         stop_rx,
         handle.clone(),
     ));
-    publish_admin_recovery_store(&storage, &config);
+    if publish_admin {
+        publish_admin_recovery_store(&storage, &config);
+    }
     Ok(NotificationRuntime {
         handle,
         workers: Mutex::new(Some(Workers {
