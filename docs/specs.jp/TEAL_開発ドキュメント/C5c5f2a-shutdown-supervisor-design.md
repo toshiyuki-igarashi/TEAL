@@ -1,0 +1,296 @@
+# C5c5f2a 全体終了シーケンス・Supervisor設計
+
+作成日: 2026-12-25 (JST)
+
+対象: TEAL / Kernel-MPA
+
+基準: fix/mode-transition-ticket-lifecycle, bdd489a
+
+## 1. 目的・範囲
+
+各工程で検証した終了管理部品を一つのSupervisorに接続するための設計である。
+C5c5f2aは設計工程であり、実行コード、カーネル、READY v8、設定スキーマ、
+systemd unitは変更しない。C5c5f1dの実機側単体・回帰検証は合格
+（685 passed / 0 failed / 30 ignored、警告なし）、コミット・push済みである。
+
+設計原則は「tealdを絶対に停止させない」のではなく、
+「tealdを停止させても重要な防御機能は失われない」とする。
+TEALはOSの停止・再起動自体を管理しない。
+計画保守はネットワーク・業務アクセス隔離、STOPの認可、AUDITへの移行、
+独立したSHUTDOWNのMPA認可を前提とする。
+
+本書でいう完了とは、定義された受付境界内の処理を回収し、必須の引き渡し、
+永続化、終了処理を確認できたことを意味する。全kernelイベントの収集、
+実操作の成功、全通知のSMTP配送、全リソースの保護を意味しない。
+
+## 2. 現行ソースと統合上の差分
+
+main.rsは引き続きinit_socketと旧Workerループを使用している。
+run_workersはREADY確認後に管理/PAMを解放し、SIGINT/SIGTERM等で待機を終える。
+現在は各Workerを順序付きでjoinする構造ではなく、mainの終了時に
+Notificationを先に終了しEvidenceManager::shutdown_globalを呼ぶ。
+遅れて到着する証跡、AI通知、保持されたTX処理の完了を保証しない。
+MPA最終認可はAppState.authorized_shutdownに保存されるがSupervisorへの接続はない。
+
+| 部品 | 現在の管理API・役割 |
+|---|---|
+| shutdown.rs | ShutdownState、ShutdownCause、ShutdownPhase、単調時刻と失敗保持 |
+| shutdown/worker.rs | WorkerGate、WorkPermit、受付と処理結果の管理 |
+| netlink.rs | init_socket_tracked: writer、Decision REQ、Audit REQ、INFO、ManagedNetlinkSession |
+| netlink/session.rs | begin_shutdown、poll、close_tx_after_producers_drained、release |
+| worker/admin.rs | AdminWorkerLifecycle、AdminWorkerControl、AdminWorkerReport |
+| pam_server.rs | PamWorkerLifecycle、PamWorkerControl、PamIngressDrained、finish_session_monitoring |
+| worker/decision.rs | DecisionWorkerLifecycle、DecisionWorkerMonitor |
+| worker/audit/lifecycle.rs | AuditWorkerLifecycle、AuditWorkerMonitor、独立3レーン |
+| worker/audit/sweep.rs | TicketAuditSweepLifecycle、request_stop、join |
+| evidence/mod.rs | close_admission、shutdown_until、quiesce_ai、shutdown_ai_until |
+| notification/mod.rs | NotificationRuntime::shutdown_until、保存・回収結果 |
+
+旧APIの呼出側互換性は維持するが、実運用mainで旧Workerと新Workerを二重起動しない。
+初期同期・Guard digest検証・READY解放順序は変更しない。
+
+## 3. Supervisorの責務
+
+Supervisorは一つだけ設け、既存部品の制御ハンドルと所有権を保持する。
+管理・認可を再実装せず、各部品を閉じる順序と完了条件だけを管理する。
+独立した追加管理デーモン、新たなKernel mode、特殊Netlinkコマンドは追加しない。
+
+所有対象:
+- ShutdownStateと単一の絶対期限。
+- ManagedNetlinkSession（RX/TXソケットとスレッド所有者）。
+- Admin/PAM/Decision/Audit/チケット監査SweepのJoinHandleと関連control/monitor。
+- 起動時DRAIN収束監視、silent directory preload等のTX生成タスク。
+- 全InternalEvent Senderの所有箇所。Supervisor自身に不要なSenderを残さない。
+- EvidenceManager（既存global経由）と任意のNotificationRuntime。
+- 回収済みレポート、終了理由、認可済みの場合はaudit_id等の相関情報。
+
+起動・通常運転中、予期しないWorker終了も監視する。全Workerが終了するまで待つ
+try_joinだけを異常検知に使わない。途中までの初期化失敗は取得済み部品のみ回収し、
+未取得部品を成功扱いしない。SIGINT/SIGTERMの受信開始点と起動途中の扱いは
+C5c5f2b/cで具体化し、起動中にシグナルを無期限に保留しない。
+
+## 4. 終了開始の決定
+
+| 原因 | 認可 | 方針 |
+|---|---|---|
+| AuthorizedManagement | AUDIT / READY / MPA最終認可済みラッチのみ | 正規終了 |
+| Sigint / Sigterm | シグナル自体にはTEAL認可なし | 警告を記録して回収 |
+| UnexpectedWorkerExit / StartupFailure | なし | 既知の失敗を保持して回収 |
+| SIGKILL、致命的クラッシュ | なし | Supervisorでは処理不能、Kernel Guard・外部監視 |
+
+AppStateの不変ラッチを真実の源とし、通知は起床手段に限定する。
+C5c5f2cでは、publish後の通知と状態再検査を組み合わせ、先行通知や
+クライアント切断でも起床を失わないようにする。ラッチをtakeして消去しない。
+認可済み要求を一度だけ受理する。最初に確定した終了原因と期限は保持し、
+後から外部シグナルによってMPA認可を生成したり、外部終了を正規終了に格上げしない。
+外部終了の確定とMPA最終確定が競合する場合の扱いは同期境界で直列化する。
+新たなSHUTDOWNの最終確定は終了開始後に認めない。
+既に受理された管理トランザクションは、認可済みの操作として可能な限り回収する。
+終了要求の受付成功とプロセス終了成功は別の事実である。
+
+MPA認可ログ・管理応答の引き渡しに必要なAdminタスクは終了開始後も回収する。
+C5c5f2cで実ログへの証跡引き渡しを確認し、不足があれば補う。
+シグナル受信は既存TEAL_SHUTDOWN_ALERTへ記録する。攻撃とは断定しない。
+SIGHUPは既存のログ再オープンに委ねる。
+
+## 5. 終了フェーズと完了条件
+
+| Phase | 処理 | 次へ進むための証拠 |
+|---|---|---|
+| QuiescingIngress | Admin/PAM新規受付停止、RX REQ受付停止、起動監視・preloadの停止要求、AI provider quiesce | 閉鎖境界が確定 |
+| DrainingProducers | Admin/PAM接続、Decision、Audit REQ、起動・preloadの既受理処理回収。最後の認可セッション読者終了後にPAM監視停止 | 全TX producer停止、RX REQ handoff閉鎖、各joinと結果 |
+| DrainingTransport | TX受付停止、予約済み・必須応答のdispatch完了、TX join後にRX INFO閉鎖、RX join、両ソケットrelease | session report、両join、release完了 |
+| DrainingAudit | INFO/InternalEventの残存処理、遅延Resolved、Sweep停止・join | 3レーン完了と親join、Evidence/通知への引き渡し結果 |
+| DrainingEvidence | Evidence受付停止、書込み・rotation・同期処理終了 | EvidenceShutdownReport、最終sync、AI入力EOF |
+| DrainingAi | 取得済みの分析結果・保存・通知を回収、新規分析なし | AiShutdownReportまたは無効設定 |
+| SavingNotifications | 受付停止、送信task回収、未送信/配送不確実/集約窓の永続化 | NotificationShutdownReportまたは無効設定 |
+| Finalizing | 完了性・期限・全レポート集約、最終状態出力 | CompleteまたはIncomplete |
+
+各Gateの完了状態、join成否、失敗/放棄数を別々に確認する。
+空のキューやJoinHandleのdropは完了の証拠ではない。
+停止要求のみを出した段階ではフェーズを完了しない。
+
+### 5.1 依存関係・デッドロック回避
+
+- RX REQ閉鎖後、既受理REQをDecision/Audit REQへ引き渡し、Senderを閉じる。
+- Audit INFOとInternalEventはTX回収中にも動作させる。
+- TXはDecision/Admin/Audit REQ/起動preloadの全生成元が終了するまで閉じない。
+- PAM session watcherはPAM接続終了と別管理し、認可処理が参照する間は維持する。
+- Sweepは保留INFOとの相関に必要なメタデータを扱う。終了中の回収・停止順序は
+  受理済みINFOとの整合性を優先し、少なくともEvidence閉鎖前にjoinする。
+- InternalEventの最後のSenderを閉じ、Audit全体のjoinを待つ。
+- Evidenceが生きている間はAI入力が存在する。AIは冒頭でquiesceし、
+  Evidence終了によるEOF後にjoinする。取得済み分析結果は捨てない。
+- NotificationはAuditとAIの両方が終了するまで受付を維持する。
+- ログ書込みと配送はネットワーク遮断時にも有界に扱い、配送成功を待ち続けない。
+
+主要順序（各レーンの処理自体は並行継続する）:
+
+1. Ingressを閉鎖、AI quiesce。
+2. REQ/認可/応答生成を回収。
+3. TX drain → TX join → INFO admission close → RX join → session release。
+4. Audit全レーン・Sweep完了 → Evidence close → write/sync → AI EOF/join。
+5. Notification close/save → 最終結果。
+
+### 5.2 Netlink・Guard境界
+
+現行Kernelのteal_nl_notifierはRX/TXいずれかの登録ソケット解放で
+両portid、READY、current_epochを失効させ、旧Guardとruntime modeは維持する。
+ENFORCEで送信失敗/応答timeout時に使われるteal_guard_failure_decisionは、
+保護対象および分類不能をDENYし、既知の非保護対象はALLOWする。
+現行Guardが全操作を拒否するわけではなく、AUDITではENFORCE保護を保証しない。
+
+正規終了はAUDITで行う。外部終了を理由に暗黙のSTOP、FLUSH、Epoch更新、
+Guard置換を実行しない。ENFORCE時の外部終了についてはcurrent session APIの
+begin_shutdownが想定していたAUDIT限定境界を見直し、C5c5f2dで安全な回収方針を
+確認する。現行プロトコルのままではREQ受付停止から登録ソケット解放までの間に、
+既存Fast Path権限やREQ timeoutが残り得る。受付停止とKernel側の失効は同一ではない。
+既認可の操作と未処理REQ、境界後の受信数を区別して記録し、速やかにsessionを解放する。
+誤ったAPPROVE、架空の応答やepochを生成しない。境界後に届いたINFO、未到着INFO、
+Netlink overrunは別の制約として明記し、全kernelイベントの永続化を断言しない。
+
+## 6. 共通期限と失敗時回収
+
+最初の終了原因確定で単調時刻の絶対期限を一度だけ設定する。
+各APIには同じdeadlineを渡し、フェーズごとに待ち時間を再付与しない。
+期限到達、join失敗、handoff失敗、永続化失敗、未処理を保持する。
+
+失敗した場合も、依存関係を壊さない範囲で残りの回収を試みる。
+後段受付を早期に閉じた場合は必要な証跡・通知を失う可能性がありIncomplete。
+pollで終了済みNetlink threadだけjoinする。未終了threadの所有権を先に捨てない。
+期限切れの待機はタスク停止やI/O中断の証明ではない。
+タイムアウト済みAPIの呼出で実際には停止要求が発行されない場合もあるため、
+必要なclose/quiesceを早い段階で実行し、期限後はbest effortと明示する。
+期限後に通常のasync runtime破棄で無限に待たない終了方法をC5c5f2fで実装・検証する。
+blocking syscallやfsyncが完了していないときは成功を返さない。
+OS自体の停止を永久に妨げない。カーネル内の割込み不能I/Oまで期限で解決できる保証はない。
+
+期限の秒数とsystemdのTimeoutStopSecは実測を踏まえC5c5f2fで決める。
+OS側の停止期限にはSupervisorの処理時間と報告用余裕を含める。
+SIGINT/SIGTERMの繰り返しで期限を延長しない。
+
+## 7. 監査・終了結果・systemd
+
+終了認可の証跡、原因と観測Epoch、フェーズ毎の結果、境界後の破棄数、
+永続化・未送信通知件数を関連付ける。正規終了はaudit_idで追跡できるようにする。
+Evidenceへ記録すべき事実はEvidence受付閉鎖前に引き渡す。
+Evidence自身のfinal sync結果および後続AI/Notificationの保存結果を含む
+最終集約レポートはEvidenceの再オープンではなくstderr/journalへの出力を基本とする。
+これは外部監視用のbest effortであり、ローカル出力だけで配送・永続化を保証しない。
+必要なら耐障害性のある最終結果保存をC5c5f2fで検討する。
+
+| 終了種別 | 処理完了 | systemdの扱い（設計案） |
+|---|---|---|
+| AuthorizedManagement | Complete | 専用成功終了コード、自動再起動抑止 |
+| AuthorizedManagement | Incomplete | エラー、正規完了と扱わない |
+| 外部signal | Complete | 外部終了を記録、既存OS停止動作維持 |
+| 外部signal/異常 | Incomplete | エラーを記録、通常の復旧・監視対象 |
+
+現行Restart=alwaysは維持する方向とし、正規完全終了コードに限って
+SuccessExitStatus / RestartPreventExitStatusを設定する。具体的コードは後工程。
+systemctl stopやOS shutdown時はsystemd自身の停止処理を優先する。
+監査成功、認可成功、OS終了ステータスは独立して扱う。
+明示停止では自動再起動されないため、停止/再起動/死活監視を別途必要とする。
+
+AI/Notificationの設定上の無効は明示して扱い、起動失敗を無効設定と混同しない。
+AIの通常のキュー満杯等、既存設計上の許容されたskipは失敗と同一視しない。
+通知が保存されたが未配送であることや配送不確実であることは保持する。
+
+## 8. 将来TEAL-NET：復旧用ネットワーク制限（提案）
+
+本節はTEAL-NETへの設計要求であり、C5c5f2では実装しない。
+通常運転時のOutbound Zero-Trustに加え、tealdが稼働していない／終了開始した
+状態における管理用の通信制限を定義する。単にSIGTERM handlerからnftables等の
+外部コマンドを起動する方式は信頼境界にしない。
+
+### 8.1 復旧制限の状態
+
+- 通常稼働: 適用済みTEAL-NETポリシー。
+- 終了準備: 正規保守も含め、定義済みの復旧用通信制限を有効化。
+- daemon喪失/異常: SIGKILL・クラッシュ・接続喪失でも生き残るカーネル側
+  または独立した信頼できるネットワーク境界で復旧制限を適用。
+- 復旧: Guard・Epoch・READY・ネットワークポリシーの整合性を検証し、
+  管理者の正規手続に従って制限を解除。単にtealdが再起動しただけで解除しない。
+
+終了原因によらず一貫した制限を検討する。ただし現行AUDIT/ENFORCEと別の
+将来の保護状態であり、現在のDaemonModeやREADY v8を拡張しない。
+ネットワークによる管理不能を避けるため、ローカルコンソールまたは独立した
+管理経路を事前に確保する。検出だけに依存する構成の遅延・死角も評価する。
+
+### 8.2 許可する接続
+
+「決められたドメイン」は単なるDNSドメイン名ではなく、管理ネットワーク
+（固定IP/CIDR、管理VPN、踏み台等）と検証可能な管理者認証で定義する。
+ネットワーク発信元はユーザー認証の代替ではない。
+許可された管理ネットワークからのSSH受信、対応する応答通信、
+明示的に必要な復旧用通信のみを許可する設計を基本とする。
+通常の外向き通信・非管理受信・転送を制限する。
+既存通信も対象とし、connectのみの制御やestablished接続の無条件許可では
+制限を実現できない。IPv4/IPv6、必要なネットワーク制御通信、トンネル、
+既存SSHセッション、名前空間、出口制御、SSH転送等を設計時に検証する。
+SSHでの正規ログイン後も任意データの持出しを許さない設計が必要であり、
+SSHを許可するだけでは持出し防止を保証しない。
+
+Inbound制限は従来のTEAL-NETの主対象Outboundより広い。
+Netfilter等のパケット境界とLSMのプロセス・操作境界、独立した管理網の責務を
+比較し、既存の仕組みを利用できる部分は再実装しない。
+root侵害を想定する場合、rootが独力で解除可能なローカル設定だけに依存しない。
+
+### 8.3 復旧時のログインコンテキスト
+
+通常の人間によるコマンド実行は、復旧用として許可された認証済みログイン
+コンテキストを要求する。例: 管理網から認証済みSSH、登録された管理者・
+役割、loginuid/session、必要な対話TTYと端末条件。
+SSH認証だけで全操作を許可せず、操作ごとの最小権限と既存MPA境界を維持する。
+他のログイン、既存の非管理セッション、由来が検証できない処理は許可しない。
+
+teald停止中は現行teald内PAM registryを参照できないため、
+運用ルールの追加だけで強制できると見なさない。
+復旧用コンテキストには独立した信頼できる検証機構（将来設計）が必要。
+停止前の古いセッション情報のみで新規コマンドを許可しない。
+OSの停止、sshd認証、監査・復旧に必要な非対話サービスは限定された
+専用主体・プログラム・操作の許可リストとし、全コマンドへの例外にしない。
+許可された復旧セッションからもKernel Guard対象に対する保護は緩和しない。
+
+### 8.4 現工程との境界
+
+現行C5c5f2では機能追加を行わず、Supervisorの終了開始・原因・結果の境界を
+明確にすることで後の統合点を確保する。将来の隔離を待つ同期ネットワーク依存や
+仮の成功フラグを現行終了処理に導入しない。
+現行環境はネットワーク隔離を運用で行い、ENFORCEでの予期しない停止は
+既存Kernel Guardと独立した監視を使用する。
+
+## 9. 後続工程と合格条件
+
+| 工程 | 開発内容 | 合格条件 |
+|---|---|---|
+| C5c5f2b | mainのmanaged Worker接続・所有権 | READY、通常運転互換、監視/起動task所有 |
+| C5c5f2c | MPAラッチ・signal統合 | 競合/通知消失/再要求の回帰、原因保持 |
+| C5c5f2d | Admin/PAM/Decision/Netlink統合 | 生産側先行、独立INFO、PAM監視維持、socket release |
+| C5c5f2e | Audit/Evidence/AI/Notification統合 | late event、永続化、未配送保持、順序回帰 |
+| C5c5f2f | deadline・終了結果・systemd | 失敗を隠さない、有限停止、正規完全終了時だけrestart抑止 |
+| C5c5f2g | 総合回帰 | 決定的な順序・失敗試験、全workspace、warningなし |
+| C5c6 | 実機検証 | 正規/外部/強制終了、Guard、再起動、監査・通知 |
+
+実機は隔離されたQEMU等で行い、ローカルコンソールを確保する。
+既認可/未認可、反復シグナル、承認直後のクライアント切断、キューbackpressure、
+遅延Resolved/INFO、永続化失敗、AI無効、通知配送不可、deadline超過、
+SIGHUP、SIGKILL、Guard digestとEpochを検証する。
+Kernel GuardテストはENFORCE時の保護対象・非保護対象を区別し、
+結果を全モード・全操作へ外挿しない。
+
+運用マニュアルには準備、隔離、STOP/SHUTDOWN、復旧、監査レポート照合、
+外部死活監視・異常通知、OS停止、再起動、障害時の限定的な復旧操作を記載する。
+TEAL-NET実装時に復旧網・コンテキスト強制の検証と手順を追加する。
+
+## 10. 参照
+
+- 現行ソース: main.rs、shutdown.rs、netlink/session.rs、netlink/rx.rs、
+  worker/audit/lifecycle.rs、evidence/mod.rs、notification/mod.rs、
+  kernel/security/teal/teal_lsm.c。
+- C5c5f1d-external-shutdown-design.md。
+- Kernel-MPA / TEAL / TEAL-NETによる総合防御アーキテクチャ、8章。
+- systemd.service(5): https://www.freedesktop.org/software/systemd/man/250/systemd.service.html
+- Netfilter hooks: https://wiki.nftables.org/wiki-nftables/index.php/Netfilter_hooks
+- Conntrack state: https://wiki.nftables.org/wiki-nftables/index.php/Matching_connection_tracking_stateful_metainformation
+- sshd_config(5): https://man.openbsd.org/man5/sshd_config.5
