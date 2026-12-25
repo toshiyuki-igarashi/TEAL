@@ -2724,7 +2724,9 @@ async fn finalize_shutdown_request(
         current.epoch, get_daemon_mode(),
         Instant::now(),
         |state| authorization.revalidate_locked(state),
-    )
+    )?;
+    crate::shutdown::wake_authorized_shutdown();
+    Ok(())
 }
 
 fn verify_shutdown_guard(
@@ -2750,7 +2752,8 @@ fn commit_shutdown_request_locked(
     revalidate: impl Fn(&AppState) -> Result<(), String>,
 ) -> Result<(), String> {
     revalidate(state)?;
-    if state.authorized_shutdown.is_some() || state.slow.pending_ctl.is_some() {
+    if state.authorized_shutdown.is_some() || state.shutdown_selection.is_some()
+        || state.slow.pending_ctl.is_some() {
         return Err("SHUTDOWN request slot unavailable".into());
     }
     if pending.kind != MgmtCtlKind::Shutdown
@@ -3529,6 +3532,9 @@ fn prepare_lifecycle_request_at_locked(
         return Err("management finalization is in progress".into());
     }
     if pending_ctl.kind == MgmtCtlKind::Shutdown {
+        if state.shutdown_selection.is_some() {
+            return Err("daemon shutdown already selected".into());
+        }
         validate_shutdown_initiation(pending_ctl.initiator_uid, pending_ctl.epoch,
             mode, control)?;
     }
@@ -4610,6 +4616,7 @@ mod management_login_state_invariance_tests {
             },
             is_flushed: false,
             authorized_shutdown: None,
+            shutdown_selection: None,
         }
     }
 
@@ -4990,6 +4997,140 @@ mod management_login_state_invariance_tests {
         pending.mpa_state.try_aggregate_for_epoch(EPOCH).unwrap();
         st.slow.pending_ctl = None;
         (st, pending, now)
+    }
+
+    #[test]
+    fn c5c5f2c_external_selection_blocks_late_final_mpa() {
+        use crate::shutdown::{select_shutdown_locked, ShutdownCause};
+        let (mut st, pending, now) = final_shutdown_fixture();
+        let chosen = select_shutdown_locked(&mut st, ShutdownCause::Sigterm, now).unwrap();
+        assert_eq!(chosen.cause(), ShutdownCause::Sigterm);
+        assert!(chosen.authorization_details().is_none());
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_err());
+        assert!(st.authorized_shutdown.is_none());
+        assert_eq!(select_shutdown_locked(&mut st, ShutdownCause::Sigint,
+            now + Duration::from_secs(1)), Some(chosen));
+        let mut next = pending.clone();
+        assert!(prepare_lifecycle_request_at_locked(&mut next, &control(), &mut st,
+            |_| Ok(()), || false, DaemonMode::Audit, now).is_err());
+    }
+
+    #[test]
+    fn c5c5f2c_published_mpa_precedes_external_observation() {
+        use crate::shutdown::{select_shutdown_locked, ShutdownCause, ShutdownState};
+        let (mut st, pending, now) = final_shutdown_fixture();
+        commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).unwrap();
+        let original = st.authorized_shutdown.clone().unwrap();
+        let chosen = select_shutdown_locked(&mut st, ShutdownCause::Sigterm,
+            original.authorized_at + Duration::from_secs(3)).unwrap();
+        assert_eq!(chosen.cause(), ShutdownCause::AuthorizedManagement);
+        assert_eq!(chosen.authorization_details(), Some((AUDIT, EPOCH, UID, 1002)));
+        assert_eq!(chosen.selected_at(), original.authorized_at);
+        assert_eq!(st.authorized_shutdown, Some(original));
+        let mut lifecycle = ShutdownState::default();
+        assert_eq!(lifecycle.begin(chosen.cause(), chosen.selected_at(),
+            Duration::from_secs(30)), Ok(true));
+        let deadline = lifecycle.deadline();
+        assert_eq!(lifecycle.begin(ShutdownCause::Sigint, now + Duration::from_secs(5),
+            Duration::from_secs(60)), Ok(false));
+        assert_eq!(lifecycle.deadline(), deadline);
+        assert_eq!(lifecycle.cause(), Some(ShutdownCause::AuthorizedManagement));
+    }
+
+    #[test]
+    fn c5c5f2c_unverified_trigger_cannot_create_management_authorization() {
+        use crate::shutdown::{select_shutdown_locked, ShutdownCause};
+        let mut st = state();
+        assert!(select_shutdown_locked(&mut st, ShutdownCause::AuthorizedManagement,
+            Instant::now()).is_none());
+        assert!(st.authorized_shutdown.is_none());
+        assert!(st.shutdown_selection.is_none());
+    }
+
+    #[test]
+    fn c5c5f2c_all_non_mpa_causes_keep_first_selection() {
+        use crate::shutdown::{select_shutdown_locked, ShutdownCause};
+        let causes = [ShutdownCause::Sigint, ShutdownCause::Sigterm,
+            ShutdownCause::UnexpectedWorkerExit, ShutdownCause::StartupFailure];
+        for cause in causes {
+            let mut st = state();
+            let now = Instant::now();
+            let chosen = select_shutdown_locked(&mut st, cause, now).unwrap();
+            assert_eq!(chosen.cause(), cause);
+            assert_eq!(chosen.selected_at(), now);
+            for later in causes {
+                assert_eq!(select_shutdown_locked(&mut st, later,
+                    now + Duration::from_secs(1)), Some(chosen.clone()));
+            }
+            assert!(chosen.authorization_details().is_none());
+            assert!(st.authorized_shutdown.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn c5c5f2c_latch_is_authoritative_without_notification() {
+        use crate::shutdown::{wait_for_authorized_shutdown_with, ShutdownCause};
+        let (mut st, pending, now) = final_shutdown_fixture();
+        commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).unwrap();
+        let st = tokio::sync::Mutex::new(st);
+        let wake = tokio::sync::Notify::new();
+        let chosen = tokio::time::timeout(Duration::from_secs(2),
+            wait_for_authorized_shutdown_with(&st, &wake)).await.unwrap();
+        assert_eq!(chosen.cause(), ShutdownCause::AuthorizedManagement);
+        assert!(st.lock().await.authorized_shutdown.is_some());
+    }
+
+    #[tokio::test]
+    async fn c5c5f2c_waiter_rechecks_latch_after_wakeup() {
+        use crate::shutdown::{wait_for_authorized_shutdown_with, ShutdownCause};
+        let (st, pending, now) = final_shutdown_fixture();
+        let st = tokio::sync::Mutex::new(st);
+        let wake = tokio::sync::Notify::new();
+        // An early or spurious notification is not an authorization.
+        wake.notify_one();
+        let mut waiter = Box::pin(wait_for_authorized_shutdown_with(&st, &wake));
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("unverified wakeup selected shutdown"),
+            _ = std::future::ready(()) => {}
+        }
+        {
+            let mut guard = st.lock().await;
+            commit_shutdown_request_locked(&mut guard, &pending, 1002, &control(),
+                EPOCH, DaemonMode::Audit, now, |_| Ok(())).unwrap();
+        }
+        wake.notify_one();
+        let chosen = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap();
+        assert_eq!(chosen.cause(), ShutdownCause::AuthorizedManagement);
+        assert!(st.lock().await.authorized_shutdown.is_some());
+    }
+
+    #[tokio::test]
+    async fn c5c5f2c_cancelled_waiter_does_not_consume_authorization() {
+        use crate::shutdown::{wait_for_authorized_shutdown_with, ShutdownCause};
+        let (st, pending, now) = final_shutdown_fixture();
+        let st = tokio::sync::Mutex::new(st);
+        let wake = tokio::sync::Notify::new();
+        let mut first = Box::pin(wait_for_authorized_shutdown_with(&st, &wake));
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("missing authorization"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(first);
+        {
+            let mut guard = st.lock().await;
+            commit_shutdown_request_locked(&mut guard, &pending, 1002, &control(),
+                EPOCH, DaemonMode::Audit, now, |_| Ok(())).unwrap();
+        }
+        wake.notify_one();
+        let chosen = tokio::time::timeout(Duration::from_secs(2),
+            wait_for_authorized_shutdown_with(&st, &wake)).await.unwrap();
+        assert_eq!(chosen.cause(), ShutdownCause::AuthorizedManagement);
+        assert!(st.lock().await.authorized_shutdown.is_some());
     }
 
     #[test]

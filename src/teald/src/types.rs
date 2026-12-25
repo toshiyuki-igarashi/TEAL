@@ -322,6 +322,8 @@ pub struct AppState {
     pub is_flushed: bool,
     /// Process-local, immutable authorization latch; not an exit signal.
     pub(crate) authorized_shutdown: Option<crate::shutdown::AuthorizedShutdown>,
+    /// First shutdown selection, serialized with final MPA publication.
+    pub(crate) shutdown_selection: Option<crate::shutdown::ShutdownSelection>,
 }
 
 impl AppState {

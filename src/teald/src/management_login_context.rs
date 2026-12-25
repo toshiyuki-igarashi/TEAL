@@ -245,6 +245,7 @@ mod tests {
             },
             is_flushed: false,
             authorized_shutdown: None,
+            shutdown_selection: None,
         };
         if monitored {
             add_watch(&mut st, SID, uid);

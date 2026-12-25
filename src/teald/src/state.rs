@@ -41,6 +41,7 @@ pub async fn init_state() -> std::io::Result<()> {
         },
         is_flushed: false,
         authorized_shutdown: None,
+        shutdown_selection: None,
     })));
     Ok(())
 }

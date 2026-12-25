@@ -3058,6 +3058,7 @@ mod tests {
             },
             is_flushed: false,
             authorized_shutdown: None,
+            shutdown_selection: None,
         })
     }
 

@@ -5,12 +5,13 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C5c5f2b: managed startup and ownership. Lab-only until the ordered
+//! C5c5f2b/c: managed startup, ownership and shutdown trigger arbitration.
+//! Lab-only until the ordered
 //! shutdown sequence is connected. Never report a graceful stop here.
 
 use anyhow::{Context, Result};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::signal;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -20,7 +21,10 @@ use teald::evidence::EvidenceManager;
 use teald::netlink::{ManagedNetlinkSession, NlWriter, TealNetlinkMessage};
 use teald::notification::NotificationRuntime;
 use teald::pam_server::{PamIngressDrained, PamListener, PamWorkerControl, PamWorkerLifecycle};
-use teald::shutdown::{ShutdownCause, ShutdownState};
+use teald::shutdown::{
+    select_shutdown, wait_for_authorized_shutdown, ShutdownCause, ShutdownIssueKind,
+    ShutdownSelection, ShutdownState,
+};
 use teald::shutdown::worker::WorkerProgress;
 use teald::types::InternalEvent;
 use teald::worker::admin::{AdminWorkerControl, AdminWorkerLifecycle, AdminWorkerReport};
@@ -34,6 +38,8 @@ use teal_policy_engine::util::ktime_prefix;
 // Lab values only; production timeout policy is decided in C5c5f2f.
 const ADMIN_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
+// Provisional lab deadline, not a production systemd policy.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// A retained typed handle. None is returned by a gated task only if its
 /// startup gate was cancelled; it is never a successful worker drain.
@@ -96,8 +102,11 @@ async fn check_startup(
 struct Supervisor {
     state: ShutdownState,
     ready_released: bool,
+    admin_released: bool,
+    worker_fault_observed: bool,
     session: ManagedNetlinkSession,
     admin: WorkerTask<AdminWorkerReport>,
+    admin_report: Option<AdminWorkerReport>,
     pam: WorkerTask<PamIngressDrained>,
     decision: WorkerTask<WorkerProgress>,
     audit: WorkerTask<AuditWorkerProgress>,
@@ -129,23 +138,26 @@ impl Supervisor {
         &mut self,
         interrupt: &mut signal::unix::Signal,
         terminate: &mut signal::unix::Signal,
-    ) -> Result<ShutdownCause> {
+    ) -> Result<ShutdownSelection> {
         let mut interval = tokio::time::interval(MONITOR_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 value = interrupt.recv() => {
                     value.context("SIGINT listener closed unexpectedly")?;
-                    return Ok(ShutdownCause::Sigint);
+                    return observe_signal(ShutdownCause::Sigint).await;
                 }
                 value = terminate.recv() => {
                     value.context("SIGTERM listener closed unexpectedly")?;
-                    return Ok(ShutdownCause::Sigterm);
+                    return observe_signal(ShutdownCause::Sigterm).await;
                 }
+                selected = wait_for_authorized_shutdown() => return Ok(selected),
                 _ = interval.tick() => {
                     if let Some(name) = self.unexpected_worker_exit() {
+                        self.worker_fault_observed = true;
                         eprintln!("{}[ERROR] managed worker exited: {name}", ktime_prefix());
-                        return Ok(ShutdownCause::UnexpectedWorkerExit);
+                        return select_shutdown(ShutdownCause::UnexpectedWorkerExit).await
+                            .context("worker failure selection unavailable");
                     }
                     check_startup(&mut self.startup).await?;
                 }
@@ -153,16 +165,69 @@ impl Supervisor {
         }
     }
 
-    /// This is a deliberate lab-only failure exit, not a graceful shutdown
-    /// implementation. Do not release the session or consume its reports
-    /// as if ordered shutdown had completed.
-    fn report_incomplete(&self, cause: ShutdownCause) {
-        if let Some(alert) = cause.external_signal_alert(policy_snapshot().epoch, std::process::id()) {
-            eprintln!("{}[WARN] {alert}", ktime_prefix());
+    /// Start exactly one lifecycle. The selection time is the MPA publication
+    /// time or the external observation's linearization time, not the
+    /// eventual wakeup time. No completed phase is implied.
+    fn begin_shutdown(&mut self, selected: &ShutdownSelection) -> Result<()> {
+        let first = self.state.begin(
+            selected.cause(), selected.selected_at(), SHUTDOWN_GRACE,
+        ).map_err(|e| anyhow::anyhow!("shutdown begin: {e:?}"))?;
+        anyhow::ensure!(first, "shutdown already started");
+        // A worker fault observed concurrently with an earlier MPA publication
+        // must remain an issue even though the selected cause is management.
+        if self.worker_fault_observed {
+            self.state.record_issue(ShutdownIssueKind::WorkerFailed)
+                .map_err(|e| anyhow::anyhow!("shutdown issue: {e:?}"))?;
+        }
+        eprintln!("{}[INFO] TEAL_SHUTDOWN_BEGIN cause={:?} mpa_authorized={} phase={:?}",
+            ktime_prefix(), selected.cause(), selected.authorization_details().is_some(),
+            self.state.phase());
+        if let Some((audit_id, epoch, initiator, approver)) = selected.authorization_details() {
+            eprintln!("{}[AUDIT] SHUTDOWN selected audit_id={} epoch={} initiator_uid={} approver_uid={}",
+                ktime_prefix(), audit_id, epoch, initiator, approver);
+        }
+        Ok(())
+    }
+
+    /// Keep the approving connection's audit/reply handoff alive. Audit
+    /// and transport remain open here. This is only a partial ingress
+    /// barrier; the other producers are connected in C5c5f2d.
+    async fn drain_admin_for_lab_exit(&mut self) {
+        self.admin_control.close();
+        self.startup_stop.send_replace(true);
+        let deadline = self.state.deadline().expect("shutdown begun");
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline), &mut self.admin.join,
+        ).await {
+            Ok(Ok(Some(report))) => {
+                if !report.is_clean() {
+                    let _ = self.state.record_issue(ShutdownIssueKind::WorkerFailed);
+                }
+                self.admin_report = Some(report);
+            }
+            Ok(Ok(None)) if !self.admin_released => {
+                // Startup gate cancelled before admission; no claim of drain.
+            }
+            Ok(_) => {
+                let _ = self.state.record_issue(ShutdownIssueKind::WorkerFailed);
+            }
+            Err(_) => {
+                let _ = self.state.record_issue(ShutdownIssueKind::DeadlineExceeded);
+            }
+        }
+    }
+
+    /// Lab-only: no other phase has been proved complete.
+    fn report_incomplete(&mut self) {
+        let prior_phase = self.state.phase();
+        if let Err(e) = self.state.finish_incomplete(Instant::now()) {
+            eprintln!("{}[ERROR] shutdown final state: {e:?}", ktime_prefix());
         }
         eprintln!(
-            "{}[ERROR] C5C5F2_MANAGED_STARTUP_EXIT result=INCOMPLETE cause={cause:?} prior_phase={:?} ready_released={} notification_present={} startup_stop_requested={}",
-            ktime_prefix(), self.state.phase(), self.ready_released, self.notification.is_some(), *self.startup_stop.borrow(),
+            "{}[ERROR] C5C5F2_MANAGED_STARTUP_EXIT result=INCOMPLETE cause={:?} prior_phase={:?} terminal_phase={:?} ready_released={} notification_present={} startup_stop_requested={} issues={:?} admin_join={:?}",
+            ktime_prefix(), self.state.cause(), prior_phase, self.state.phase(),
+            self.ready_released, self.notification.is_some(), *self.startup_stop.borrow(),
+            self.state.issues(), self.admin_report,
         );
         eprintln!(
             "{}[INFO] managed progress: netlink={:?} admin={:?} pam={:?} decision={:?} audit={:?} sweep={:?} evidence={:?}",
@@ -171,6 +236,16 @@ impl Supervisor {
             self.audit_monitor.snapshot(), self.sweep_control.snapshot(), EvidenceManager::instance().progress(),
         );
     }
+}
+
+// Log the observed external signal even when an earlier MPA publication
+// wins the arbitration. The alert classifies the signal, not the selected
+// shutdown's authorization status.
+async fn observe_signal(cause: ShutdownCause) -> Result<ShutdownSelection> {
+    if let Some(alert) = cause.external_signal_alert(policy_snapshot().epoch, std::process::id()) {
+        eprintln!("{}[WARN] {alert}", ktime_prefix());
+    }
+    select_shutdown(cause).await.context("external shutdown selection unavailable")
 }
 
 /// Called only by the explicit lab feature. The production legacy path
@@ -186,6 +261,12 @@ pub(super) async fn run_managed(
     inherited_kernel_mode: u32,
     notification: Option<NotificationRuntime>,
 ) -> Result<()> {
+    // Install before the managed worker startup and READY handshake.
+    // Earlier main initialization is still outside the managed boundary.
+    let mut interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
+        .context("install SIGINT listener")?;
+    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("install SIGTERM listener")?;
     let admin = AdminWorkerLifecycle::new(ADMIN_REPLY_TIMEOUT)?;
     let admin_control = admin.control();
     let pam = PamWorkerLifecycle::new();
@@ -221,30 +302,44 @@ pub(super) async fn run_managed(
     let mut supervisor = Supervisor {
         state: ShutdownState::default(),
         ready_released: false,
-        session, admin, pam, decision, audit, sweep,
+        admin_released: false,
+        worker_fault_observed: false,
+        session, admin, admin_report: None, pam, decision, audit, sweep,
         admin_control, pam_control, decision_monitor, audit_monitor, sweep_control,
         startup: None, startup_stop, notification,
     };
 
-    let result: Result<ShutdownCause> = async {
-        tokio::try_join!(audit_started, decision_started, admin_started, pam_started, sweep_started)
-            .context("managed worker startup failed before DAEMON_READY")?;
-        if let Some(name) = supervisor.unexpected_worker_exit() {
-            anyhow::bail!("managed worker exited before DAEMON_READY: {name}");
+    let result: Result<ShutdownSelection> = async {
+        // No Admin/PAM/Sweep gate is released until this stage completes.
+        // If a signal interrupts an in-flight READY, its result is uncertain;
+        // the lab path reports incomplete, never a successful kernel switch.
+        tokio::select! {
+            biased;
+            value = interrupt.recv() => {
+                value.context("SIGINT listener closed during startup")?;
+                return observe_signal(ShutdownCause::Sigint).await;
+            }
+            value = terminate.recv() => {
+                value.context("SIGTERM listener closed during startup")?;
+                return observe_signal(ShutdownCause::Sigterm).await;
+            }
+            result = async {
+                tokio::try_join!(audit_started, decision_started, admin_started, pam_started, sweep_started)
+                    .context("managed worker startup failed before DAEMON_READY")?;
+                if let Some(name) = supervisor.unexpected_worker_exit() {
+                    anyhow::bail!("managed worker exited before DAEMON_READY: {name}");
+                }
+                super::confirm_ready(&nl_tx, inherited_kernel_mode).await?;
+                if let Some(name) = supervisor.unexpected_worker_exit() {
+                    anyhow::bail!("managed worker exited before READY release: {name}");
+                }
+                Ok::<(), anyhow::Error>(())
+            } => result?,
         }
-
-        super::confirm_ready(&nl_tx, inherited_kernel_mode).await?;
-        if let Some(name) = supervisor.unexpected_worker_exit() {
-            anyhow::bail!("managed worker exited before READY release: {name}");
-        }
-
-        let mut interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
-            .context("install SIGINT listener")?;
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .context("install SIGTERM listener")?;
 
         // Same verified READY gate as normal startup. No prior PAM/Admin work.
         admin_release.send(()).map_err(|_| anyhow::anyhow!("Admin READY gate closed"))?;
+        supervisor.admin_released = true;
         pam_release.send(()).map_err(|_| anyhow::anyhow!("PAM READY gate closed"))?;
         sweep_release.send(()).map_err(|_| anyhow::anyhow!("Sweep READY gate closed"))?;
         supervisor.startup = Some(tokio::spawn(super::startup_followup(
@@ -256,22 +351,24 @@ pub(super) async fn run_managed(
         supervisor.wait_for_exit(&mut interrupt, &mut terminate).await
     }.await;
 
-    let cause = match result {
-        Ok(cause) => cause,
+    let selected = match result {
+        Ok(selected) => selected,
         Err(error) => {
+            supervisor.worker_fault_observed = true;
             eprintln!("{}[ERROR] managed startup/monitor: {error:#}", ktime_prefix());
-            if supervisor.ready_released {
+            let cause = if supervisor.ready_released {
                 ShutdownCause::UnexpectedWorkerExit
             } else {
                 ShutdownCause::StartupFailure
-            }
+            };
+            select_shutdown(cause).await.context("failure selection unavailable")?
         }
     };
-    supervisor.report_incomplete(cause);
-    // C5c5f2c-f will replace this lab-only termination with the ordered
-    // lifecycle. Until then the OS closes the process's resources; there
-    // is deliberately no claim of durable evidence or notification save.
-    // Do not let detached blocking I/O hold the lab process indefinitely.
+    supervisor.begin_shutdown(&selected)?;
+    supervisor.drain_admin_for_lab_exit().await;
+    supervisor.report_incomplete();
+    // Remaining producer, transport and persistence phases are not integrated.
+    // Never report a clean exit; do not install this build on a live system.
     std::process::exit(1)
 }
 

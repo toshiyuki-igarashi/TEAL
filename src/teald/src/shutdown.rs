@@ -52,6 +52,94 @@ impl ShutdownCause {
     }
 }
 
+/// The selected trigger, not a proof of worker completion. Only the
+/// selection boundary can construct this value; MPA details come from
+/// the immutable, already verified management latch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownSelection {
+    cause: ShutdownCause,
+    selected_at: Instant,
+    authorization: Option<AuthorizedShutdown>,
+}
+
+impl ShutdownSelection {
+    pub fn cause(&self) -> ShutdownCause { self.cause }
+    pub fn selected_at(&self) -> Instant { self.selected_at }
+
+    pub fn authorization_details(&self) -> Option<(&str, u32, u32, u32)> {
+        self.authorization.as_ref().map(|request| (
+            request.audit_id.as_str(), request.epoch,
+            request.initiator_uid, request.final_approver_uid,
+        ))
+    }
+}
+
+// Notification is only a wakeup; the AppState latch remains authoritative.
+// notify_one retains a permit if the single supervisor has not begun waiting.
+static AUTHORIZED_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn wake_authorized_shutdown() {
+    AUTHORIZED_WAKE.notify_one();
+}
+
+/// Same AppState lock as final publication. If MPA was already published,
+/// it wins over a later observation. If an external cause wins first,
+/// the final authorization publisher must reject subsequent publication.
+/// An AuthorizedManagement observation alone cannot synthesize approval.
+pub(crate) fn select_shutdown_locked(
+    state: &mut crate::types::AppState,
+    observed: ShutdownCause,
+    now: Instant,
+) -> Option<ShutdownSelection> {
+    if let Some(selected) = &state.shutdown_selection {
+        return Some(selected.clone());
+    }
+    let selected = if let Some(request) = &state.authorized_shutdown {
+        ShutdownSelection {
+            cause: ShutdownCause::AuthorizedManagement,
+            selected_at: request.authorized_at,
+            authorization: Some(request.clone()),
+        }
+    } else {
+        if observed == ShutdownCause::AuthorizedManagement {
+            return None;
+        }
+        ShutdownSelection { cause: observed, selected_at: now, authorization: None }
+    };
+    state.shutdown_selection = Some(selected.clone());
+    Some(selected)
+}
+
+/// The sole supervisor uses this API for non-MPA trigger observations.
+/// No external cause is allowed to overwrite a prior selection.
+pub async fn select_shutdown(observed: ShutdownCause) -> Option<ShutdownSelection> {
+    let mut state = crate::state::app_state().lock().await;
+    select_shutdown_locked(&mut state, observed, Instant::now())
+}
+
+pub(crate) async fn wait_for_authorized_shutdown_with(
+    state: &tokio::sync::Mutex<crate::types::AppState>,
+    wake: &tokio::sync::Notify,
+) -> ShutdownSelection {
+    loop {
+        let notified = wake.notified();
+        {
+            let mut state = state.lock().await;
+            if let Some(selected) = select_shutdown_locked(
+                &mut state, ShutdownCause::AuthorizedManagement, Instant::now(),
+            ) {
+                return selected;
+            }
+        }
+        // A notification before this await is retained as a permit.
+        notified.await;
+    }
+}
+
+pub async fn wait_for_authorized_shutdown() -> ShutdownSelection {
+    wait_for_authorized_shutdown_with(crate::state::app_state().as_ref(), &AUTHORIZED_WAKE).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownPhase {
     Running,
