@@ -244,6 +244,7 @@ mod tests {
                 device_file: None,
             },
             is_flushed: false,
+            authorized_shutdown: None,
         };
         if monitored {
             add_watch(&mut st, SID, uid);

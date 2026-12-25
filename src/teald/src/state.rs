@@ -40,6 +40,7 @@ pub async fn init_state() -> std::io::Result<()> {
             device_file: None,
         },
         is_flushed: false,
+        authorized_shutdown: None,
     })));
     Ok(())
 }

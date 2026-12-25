@@ -15,6 +15,18 @@ pub mod worker;
 
 use std::time::{Duration, Instant};
 
+/// Final MPA authorization, not a claim that any worker has stopped.
+/// Retained for this daemon instance even if the approving client disconnects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorizedShutdown {
+    pub(crate) audit_id: String,
+    pub(crate) epoch: u32,
+    pub(crate) initiator_uid: u32,
+    pub(crate) final_approver_uid: u32,
+    pub(crate) authorized_at: Instant,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownCause {
     Sigint,

@@ -320,6 +320,8 @@ pub struct AppState {
     pub slow: SlowState,
     pub dev: TealDeviceState,
     pub is_flushed: bool,
+    /// Process-local, immutable authorization latch; not an exit signal.
+    pub(crate) authorized_shutdown: Option<crate::shutdown::AuthorizedShutdown>,
 }
 
 impl AppState {

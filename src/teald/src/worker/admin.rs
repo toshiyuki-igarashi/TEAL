@@ -830,6 +830,9 @@ async fn handle_stage_init(
     // Take the lifecycle lock so that STAGE_INIT cannot race the policy
     // directory switch or creation of a pending POLICY_UPDATE request.
     let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+    if app_state().lock().await.authorized_shutdown.is_some() {
+        return ("ERR SHUTDOWN already authorized\n".into(), None);
+    }
     let mgmt = management();
     if let Err(reason) = authorize_stage_init(uid, mgmt.controls.policy_update.as_ref()) {
         return (format!("ERR {reason}\n"), None);
@@ -1881,6 +1884,23 @@ mod guard_verify_status_tests {
     }
 
     #[test]
+    fn c5c5f1c_shutdown_requires_ready_audit_guard() {
+        let digest = [7; 32];
+        let mut status = ready(42, digest);
+        assert!(verify_shutdown_guard(&status, 42, &digest).is_ok());
+        status.runtime_mode = Some(1);
+        assert!(verify_shutdown_guard(&status, 42, &digest).is_err());
+        status.runtime_mode = Some(0);
+        status.daemon_ready = false;
+        assert!(verify_shutdown_guard(&status, 42, &digest).is_err());
+        status.daemon_ready = true;
+        assert!(verify_shutdown_guard(&status, 43, &digest).is_err());
+        assert!(verify_shutdown_guard(&status, 42, &[8; 32]).is_err());
+        status.staged = true;
+        assert!(verify_shutdown_guard(&status, 42, &digest).is_err());
+    }
+
+    #[test]
     fn c3a2_guard_verify_requires_explicit_non_root_role_and_no_mpa() {
         let mut control = CompiledMgmtControl {
             description: None,
@@ -1958,7 +1978,7 @@ fn handle_netlink_status() -> String {
 
 async fn handle_list(auth: &ManagementAuthorization) -> (String, Option<InternalEvent>) {
     // 1. ロックを取得し、必要なデータだけを「スナップショット」として手元にコピーする
-    let (drafts, pending_ctl, pending_requests) = {
+    let (drafts, pending_ctl, pending_requests, shutdown) = {
         // Lock order: lifecycle, then AppState.
         let _lifecycle = MGMT_EXEC_LOCK.lock().await;
         let mut lock = app_state().lock().await;
@@ -1971,6 +1991,7 @@ async fn handle_list(auth: &ManagementAuthorization) -> (String, Option<Internal
         if lock.fast.drafts.is_empty()
             && lock.slow.pending_requests.is_empty()
             && lock.slow.pending_ctl.is_none()
+            && lock.authorized_shutdown.is_none()
         {
             return ("No pending requests.\n".to_string(), None); // ここでロック自動解除
         }
@@ -1980,6 +2001,7 @@ async fn handle_list(auth: &ManagementAuthorization) -> (String, Option<Internal
             lock.fast.drafts.clone(),
             lock.slow.pending_ctl.clone(),
             lock.slow.pending_requests.clone(),
+            lock.authorized_shutdown.clone(),
         )
     }; // スコープを抜けてここで即座にロック解除！
 
@@ -1988,6 +2010,12 @@ async fn handle_list(auth: &ManagementAuthorization) -> (String, Option<Internal
     // -------------------------------------------------------------
 
     let mut s = String::new();
+    if let Some(request) = shutdown {
+        s.push_str(&format!("SHUTDOWN AUTHORIZED | audit_id: {} | epoch: {} | UID: {} | approver: {} | age_sec: {}\n",
+            request.audit_id, request.epoch, request.initiator_uid, request.final_approver_uid,
+            request.authorized_at.elapsed().as_secs()));
+    }
+
 
     // クローンしたデータを使って、安全に文字列を生成する
     for (id, draft) in &drafts {
@@ -2086,6 +2114,9 @@ fn register_key_locked(
     revalidate: impl FnOnce(&AppState) -> Result<(), String>,
 ) -> Result<(), String> {
     revalidate(state)?;
+    if state.authorized_shutdown.is_some() {
+        return Err("SHUTDOWN already authorized".into());
+    }
     state.slow.registered_keys.insert(uid, key);
     Ok(())
 }
@@ -2426,6 +2457,9 @@ async fn process_approval(
     nl_tx: &NlWriter,
 ) -> (String, Option<InternalEvent>) {
     let lifecycle = MGMT_EXEC_LOCK.lock().await;
+    if app_state().lock().await.authorized_shutdown.is_some() {
+        return ("ERR SHUTDOWN already authorized\n".into(), None);
+    }
     let result = match record_approval(&args, auth, verified_key).await {
         Ok(result) => result,
         Err(e) => return (format!("ERR {}\n", e), None),
@@ -2630,6 +2664,11 @@ async fn finalize_ctl_approval(
     .await
     .map_err(|e| format!("Aggregation task failed: {}", e))??;
 
+    if pending_ctl.kind == MgmtCtlKind::Shutdown {
+        finalize_shutdown_request(&pending_ctl, authorization, nl_tx).await?;
+        return Ok(InternalEvent::CtlApproved { pending_ctl });
+    }
+
     // 管理コマンド実行
     // epochはexecute_mgmt_ctl_core()でロック取得後に再確認
     execute_mgmt_ctl_core(
@@ -2642,6 +2681,125 @@ async fn finalize_ctl_approval(
     .await?;
 
     Ok(InternalEvent::CtlApproved { pending_ctl })
+}
+
+/// No STOP, mode change, worker cancellation or exit is performed here.
+async fn finalize_shutdown_request(
+    pending: &MgmtPendingCtl,
+    authorization: &LifecycleAuthorization<'_>,
+    nl_tx: &NlWriter,
+) -> Result<(), String> {
+    // MPA finalization slot is held by the caller. Serialize the final
+    // authorization against START/STOP/FLUSH/POLICY_UPDATE and key updates.
+    let _lifecycle = MGMT_EXEC_LOCK.lock().await;
+    let snapshot = policy_snapshot();
+    if snapshot.epoch != pending.epoch || authorization.auth.epoch() != pending.epoch {
+        return Err("SHUTDOWN authorization epoch changed".into());
+    }
+    let manifest = compile_guard_manifest(&snapshot.bundle)
+        .map_err(|e| format!("SHUTDOWN Guard compilation: {e:#}"))?;
+    // Never hold AppState over a Netlink wait.
+    let kernel = tokio::time::timeout(Duration::from_secs(6), nl_tx.guard_status())
+        .await.map_err(|_| "SHUTDOWN GUARD_STATUS timed out".to_string())?
+        .map_err(|e| format!("SHUTDOWN GUARD_STATUS: {e:#}"))?;
+    verify_shutdown_guard(&kernel, pending.epoch, &manifest.sha256)?;
+    let mgmt = management();
+    let control = mgmt.controls.shutdown.as_ref().ok_or("SHUTDOWN control missing")?;
+    let mut state = app_state().lock().await;
+    // Revalidate after the last await. The current policy and registered
+    // keys are protected by the lifecycle lock.
+    let current = policy_snapshot();
+    for (&uid, approval) in &pending.mpa_state.approvals {
+        let roles = current.bundle.roles.assignments.uid_roles.get(&uid)
+            .ok_or("SHUTDOWN approver no longer has a role")?;
+        if !approval.roles.iter().all(|role| roles.contains(role)) {
+            return Err("SHUTDOWN approver role changed".into());
+        }
+    }
+    if nl_tx.ticket_transition_active() {
+        return Err("SHUTDOWN kernel transition in progress".into());
+    }
+    commit_shutdown_request_locked(
+        &mut state, pending, authorization.auth.uid(), control,
+        current.epoch, get_daemon_mode(),
+        Instant::now(),
+        |state| authorization.revalidate_locked(state),
+    )
+}
+
+fn verify_shutdown_guard(
+    kernel: &GuardStatus, epoch: u32, digest: &[u8; 32],
+) -> Result<(), String> {
+    guard_verify_status(kernel, epoch, digest)?;
+    if !kernel.daemon_ready || kernel.runtime_mode != Some(0) {
+        return Err("SHUTDOWN requires kernel AUDIT and READY".into());
+    }
+    Ok(())
+}
+
+/// The only publication point. An accepted request cannot be replaced.
+/// Callers must hold MGMT_EXEC_LOCK and AppState. No await after validation.
+fn commit_shutdown_request_locked(
+    state: &mut AppState,
+    pending: &MgmtPendingCtl,
+    final_uid: u32,
+    control: &CompiledMgmtControl,
+    epoch: u32,
+    mode: DaemonMode,
+    now: Instant,
+    revalidate: impl Fn(&AppState) -> Result<(), String>,
+) -> Result<(), String> {
+    revalidate(state)?;
+    if state.authorized_shutdown.is_some() || state.slow.pending_ctl.is_some() {
+        return Err("SHUTDOWN request slot unavailable".into());
+    }
+    if pending.kind != MgmtCtlKind::Shutdown
+        || Uuid::parse_str(&pending.audit_id).is_err()
+        || !pending.target_hash.is_empty()
+    {
+        return Err("invalid SHUTDOWN request identity".into());
+    }
+    validate_shutdown_vote(pending, final_uid, mode, epoch, now)?;
+    validate_shutdown_initiation(pending.initiator_uid, epoch, mode, control)?;
+    if !control.initiator_uids.contains(&pending.initiator_uid) {
+        return Err("SHUTDOWN initiator no longer permitted".into());
+    }
+    let CompiledMgmtMpa::Enabled(mpa) = &control.mpa else {
+        return Err("SHUTDOWN MPA disabled".into());
+    };
+    if pending.mpa_state.threshold != mpa.threshold
+        || pending.mpa_state.required_roles != mpa.approver_roles
+        || pending.timeout_minutes != mpa.timeout_minutes
+        || !pending.mpa_state.is_fulfilled()
+        || pending.mpa_state.aggregated_signature.as_ref().map(Vec::len) != Some(96)
+        || !pending.mpa_state.approvals.contains_key(&final_uid)
+    {
+        return Err("SHUTDOWN final MPA requirements not fulfilled".into());
+    }
+    let message = format!("APPROVE:SHUTDOWN:{}", pending.audit_id);
+    for (&uid, approval) in &pending.mpa_state.approvals {
+        if uid == 0 || uid == pending.initiator_uid || approval.epoch != epoch
+            || approval.roles.is_empty()
+            || !approval.roles.is_subset(&mpa.approver_roles)
+        {
+            return Err("invalid SHUTDOWN approval identity or epoch".into());
+        }
+        let key = state.slow.registered_keys.get(&uid)
+            .ok_or("SHUTDOWN approver key no longer registered")?;
+        verify_signature_message(key, message.as_bytes(), &hex::encode(&approval.signature))?;
+    }
+    // Recheck the monotonic deadline after signature verification, not before it.
+    revalidate(state)?;
+    let accepted_at = Instant::now().max(now);
+    validate_shutdown_vote(pending, final_uid, mode, epoch, accepted_at)?;
+    state.authorized_shutdown = Some(crate::shutdown::AuthorizedShutdown {
+        audit_id: pending.audit_id.clone(), epoch,
+        initiator_uid: pending.initiator_uid, final_approver_uid: final_uid,
+        authorized_at: accepted_at,
+    });
+    eprintln!("{}[AUDIT] SHUTDOWN authorized audit_id={} epoch={} initiator_uid={} approver_uid={}",
+        ktime_prefix(), pending.audit_id, epoch, pending.initiator_uid, final_uid);
+    Ok(())
 }
 
 async fn finalize_draft_approval(
@@ -3154,6 +3312,9 @@ fn register_draft_locked(
     epoch_ready: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     revalidate(state)?;
+    if state.authorized_shutdown.is_some() {
+        return Err("SHUTDOWN already authorized".into());
+    }
     if draft.epoch == 0 || draft.rule_id != rule_id {
         return Err("MPA draft identity or epoch mismatch".into());
     }
@@ -3358,6 +3519,9 @@ fn prepare_lifecycle_request_at_locked(
     now: Instant,
 ) -> Result<bool, String> {
     revalidate(state)?;
+    if state.authorized_shutdown.is_some() {
+        return Err("SHUTDOWN already authorized".into());
+    }
     if !control.initiator_uids.contains(&pending_ctl.initiator_uid) {
         return Err(format!("not permitted to {}", pending_ctl.kind.as_str()));
     }
@@ -3474,7 +3638,7 @@ async fn execute_mgmt_ctl_locked(
     match kind {
         MgmtCtlKind::Start => execute_start(nl_tx, authorization).await,
         MgmtCtlKind::Stop => execute_stop(nl_tx, authorization).await,
-        MgmtCtlKind::Shutdown => Err("SHUTDOWN execution is not connected".into()),
+        MgmtCtlKind::Shutdown => Err("SHUTDOWN requires final MPA authorization".into()),
         MgmtCtlKind::PolicyUpdate => execute_policy_update(target_hash, nl_tx, authorization).await,
         MgmtCtlKind::Flush => execute_flush(nl_tx, authorization).await,
     }
@@ -4445,6 +4609,7 @@ mod management_login_state_invariance_tests {
                 device_file: None,
             },
             is_flushed: false,
+            authorized_shutdown: None,
         }
     }
 
@@ -4803,6 +4968,94 @@ mod management_login_state_invariance_tests {
         assert_eq!(format!("{st:?}"), before);
         assert!(deny_ctl_locked(&args("STOP"), &mut st, |_| Ok(())).1.is_none());
         assert_eq!(format!("{st:?}"), before);
+    }
+
+    fn final_shutdown_fixture() -> (AppState, MgmtPendingCtl, Instant) {
+        let mut st = state();
+        let mut pending = candidate_ctl(&st);
+        let now = Instant::now();
+        pending.kind = MgmtCtlKind::Shutdown;
+        pending.audit_id = AUDIT.into();
+        pending.timeout_minutes = 30;
+        pending.shutdown_deadline = Some(now + Duration::from_secs(1800));
+        pending.mpa_state = mpa();
+        let action = pending.mpa_state.approvals[&1000].clone();
+        pending.mpa_state.approvals.insert(1002, action);
+        for (&uid, approval) in &mut pending.mpa_state.approvals {
+            let key = blst::min_pk::SecretKey::key_gen(&[(uid % 251) as u8; 32], &[]).unwrap();
+            let message = format!("APPROVE:SHUTDOWN:{AUDIT}");
+            approval.signature = key.sign(message.as_bytes(), TEAL_DST, &[]).to_bytes().to_vec();
+            st.slow.registered_keys.insert(uid, hex::encode(key.sk_to_pk().to_bytes()));
+        }
+        pending.mpa_state.try_aggregate_for_epoch(EPOCH).unwrap();
+        st.slow.pending_ctl = None;
+        (st, pending, now)
+    }
+
+    #[test]
+    fn c5c5f1c_shutdown_final_commit_is_single_and_immutable() {
+        let (mut st, pending, now) = final_shutdown_fixture();
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_ok());
+        let request = st.authorized_shutdown.clone().unwrap();
+        assert_eq!(request.audit_id, AUDIT);
+        assert_eq!(request.epoch, EPOCH);
+        assert_eq!(request.final_approver_uid, 1002);
+        assert_eq!(request.initiator_uid, UID);
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_err());
+        let mut next = candidate_ctl(&state());
+        assert!(prepare_lifecycle_request_at_locked(&mut next, &control(), &mut st,
+            |_| Ok(()), || false, DaemonMode::Audit, now).is_err());
+        assert_eq!(st.authorized_shutdown, Some(request));
+    }
+
+    #[test]
+    fn c5c5f1c_shutdown_final_rejects_stale_unverified_or_expired() {
+        let (mut st, pending, now) = final_shutdown_fixture();
+        for (uid, epoch, mode, time) in [
+            (0, EPOCH, DaemonMode::Audit, now),
+            (UID, EPOCH, DaemonMode::Audit, now),
+            (1003, EPOCH, DaemonMode::Audit, now),
+            (1002, EPOCH + 1, DaemonMode::Audit, now),
+            (1002, EPOCH, DaemonMode::Enforce, now),
+            (1002, EPOCH, DaemonMode::Drain, now),
+            (1002, EPOCH, DaemonMode::Audit, now + Duration::from_secs(1800)),
+        ] {
+            assert!(commit_shutdown_request_locked(&mut st, &pending, uid, &control(),
+                epoch, mode, time, |_| Ok(())).is_err());
+            assert!(st.authorized_shutdown.is_none());
+        }
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, rejected).is_err());
+        assert!(st.authorized_shutdown.is_none());
+    }
+
+    #[test]
+    fn c5c5f1c_shutdown_final_rejects_changed_keys_and_request() {
+        let (mut st, mut pending, now) = final_shutdown_fixture();
+        let original = pending.audit_id.clone();
+        pending.audit_id = Uuid::new_v4().to_string();
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_err());
+        pending.audit_id = original;
+        st.slow.registered_keys.remove(&1000);
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_err());
+        assert!(st.authorized_shutdown.is_none());
+    }
+
+    #[test]
+    fn c5c5f1c_shutdown_final_rejects_lost_quorum_or_changed_config() {
+        let (mut st, mut pending, now) = final_shutdown_fixture();
+        let mut changed = control();
+        changed.initiator_uids.clear();
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &changed,
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_err());
+        pending.mpa_state.approvals.remove(&1000);
+        assert!(commit_shutdown_request_locked(&mut st, &pending, 1002, &control(),
+            EPOCH, DaemonMode::Audit, now, |_| Ok(())).is_err());
+        assert!(st.authorized_shutdown.is_none());
     }
 
     // Use genuine BLS signatures for a locally constructed two-person approval.
