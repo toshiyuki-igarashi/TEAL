@@ -5,7 +5,7 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C5c5f2b/c: managed startup, ownership and shutdown trigger arbitration.
+//! C5c5f2b-d: managed startup, trigger arbitration and ordered transport drain.
 //! Lab-only until the ordered
 //! shutdown sequence is connected. Never report a graceful stop here.
 
@@ -19,8 +19,9 @@ use tokio::task::JoinHandle;
 use teald::bundle::policy_snapshot;
 use teald::evidence::EvidenceManager;
 use teald::netlink::{ManagedNetlinkSession, NlWriter, TealNetlinkMessage};
+use teald::netlink::session::SessionProgress;
 use teald::notification::NotificationRuntime;
-use teald::pam_server::{PamIngressDrained, PamListener, PamWorkerControl, PamWorkerLifecycle};
+use teald::pam_server::{PamIngressDrained, PamListener, PamSessionShutdownReport, PamWorkerControl, PamWorkerLifecycle};
 use teald::shutdown::{
     select_shutdown, wait_for_authorized_shutdown, ShutdownCause, ShutdownIssueKind,
     ShutdownSelection, ShutdownState,
@@ -34,6 +35,8 @@ use teald::worker::audit::{
 };
 use teald::worker::decision::{DecisionWorkerLifecycle, DecisionWorkerMonitor};
 use teal_policy_engine::util::ktime_prefix;
+
+mod drain;
 
 // Lab values only; production timeout policy is decided in C5c5f2f.
 const ADMIN_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -103,12 +106,19 @@ struct Supervisor {
     state: ShutdownState,
     ready_released: bool,
     admin_released: bool,
+    pam_released: bool,
     worker_fault_observed: bool,
     session: ManagedNetlinkSession,
     admin: WorkerTask<AdminWorkerReport>,
     admin_report: Option<AdminWorkerReport>,
     pam: WorkerTask<PamIngressDrained>,
+    pam_ingress: Option<PamIngressDrained>,
+    pam_ingress_report: Option<(WorkerProgress, u64)>,
+    pam_monitoring_task: Option<JoinHandle<PamSessionShutdownReport>>,
+    pam_session_report: Option<PamSessionShutdownReport>,
     decision: WorkerTask<WorkerProgress>,
+    decision_report: Option<WorkerProgress>,
+    transport_report: Option<SessionProgress>,
     audit: WorkerTask<AuditWorkerProgress>,
     sweep: WorkerTask<TicketAuditSweepProgress>,
     admin_control: AdminWorkerControl,
@@ -175,6 +185,10 @@ impl Supervisor {
         anyhow::ensure!(first, "shutdown already started");
         // A worker fault observed concurrently with an earlier MPA publication
         // must remain an issue even though the selected cause is management.
+        if !self.ready_released {
+            self.state.record_issue(ShutdownIssueKind::UnfinishedWork)
+                .map_err(|e| anyhow::anyhow!("startup interrupted: {e:?}"))?;
+        }
         if self.worker_fault_observed {
             self.state.record_issue(ShutdownIssueKind::WorkerFailed)
                 .map_err(|e| anyhow::anyhow!("shutdown issue: {e:?}"))?;
@@ -189,35 +203,7 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Keep the approving connection's audit/reply handoff alive. Audit
-    /// and transport remain open here. This is only a partial ingress
-    /// barrier; the other producers are connected in C5c5f2d.
-    async fn drain_admin_for_lab_exit(&mut self) {
-        self.admin_control.close();
-        self.startup_stop.send_replace(true);
-        let deadline = self.state.deadline().expect("shutdown begun");
-        match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline), &mut self.admin.join,
-        ).await {
-            Ok(Ok(Some(report))) => {
-                if !report.is_clean() {
-                    let _ = self.state.record_issue(ShutdownIssueKind::WorkerFailed);
-                }
-                self.admin_report = Some(report);
-            }
-            Ok(Ok(None)) if !self.admin_released => {
-                // Startup gate cancelled before admission; no claim of drain.
-            }
-            Ok(_) => {
-                let _ = self.state.record_issue(ShutdownIssueKind::WorkerFailed);
-            }
-            Err(_) => {
-                let _ = self.state.record_issue(ShutdownIssueKind::DeadlineExceeded);
-            }
-        }
-    }
-
-    /// Lab-only: no other phase has been proved complete.
+    /// Lab-only: Evidence/AI/Notification have not been drained.
     fn report_incomplete(&mut self) {
         let prior_phase = self.state.phase();
         if let Err(e) = self.state.finish_incomplete(Instant::now()) {
@@ -229,6 +215,9 @@ impl Supervisor {
             self.ready_released, self.notification.is_some(), *self.startup_stop.borrow(),
             self.state.issues(), self.admin_report,
         );
+        eprintln!("{}[INFO] managed drain reports: pam_ingress={:?} pam_sessions={:?} decision={:?} transport={:?}",
+            ktime_prefix(), self.pam_ingress_report, self.pam_session_report,
+            self.decision_report, self.transport_report);
         eprintln!(
             "{}[INFO] managed progress: netlink={:?} admin={:?} pam={:?} decision={:?} audit={:?} sweep={:?} evidence={:?}",
             ktime_prefix(), self.session.progress(), self.admin_control.snapshot(),
@@ -303,8 +292,11 @@ pub(super) async fn run_managed(
         state: ShutdownState::default(),
         ready_released: false,
         admin_released: false,
+        pam_released: false,
         worker_fault_observed: false,
-        session, admin, admin_report: None, pam, decision, audit, sweep,
+        session, admin, admin_report: None, pam, pam_ingress: None,
+        pam_ingress_report: None, pam_monitoring_task: None, pam_session_report: None,
+        decision, decision_report: None, transport_report: None, audit, sweep,
         admin_control, pam_control, decision_monitor, audit_monitor, sweep_control,
         startup: None, startup_stop, notification,
     };
@@ -341,6 +333,7 @@ pub(super) async fn run_managed(
         admin_release.send(()).map_err(|_| anyhow::anyhow!("Admin READY gate closed"))?;
         supervisor.admin_released = true;
         pam_release.send(()).map_err(|_| anyhow::anyhow!("PAM READY gate closed"))?;
+        supervisor.pam_released = true;
         sweep_release.send(()).map_err(|_| anyhow::anyhow!("Sweep READY gate closed"))?;
         supervisor.startup = Some(tokio::spawn(super::startup_followup(
             nl_tx, inherited_kernel_mode, Some(startup_stop_rx),
@@ -365,9 +358,12 @@ pub(super) async fn run_managed(
         }
     };
     supervisor.begin_shutdown(&selected)?;
-    supervisor.drain_admin_for_lab_exit().await;
+    if let Err(error) = supervisor.drain_worker_prefix().await {
+        eprintln!("{}[ERROR] ordered worker drain: {error:#}", ktime_prefix());
+        let _ = supervisor.state.record_issue(ShutdownIssueKind::UnfinishedWork);
+    }
     supervisor.report_incomplete();
-    // Remaining producer, transport and persistence phases are not integrated.
+    // Audit completion and persistence phases are not integrated.
     // Never report a clean exit; do not install this build on a live system.
     std::process::exit(1)
 }

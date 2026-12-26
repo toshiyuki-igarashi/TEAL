@@ -369,3 +369,52 @@ Adminの監査キュー引き渡しは永続化を保証しない。最終的な
 認可なしの管理終了拒否、非MPA原因の不変性、通知なしのラッチ検査、
 空通知と遅延通知、キャンセル後の再待機。既存のAdmin監査引き渡しテスト、
 C5c5f1の署名・最終認可テスト、C5c5f2bの起動テストも回帰対象とする。
+
+## 13. C5c5f2d：受付停止・Producer・Netlink Sessionの順序付き終了
+
+本工程はSupervisorに既存のWorker終了管理APIを接続する。
+SHUTDOWNのMPA認可要件を変更せず、SIGINT/SIGTERM等の外部終了でも
+同じプロセス内の回収境界を使用する。内部STOP、FLUSH、Epoch更新、
+Kernel GuardやREADY v8の変更は行わない。
+
+| 段階 | 完了の証拠 |
+| --- | --- |
+| QuiescingIngress | Admin/PAMの受付ゲートおよびRX REQ受付の閉鎖 |
+| DrainingProducers | Admin、Decision、startup follow-upのjoin、RX REQ引き渡しとAudit REQ子タスク終了、PAM ingressと監視終了 |
+| DrainingTransport | Producer完了証拠を得たTX受付閉鎖、TX join後のINFO受付閉鎖、RX join、明示的なSession解放 |
+| DrainingAudit以降 | 次工程で接続する |
+
+- 受付停止後も既受理のAdmin、PAM、Decision、AUDIT REQを処理し、
+  TX、Audit INFO/InternalEvent、Evidence受付を閉じない。
+- startup follow-upには停止を要求し、途中のpreloadを強制中断しない。
+- Admin、PAM ingress、Decision、startupおよびREQ境界を並行して待機する。
+  全体の単調期限はC5c5f2cで選択済みの期限を使用する。
+- Audit REQはRXの引き渡し完了だけでなく、Audit側の受付閉鎖と
+  既受理子タスクのjoinを必要とする。Audit親全体のjoinは要求しない。
+- PAMのセッション情報・pidfdは、全認可処理とPAM ingressを回収した後に
+  廃棄する。PAMの自然失効はそれまで継続する。合成LOGOUTは発行しない。
+- AIの新規provider解析には初期段階で停止を要求する。Evidence受付と
+  取得済み解析結果の受け渡し、およびNotificationの受付は継続する。
+- TX終了後にINFO受付を閉鎖し、RXとTX双方のjoin結果を得た場合だけ
+  Sessionを明示解放する。INFO受付閉鎖までのローカル処理を対象とし、
+  カーネル上の全INFO生成・配送完了までは証明しない。
+- READY確認前の終了では未解放の起動ゲートを実行しない。
+  READY未確認・部分起動は正常起動を経た終了と同一視しない。
+
+処理失敗と完了未確認を区別する。失敗しても全処理が終了した場合は
+後続の安全な回収を進め、失敗をShutdownStateに保持する。
+Producer完了を証明できない場合は成功としてTXを閉鎖しない。
+期限超過時には既存Sessionの期限処理に委ね、追加の時間予算を与えない。
+PAM監視の回収を開始した場合はJoinHandleを保持し、待機期限だけで
+タスクを放棄しない。未joinのSessionは明示解放しない。
+
+本工程では引き続き検証専用featureを維持する。Auditの残存lane、
+ticket audit sweep、Evidence永続化、AI結果、Notification保存の
+完了確認はまだSupervisorに未接続である。このためプロセス終了は
+INCOMPLETE・非ゼロとする。OSによる最終リソース解放は正常終了の証拠に
+ならない。実運用への導入と本番systemd方針変更は行わない。
+
+検証対象は全Producerの完了条件、PAM監視の回収境界、Audit REQの
+受付閉鎖と子タスクjoin、失敗済み処理と未完了の区別、期限超過時の
+JoinHandle保持、Worker panic、共通期限、および既存Netlink/Audit
+終了管理の回帰とする。実際の永続化を含む終了実機検証はC5c6で実施する。

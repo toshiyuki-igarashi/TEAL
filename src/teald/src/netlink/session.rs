@@ -7,10 +7,10 @@
 
 //! C5c5c4: one owner for the tracked RX/TX transport pair.
 //!
-//! An authorized, isolated AUDIT maintenance shutdown is a precondition,
-//! not a property established by this module. Management authorization and
-//! worker orchestration are integrated in C5c5f. Until then main uses the
-//! existing untracked transport. No kernel shutdown command is introduced.
+//! An authorized, isolated AUDIT maintenance shutdown is the planned
+//! operation. External exits also use these local drain boundaries; they
+//! do not establish authorization or change the kernel runtime mode.
+//! No kernel shutdown command is introduced.
 
 use super::{rx, tx};
 use std::time::Instant;
@@ -122,8 +122,10 @@ impl<R, T> NetlinkSession<R, T> {
         }
     }
 
-    /// Called only after the authorized AUDIT shutdown decision. The
-    /// supervisor supplies the same absolute deadline as other workers.
+    /// Called by the supervisor after selecting a process shutdown cause.
+    /// The supervisor supplies the same absolute deadline as other workers.
+    /// This is a local RX boundary, also for external ENFORCE exits; it is
+    /// not an assertion that the kernel is in AUDIT or severs all access.
     /// INFO and TX admission remain open.
     pub fn begin_shutdown(&mut self, deadline: Instant) -> Result<(), SessionError> {
         if self.phase != SessionPhase::Running {
