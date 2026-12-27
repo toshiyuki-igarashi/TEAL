@@ -31,6 +31,19 @@ pub(super) struct DownstreamReports {
 }
 
 impl DownstreamReports {
+    /// A phase transition alone is not proof that all required work succeeded.
+    pub(super) fn is_clean(&self) -> bool {
+        self.audit.is_some_and(audit_clean)
+            && !self.sweep_not_started
+            && self.sweep.is_some_and(|report| report.is_clean())
+            && self.evidence.as_ref().is_some_and(|report| report.is_clean())
+            && self.ai.as_ref().is_some_and(|report| {
+                report.as_ref().is_none_or(|report| report.is_clean())
+            })
+            && !self.notification_unavailable
+            && self.notification.as_ref().is_some_and(|report| report.is_clean())
+    }
+
     pub(super) fn log(&self) {
         eprintln!(
             "{}[INFO] downstream reports: audit={:?} sweep={:?} sweep_not_started={} evidence={:?} ai={:?} notification={:?} notification_unavailable={}",
@@ -368,6 +381,32 @@ mod tests {
 
     fn has_issue(state: &ShutdownState, kind: ShutdownIssueKind) -> bool {
         state.issues().iter().any(|issue| issue.kind == kind)
+    }
+
+    #[tokio::test]
+    async fn c5c5f2f_final_reports_require_every_downstream_boundary() {
+        let fake = Fake::default();
+        let mut state = state_at_evidence();
+        let deadline = state.deadline().unwrap();
+        let mut reports = reports();
+        drain_persistence(&fake, &mut state, &mut reports, deadline).await.unwrap();
+        assert!(!reports.is_clean()); // no sweep completion report yet
+        reports.sweep = Some(TicketAuditSweepProgress {
+            work: WorkerProgress { closed: true, ..Default::default() },
+            finished: true,
+        });
+        assert!(reports.is_clean()); // disabled AI and saved pending notifications
+        reports.evidence.as_mut().unwrap().final_sync_ok = false;
+        assert!(!reports.is_clean());
+        reports.evidence.as_mut().unwrap().final_sync_ok = true;
+        reports.ai = None; // unknown is NOT disabled
+        assert!(!reports.is_clean());
+        reports.ai = Some(None);
+        reports.notification_unavailable = true;
+        assert!(!reports.is_clean());
+        reports.notification_unavailable = false;
+        reports.audit.as_mut().unwrap().info.children_joined = false;
+        assert!(!reports.is_clean());
     }
 
     #[tokio::test]

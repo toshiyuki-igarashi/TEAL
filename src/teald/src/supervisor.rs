@@ -5,8 +5,7 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C5c5f2b-e: managed startup, trigger arbitration, ordered drain and persistence.
-//! Lab-only until final outcome and production integration (C5c5f2f).
+//! Managed startup, trigger arbitration, ordered drain and persistence.
 
 use anyhow::{Context, Result};
 use std::future::Future;
@@ -37,11 +36,12 @@ use teal_policy_engine::util::ktime_prefix;
 
 mod drain;
 mod downstream;
+mod finalize;
 
-// Lab values only; production timeout policy is decided in C5c5f2f.
+// Initial deployment values; validate under real workloads in C5c6.
 const ADMIN_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
-// Provisional lab deadline, not a production systemd policy.
+// Keep the service TimeoutStopSec longer than this shared deadline.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// A retained typed handle. None is returned by a gated task only if its
@@ -203,30 +203,6 @@ impl Supervisor {
         }
         Ok(())
     }
-
-    /// Lab-only: final outcome and production exit policy are not integrated.
-    fn report_incomplete(&mut self) {
-        let prior_phase = self.state.phase();
-        if let Err(e) = self.state.finish_incomplete(Instant::now()) {
-            eprintln!("{}[ERROR] shutdown final state: {e:?}", ktime_prefix());
-        }
-        eprintln!(
-            "{}[ERROR] C5C5F2_MANAGED_STARTUP_EXIT result=INCOMPLETE cause={:?} prior_phase={:?} terminal_phase={:?} ready_released={} notification_present={} startup_stop_requested={} issues={:?} admin_join={:?}",
-            ktime_prefix(), self.state.cause(), prior_phase, self.state.phase(),
-            self.ready_released, self.notification.is_some(), *self.startup_stop.borrow(),
-            self.state.issues(), self.admin_report,
-        );
-        eprintln!("{}[INFO] managed drain reports: pam_ingress={:?} pam_sessions={:?} decision={:?} transport={:?}",
-            ktime_prefix(), self.pam_ingress_report, self.pam_session_report,
-            self.decision_report, self.transport_report);
-        self.downstream_reports.log();
-        eprintln!(
-            "{}[INFO] managed progress: netlink={:?} admin={:?} pam={:?} decision={:?} audit={:?} sweep={:?} evidence={:?}",
-            ktime_prefix(), self.session.progress(), self.admin_control.snapshot(),
-            self.pam_control.snapshot(), self.decision_monitor.snapshot(),
-            self.audit_monitor.snapshot(), self.sweep_control.snapshot(), EvidenceManager::instance().progress(),
-        );
-    }
 }
 
 // Log the observed external signal even when an earlier MPA publication
@@ -239,8 +215,7 @@ async fn observe_signal(cause: ShutdownCause) -> Result<ShutdownSelection> {
     select_shutdown(cause).await.context("external shutdown selection unavailable")
 }
 
-/// Called only by the explicit lab feature. The production legacy path
-/// remains in main until the MPA trigger and all drain phases are integrated.
+/// Sole daemon worker startup and shutdown path.
 pub(super) async fn run_managed(
     nl_tx: NlWriter,
     rx_decision: mpsc::Receiver<TealNetlinkMessage>,
@@ -251,7 +226,7 @@ pub(super) async fn run_managed(
     pam_listener: PamListener,
     inherited_kernel_mode: u32,
     notification: Option<NotificationRuntime>,
-) -> Result<()> {
+) -> Result<i32> {
     // Install before the managed worker startup and READY handshake.
     // Earlier main initialization is still outside the managed boundary.
     let mut interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
@@ -307,7 +282,7 @@ pub(super) async fn run_managed(
     let result: Result<ShutdownSelection> = async {
         // No Admin/PAM/Sweep gate is released until this stage completes.
         // If a signal interrupts an in-flight READY, its result is uncertain;
-        // the lab path reports incomplete, never a successful kernel switch.
+        // report incomplete, never a successful kernel switch.
         tokio::select! {
             biased;
             value = interrupt.recv() => {
@@ -339,7 +314,7 @@ pub(super) async fn run_managed(
         supervisor.pam_released = true;
         sweep_release.send(()).map_err(|_| anyhow::anyhow!("Sweep READY gate closed"))?;
         supervisor.startup = Some(tokio::spawn(super::startup_followup(
-            nl_tx, inherited_kernel_mode, Some(startup_stop_rx),
+            nl_tx, inherited_kernel_mode, startup_stop_rx,
         )));
         supervisor.ready_released = true;
         eprintln!("{}[INFO] C5C5F2_MANAGED_WORKERS_READY", ktime_prefix());
@@ -360,6 +335,12 @@ pub(super) async fn run_managed(
             select_shutdown(cause).await.context("failure selection unavailable")?
         }
     };
+    // A concurrently selected MPA or signal must not mask a worker that
+    // had already stopped before admission closure.
+    if let Some(name) = supervisor.unexpected_worker_exit() {
+        supervisor.worker_fault_observed = true;
+        eprintln!("{}[ERROR] managed worker exited before drain: {name}", ktime_prefix());
+    }
     supervisor.begin_shutdown(&selected)?;
     if let Err(error) = supervisor.drain_worker_prefix().await {
         eprintln!("{}[ERROR] ordered worker drain: {error:#}", ktime_prefix());
@@ -369,10 +350,7 @@ pub(super) async fn run_managed(
         eprintln!("{}[ERROR] downstream drain: {error:#}", ktime_prefix());
         let _ = supervisor.state.record_issue(ShutdownIssueKind::UnfinishedWork);
     }
-    supervisor.report_incomplete();
-    // Final outcome and production exit policy are not integrated.
-    // Never report a clean exit; do not install this build on a live system.
-    std::process::exit(1)
+    Ok(supervisor.finalize_shutdown(&selected))
 }
 
 #[cfg(test)]

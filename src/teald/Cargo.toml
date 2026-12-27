@@ -41,7 +41,7 @@ c3f-test-hold = []
 c4e-test-hold = []
 # Lab-only deterministic C5c4 delayed-Resolved integration test.
 c5c4-test-hold = []
-# Lab-only managed startup path; ordered shutdown is not yet integrated.
+# Compatibility alias: managed Supervisor is now always enabled.
 c5c5f2-managed-startup = []
 ai-worker-smoke = []
 ai-notify-smoke = []

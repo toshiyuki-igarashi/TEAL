@@ -6,6 +6,11 @@ After=network.target
 Type=simple
 ExecStart=/usr/local/sbin/teald
 Restart=always
+# Only completed MPA-authorized SHUTDOWN suppresses automatic restart.
+SuccessExitStatus=42
+RestartPreventExitStatus=42
+# Supervisor uses a shared 30-second monotonic deadline.
+TimeoutStopSec=45s
 Nice=-20
 RestartSec=2
 User=root

@@ -123,6 +123,7 @@ For a non-destructive negative test in the isolated guest, use `sudo /usr/bin/ca
 | --- | --- | --- |
 | start | admin; no MPA | Enter ENFORCE |
 | stop | admin; one security_officer approval | Return to AUDIT, not daemon termination |
+| shutdown | configured non-root initiator; independent non-root MPA approver(s) | Stop teald after ordered cleanup (requires AUDIT and verified READY) |
 | status / list | Inspect current CLI access policy | Inspect state / pending requests |
 | stage-init / diff | admin for stage creation; review access for diff | Prepare / review policy |
 | policy-update | admin; one security_officer approval | Apply reviewed policy in AUDIT |
@@ -130,6 +131,81 @@ For a non-destructive negative test in the isolated guest, use `sudo /usr/bin/ca
 | notify | admin; no MPA | Notification management/listing; check installed CLI help |
 
 Run commands directly as the assigned user, not through sudo. Example STOP: admin runs `teal-cli stop`, officer runs `teal-cli list` and `teal-cli approve stop AUDIT_ID`. FLUSH approval uses `teal-cli approve flush AUDIT_ID`. Verify mode, epoch, queue lengths, drops and pending requests after each operation. FLUSH is not network isolation, session revocation or revocation of already-open file descriptors/connections.
+
+### 8.1. Planned teald shutdown and maintenance
+
+Use the same restricted operating environment for maintenance and incident
+recovery. Before lowering ENFORCE, independently restrict network access to
+the approved maintenance SSH source and retain a trusted console. Do not
+rely on TEAL-NET to enforce this condition yet. Keep the maintenance
+restrictions in place until the intended protection is verified again.
+
+SHUTDOWN is optional in management.json; lack of a configured control means
+the management operation is unavailable, not an MPA bypass. Enable it only
+through a reviewed policy update. Example addition under `controls` (adjust
+roles, quorum and timeout to the site):
+
+```json
+"shutdown": {
+  "description": "Authorize orderly teald shutdown for maintenance",
+  "initiator_roles": ["admin"],
+  "mpa": {
+    "enabled": true,
+    "threshold": 1,
+    "approver_roles": ["security_officer"],
+    "timeout_minutes": 30
+  }
+}
+```
+
+1. Confirm the maintenance window, trusted login contexts and independent
+   approver availability. Preserve relevant evidence and current Guard hash.
+2. If in ENFORCE, complete the separate MPA STOP workflow, then verify AUDIT
+   (not startup DRAIN), matching epochs and READY with `teal-cli status`
+   and `teal-cli guard-verify`. Do not use STOP as the shutdown request.
+3. The eligible administrator runs `teal-cli shutdown`. An independent
+   eligible officer reviews `teal-cli list` and runs
+   `teal-cli approve shutdown AUDIT_ID`. Approval means the shutdown
+   was authorized, not that cleanup or persistence finished.
+4. From the OS operator's console, inspect the terminal report and service
+   result:
+
+   ```bash
+   sudo journalctl -u teald.service -b --no-pager | grep 'TEAL_SHUTDOWN_'
+   sudo systemctl show teald.service -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts
+   pgrep -ax teald
+   ```
+
+   With the matching systemd unit and no intervening start, expect
+   `TEAL_SHUTDOWN_END result=COMPLETE cause=AuthorizedManagement`,
+   the matching audit_id, exit status 42, and an inactive daemon.
+   A manually launched daemon also returns 42 in this case.
+   Saved pending notifications can be recovered at the next daemon startup;
+   this does not mean that SMTP delivery has completed. An incomplete result,
+   missing report or restarted service needs investigation, not a declaration
+   of successful shutdown.
+5. After the maintenance, start teald using the OS service manager, verify
+   kernel/daemon epoch, Guard digest and READY, establish fresh trusted
+   logins, and complete the authorized START workflow if appropriate.
+   Restore normal network access only after the intended protection and
+   ordinary workload have been verified.
+
+The example unit restarts the daemon after direct external termination or
+failure, subject to systemd start limits. Explicit `systemctl stop` and OS
+shutdown retain their normal OS semantics and do not automatically restart
+the service. They are not MPA-authorized SHUTDOWN. SIGINT/SIGTERM observed by
+the Supervisor generate a local structured alert, independent of cleanup
+success. Collect and monitor the journal externally; an uncatchable kill,
+early startup failure or host failure may leave no terminal report, and
+email transmission is not guaranteed. Investigate missing daemon/heartbeat
+events using independent monitoring. A privileged attacker who also controls
+the OS service manager can prevent restart. The remaining kernel protection
+depends on the existing Guard and runtime mode; daemon termination itself
+does not switch ENFORCE to AUDIT or implement network lockdown.
+
+This workflow describes C5c5f2f implementation behavior. C5c6 must validate
+the actual service, audit/notification persistence, Guard and recovery
+before production deployment.
 
 ## 9. Updating policy after installation
 
@@ -302,7 +378,7 @@ For SSH startup failure, inspect `sudo ss -lntp 'sport = :22'`, `sudo systemctl 
 
 ## 15. Known limitations
 
-Kernel compromise is outside the present protection boundary. RIM/alias-resistant management socket identity, full management login-context enforcement, epoch-bound decision barrier, ticket-consumption evidence consistency, PAM peer lifetime race, audit shutdown order, and approved WRITE regression remain open. Network control is not comprehensive TEAL-NET enforcement. Hook coverage and resource identity must be assessed for the actual operation; the reference does not guarantee protection of every replacement, alias or namespace mutation. See development-backlog.md and the current specifications and test reports in the repository. Workstation ENFORCE and full unattended-upgrade regression remain unverified.
+Kernel compromise is outside the present protection boundary. RIM/alias-resistant management socket identity, full management login-context enforcement, epoch-bound decision barrier, ticket-consumption evidence consistency, PAM peer lifetime race, end-to-end daemon shutdown validation, and approved WRITE regression remain open. Network control is not comprehensive TEAL-NET enforcement. Hook coverage and resource identity must be assessed for the actual operation; the reference does not guarantee protection of every replacement, alias or namespace mutation. See development-backlog.md and the current specifications and test reports in the repository. Workstation ENFORCE and full unattended-upgrade regression remain unverified.
 
 ## 16. Troubleshooting
 

@@ -463,3 +463,81 @@ Audit未完了、Evidence final sync失敗、Evidence/AI/Notification待機timeo
 AI結果保存失敗、通知runtime不在、通知保存不確実、AI無効、共通期限、
 前段階未完了時の段階保持を確認する。実I/Oや実kernelを使う検証は既存回帰と
 C5c6の総合実機検証で行う。
+
+## 15. C5c5f2f：最終終了判定・systemd・通常起動への統合
+
+### 完了判定
+
+全段階を通過して Finalizing に到達し、独立した実処理報告（Admin、
+PAM ingress・監視、Decision、Netlink、Audit全lane・Sweep、Evidence、
+AI、Notification）が正常であり、ShutdownStateに問題が残らず、
+最初の終了原因に基づく共通単調期限内である場合のみCompleteとする。
+AI無効は完了報告済みの無効状態と未確認状態を区別する。
+正規認可には選択済みのimmutable MPA情報が必要であり、
+外部signalから認可を合成しない。
+
+| 原因 | 結果 | プロセス終了コード |
+| --- | --- | --- |
+| AuthorizedManagement（MPA完了） | Complete | 42 |
+| SIGINT / SIGTERM | Complete | 0 |
+| 任意の原因 | Incomplete | 1 |
+| StartupFailure / UnexpectedWorkerExit | Incomplete | 1 |
+
+過去の処理失敗は最終段階でも消去しない。実処理報告が未確認の
+場合は段階を飛ばさずIncompleteとし、期限到達後の完了も成功に
+しない。認可と終了結果は独立する。通知が未送信でも既存の保存
+契約に従って永続化されていれば、未送信だけを終了失敗としない。
+
+### 最終報告とプロセス終了
+
+既存のフェーズ報告・各Worker集約報告に続き、stderr/journalへ
+TEAL_SHUTDOWN_ENDを1回出力する。result、cause、mpa_authorized、
+audit_id、認可時epoch、initiator_uid、approver_uid、exit_code、
+prior_phase、terminal_phase、all_reports_clean、elapsed_ms、
+issuesを含める。外部終了では認可情報が存在しないため "-" とする。
+
+Evidenceの受付を再オープンしない。この最終報告は外部監視用の
+best effortであり、journalの永続化、SMTP受理や配送、カーネル上で
+生成された全INFOの配送完了の証明ではない。外部signalの
+TEAL_SHUTDOWN_ALERTとSHUTDOWN認可・選択の証跡は引き続き保持する。
+別形式の最終報告ファイルは導入せず、既存の監視経路を使用する。
+
+mainは通常Tokio runtimeを構築し、Supervisorの結果または起動失敗を
+終了コードに変換する。明示的なprocess::exitにより、未joinの
+blocking処理がruntimeのDropで無期限に待たれることを避ける。
+強制停止・割込み不能I/O、stderrの書込み自体が停止する状況、
+Supervisor起動前の失敗やsignalについては完全な終了報告を保証しない。
+処理途中で終了したことを正常完了とは扱わない。
+
+### systemdと運用
+
+例示unitはRestart=alwaysを維持し、SuccessExitStatus=42と
+RestartPreventExitStatus=42を追加する。直接signalで終了した場合、
+通常の異常終了と同様にsystemdの再起動制限の範囲で復旧対象となる。
+systemctl stopやOS停止をSHUTDOWNに置換せず、既存のOS操作として
+維持する。OS側の停止要求・再起動制限・特権者によるサービス設定変更
+には専用終了コードによる制御を保証しない。
+
+共通期限30秒とTimeoutStopSec=45s（15秒の余裕）を初期設定とし、
+実負荷のC5c6で測定・見直す。Adminクライアント応答期限は既存の5秒。
+Kernel Guard、READY v8、Epoch、認可の動作を変更しない。
+計画保守と復旧のいずれも独立したネットワーク制限、信頼できる
+コンソール、指定ログインコンテキストを前提とする。
+TEAL-NETでの自動ネットワーク制限は未実装である。
+
+検証専用featureによる分岐と環境変数の要求を取り除き、通常buildを
+Supervisor経由に一本化する。旧feature名は過去のテスト手順との
+互換性のため空のaliasとして残す。旧非管理Worker起動経路はmainから
+削除する。その他の試験用featureは変更しない。
+SHUTDOWNの設定は引き続き任意とし、既存management.jsonを自動変更しない。
+運用ガイドとビルドガイドに正規停止、外部停止、監視、起動時確認を追記する。
+
+### 検証計画
+
+単体テストで正規終了の42、外部signalの0、MPA情報不一致・段階未完了・
+報告不足・永続化失敗・期限到達・異常causeの1、二重完了の拒否、
+全Downstream完了報告の必要性を検証する。通常buildと旧feature alias、
+全workspace回帰の後、C5c6で実機・systemd・Guard・永続化・通知再取得・
+再起動動作を確認する。実機検証に合格するまで本番へ導入しない。
+
+参考: https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html

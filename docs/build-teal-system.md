@@ -354,6 +354,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable teald.service
 ```
 
+The managed Supervisor is the normal daemon path from C5c5f2f. Install the
+matching daemon binary and unit together during an approved maintenance window.
+For an existing installation, inspect local overrides with
+`systemctl cat teald.service`; keep site-specific credentials and other
+necessary settings. The example uses `Restart=always`,
+`SuccessExitStatus=42`, `RestartPreventExitStatus=42`, and
+`TimeoutStopSec=45s` (30-second Supervisor budget plus margin). Only
+MPA-authorized and complete shutdown returns 42. Do not set an automatic
+STOP command in the unit. An explicit systemd stop remains an OS operation,
+not a signed TEAL shutdown. See Operational Guide section 8 for the
+maintenance procedure and verification; live validation is required before
+deployment. These timeout values are initial settings for C5c6 measurement.
+
 #### Optional: Install Security Alert Notification Service
 
 For a fresh installation, complete these steps **before starting teald**. If notification delivery is not required, skip this section. The verified guest has no `notifications.json`; do not create one for this procedure. For an existing installation, use the approved configuration update procedure in the Operational Guide rather than directly replacing protected configuration files.

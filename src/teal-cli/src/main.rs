@@ -84,7 +84,7 @@ enum Commands {
     Start,
     /// Stop Enforce mode and start Audit mode
     Stop,
-    /// Request MPA-authorized daemon shutdown (execution not yet connected)
+    /// Request MPA-authorized daemon shutdown
     Shutdown,
     /// Show policy differences and security impact
     Diff {
