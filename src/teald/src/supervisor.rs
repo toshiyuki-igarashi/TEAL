@@ -5,9 +5,8 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C5c5f2b-d: managed startup, trigger arbitration and ordered transport drain.
-//! Lab-only until the ordered
-//! shutdown sequence is connected. Never report a graceful stop here.
+//! C5c5f2b-e: managed startup, trigger arbitration, ordered drain and persistence.
+//! Lab-only until final outcome and production integration (C5c5f2f).
 
 use anyhow::{Context, Result};
 use std::future::Future;
@@ -37,6 +36,7 @@ use teald::worker::decision::{DecisionWorkerLifecycle, DecisionWorkerMonitor};
 use teal_policy_engine::util::ktime_prefix;
 
 mod drain;
+mod downstream;
 
 // Lab values only; production timeout policy is decided in C5c5f2f.
 const ADMIN_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -119,6 +119,7 @@ struct Supervisor {
     decision: WorkerTask<WorkerProgress>,
     decision_report: Option<WorkerProgress>,
     transport_report: Option<SessionProgress>,
+    downstream_reports: downstream::DownstreamReports,
     audit: WorkerTask<AuditWorkerProgress>,
     sweep: WorkerTask<TicketAuditSweepProgress>,
     admin_control: AdminWorkerControl,
@@ -203,7 +204,7 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Lab-only: Evidence/AI/Notification have not been drained.
+    /// Lab-only: final outcome and production exit policy are not integrated.
     fn report_incomplete(&mut self) {
         let prior_phase = self.state.phase();
         if let Err(e) = self.state.finish_incomplete(Instant::now()) {
@@ -218,6 +219,7 @@ impl Supervisor {
         eprintln!("{}[INFO] managed drain reports: pam_ingress={:?} pam_sessions={:?} decision={:?} transport={:?}",
             ktime_prefix(), self.pam_ingress_report, self.pam_session_report,
             self.decision_report, self.transport_report);
+        self.downstream_reports.log();
         eprintln!(
             "{}[INFO] managed progress: netlink={:?} admin={:?} pam={:?} decision={:?} audit={:?} sweep={:?} evidence={:?}",
             ktime_prefix(), self.session.progress(), self.admin_control.snapshot(),
@@ -296,7 +298,8 @@ pub(super) async fn run_managed(
         worker_fault_observed: false,
         session, admin, admin_report: None, pam, pam_ingress: None,
         pam_ingress_report: None, pam_monitoring_task: None, pam_session_report: None,
-        decision, decision_report: None, transport_report: None, audit, sweep,
+        decision, decision_report: None, transport_report: None,
+        downstream_reports: downstream::DownstreamReports::default(), audit, sweep,
         admin_control, pam_control, decision_monitor, audit_monitor, sweep_control,
         startup: None, startup_stop, notification,
     };
@@ -362,8 +365,12 @@ pub(super) async fn run_managed(
         eprintln!("{}[ERROR] ordered worker drain: {error:#}", ktime_prefix());
         let _ = supervisor.state.record_issue(ShutdownIssueKind::UnfinishedWork);
     }
+    if let Err(error) = supervisor.drain_downstream().await {
+        eprintln!("{}[ERROR] downstream drain: {error:#}", ktime_prefix());
+        let _ = supervisor.state.record_issue(ShutdownIssueKind::UnfinishedWork);
+    }
     supervisor.report_incomplete();
-    // Audit completion and persistence phases are not integrated.
+    // Final outcome and production exit policy are not integrated.
     // Never report a clean exit; do not install this build on a live system.
     std::process::exit(1)
 }

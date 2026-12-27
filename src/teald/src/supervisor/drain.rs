@@ -15,14 +15,14 @@ use teald::shutdown::ShutdownPhase;
 use teald::worker::audit::AuditLaneProgress;
 
 #[derive(Debug)]
-enum JoinFailure {
+pub(super) enum JoinFailure {
     Deadline,
     Task(tokio::task::JoinError),
 }
 
 /// Borrow the handle so a deadline never silently detaches a running task.
 /// All waits use the original supervisor deadline, never a fresh budget.
-async fn join_before<T>(
+pub(super) async fn join_before<T>(
     task: &mut JoinHandle<T>,
     deadline: Instant,
 ) -> std::result::Result<T, JoinFailure> {
@@ -135,14 +135,14 @@ async fn release_transport_until(
 }
 
 impl Supervisor {
-    fn record_drain_issue(&mut self, kind: ShutdownIssueKind, name: &str) {
+    pub(super) fn record_drain_issue(&mut self, kind: ShutdownIssueKind, name: &str) {
         eprintln!("{}[WARN] shutdown drain issue: {name} {kind:?}", ktime_prefix());
         if let Err(error) = self.state.record_issue(kind) {
             eprintln!("{}[ERROR] record shutdown issue: {error:?}", ktime_prefix());
         }
     }
 
-    fn collect_join<T>(
+    pub(super) fn collect_join<T>(
         &mut self, name: &str, result: std::result::Result<T, JoinFailure>,
     ) -> Option<T> {
         match result {

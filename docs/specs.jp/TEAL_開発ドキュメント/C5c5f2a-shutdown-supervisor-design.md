@@ -418,3 +418,48 @@ INCOMPLETE・非ゼロとする。OSによる最終リソース解放は正常�
 受付閉鎖と子タスクjoin、失敗済み処理と未完了の区別、期限超過時の
 JoinHandle保持、Worker panic、共通期限、および既存Netlink/Audit
 終了管理の回帰とする。実際の永続化を含む終了実機検証はC5c6で実施する。
+
+## 14. C5c5f2e：Audit・Evidence・AI・Notification終了統合
+
+C5c5f2dのNetlink Session解放に続いて、既存のC5c5d/eの終了APIを
+Supervisorへ接続する。管理認可、Kernel Guard、READY v8には変更を加えない。
+通常releaseは従来経路を維持し、managed featureのみに適用する。
+
+| 段階 | 完了条件 |
+| --- | --- |
+| DrainingAudit | Audit親のjoin、REQ/INFO/InternalEvent全laneのEOF・子タスクjoin、Sweep停止・join |
+| DrainingEvidence | 受付閉鎖、全レコード終端、writer・周期sync・rotation回収・final sync結果 |
+| DrainingAi | Evidence writer終了後の入力EOF、Collector/Analysis回収・保存・通知結果、またはAI未設定/無効 |
+| SavingNotifications | AuditとAIの終了後に受付閉鎖、送信task・集約sweeper回収、pending保存結果 |
+| Finalizing | 終了原因・全処理結果の集約とOS終了方針はC5c5f2fで実装 |
+
+- Audit INFOの相関処理が完了するまでticket audit sweepを維持する。
+  Audit親joinのみ、またはlane snapshotのみで受付終了と判断しない。
+- Evidenceの受付閉鎖と書込み完了を区別し、最終sync結果を保持する。
+  Evidence writerの終了はAI入力EOFの境界となる。
+- AIのquiesceはC5c5f2dの入口で開始済み。新しいprovider解析は要求せず、
+  取得済みの結果の保存・通知を回収する。
+- Notificationの保存済みpending件数、配送不確実件数を保持する。
+  未配送であることだけを保存失敗とはしない。
+  現行mainはNotificationを無条件に起動するため、runtimeなしは起動失敗とし、
+  設定上無効なAIとは区別する。
+- 上流の終端を確認できなければ後段受付を閉鎖しない。終端が確認できた
+  失敗（Evidenceのfinal sync失敗、AI結果保存失敗等）では事故を記録したまま
+  安全な後続回収を継続する。SweepはEvidence/通知のproducerではないため、
+  全Audit laneがdrain済みなら独立したSweep異常があっても後続回収可能。
+  前段階が未完了の場合、物理的な回収が可能でもShutdownStateの段階を飛ばさない。
+- 同じ単調deadlineをすべての待機へ渡す。期限到達後は新規の永続化段階を
+  開始しない。既存Notification内部の期限後best effortは維持するが、
+  Supervisor自身の期限を延長せず、完了報告なしに保存成功を宣言しない。
+- 最終永続化・通知結果は受付閉鎖済みEvidenceを再オープンせずローカル出力へ
+  記録する。これはjournal側の永続化・外部通知を保証しない。
+
+本工程は正常時にFinalizingまで到達できるが、最終終了判定とOS/service管理の
+統合は未実装である。引き続き検証専用featureで、終了結果はINCOMPLETE・非ゼロ。
+実運用への導入は後続工程の回帰・実機検証後とする。
+
+追加テストでは、実際の永続化呼出順を共通の偽実装で検証する。
+Audit未完了、Evidence final sync失敗、Evidence/AI/Notification待機timeout、
+AI結果保存失敗、通知runtime不在、通知保存不確実、AI無効、共通期限、
+前段階未完了時の段階保持を確認する。実I/Oや実kernelを使う検証は既存回帰と
+C5c6の総合実機検証で行う。
