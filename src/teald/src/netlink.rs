@@ -1113,7 +1113,7 @@ pub async fn init_socket_tracked() -> Result<(
     ManagedNetlinkSession,
 )> {
     let (writer, decision, audit, info, rx, tx) = init_socket_inner(true, true, true).await?;
-    let session = session::NetlinkSession::new(rx.expect("tracked RX"), tx.expect("tracked TX"));
+    let session = session::NetlinkSession::new(rx.expect("tracked RX"), tx.expect("tracked TX"), writer.tx.clone());
     Ok((writer, decision, audit, info.expect("split INFO requested"), session))
 }
 

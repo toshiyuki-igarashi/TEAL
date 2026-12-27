@@ -46,7 +46,7 @@ fn transport(
     let (tx, queue, control) = tx::TxSender::tracked(1);
     let worker = tx::TxWorker::spawn(Arc::new(Mutex::new(())), queue, control,
         tokio::runtime::Handle::current(), dispatch).unwrap();
-    Transport { session: NetlinkSession::new(rx, worker), input, tx, decision, audit, info }
+    Transport { session: NetlinkSession::new(rx, worker, tx.clone()), input, tx, decision, audit, info }
 }
 
 fn req(id: u64) -> rx::Received {

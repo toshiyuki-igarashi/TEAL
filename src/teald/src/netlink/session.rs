@@ -80,6 +80,10 @@ pub struct NetlinkSession<R, T> {
     unexpected_exit: bool,
     rx_control: rx::RxControl,
     tx_control: tx::TxControl,
+    // Keep channel ownership independent of producer lifetimes. The final
+    // producer may drop its sender before the supervisor proves completion.
+    // Only the explicit shutdown boundary (or a real fault) may stop TX.
+    tx_keepalive: Option<tx::TxSender>,
     rx: Option<rx::RxWorker<R>>,
     tx: Option<tx::TxWorker<T>>,
     stopped_rx: Option<rx::StoppedRx<R>>,
@@ -88,7 +92,7 @@ pub struct NetlinkSession<R, T> {
 }
 
 impl<R, T> NetlinkSession<R, T> {
-    pub(super) fn new(rx: rx::RxWorker<R>, tx: tx::TxWorker<T>) -> Self {
+    pub(super) fn new(rx: rx::RxWorker<R>, tx: tx::TxWorker<T>, tx_keepalive: tx::TxSender) -> Self {
         Self {
             phase: SessionPhase::Running,
             deadline: None,
@@ -97,6 +101,7 @@ impl<R, T> NetlinkSession<R, T> {
             unexpected_exit: false,
             rx_control: rx.control(),
             tx_control: tx.control(),
+            tx_keepalive: Some(tx_keepalive),
             rx: Some(rx),
             tx: Some(tx),
             stopped_rx: None,
@@ -230,6 +235,7 @@ impl<R, T> NetlinkSession<R, T> {
         let report = self.progress();
         drop(self.stopped_rx.take());
         drop(self.stopped_tx.take());
+        drop(self.tx_keepalive.take());
         self.released = Some(report);
         Ok(report)
     }
@@ -306,7 +312,7 @@ mod tests {
             tokio::runtime::Handle::current(), dispatch,
         ).unwrap();
         Fixture {
-            session: NetlinkSession::new(receiver, transmitter), input, decision,
+            session: NetlinkSession::new(receiver, transmitter, sender.clone()), input, decision,
             audit, sender, rx_dropped, tx_dropped,
         }
     }
@@ -509,6 +515,39 @@ mod tests {
         assert!(!report.is_clean());
         assert_eq!(report.tx.sent_unconfirmed, 1);
         assert_released(&f);
+    }
+
+    #[tokio::test]
+    async fn c5c6c_session_last_producer_drop_waits_for_explicit_tx_boundary() {
+        let Fixture {
+            mut session, sender, input: _input, decision: _decision,
+            audit: _audit, rx_dropped, tx_dropped,
+        } = fixture(1, |_, _, _| tx::Outcome::SentUnconfirmed);
+        sender.send(NetlinkSendRequest::Deny(20)).await.unwrap();
+        wait_for(&mut session, |p| p.tx.sent_unconfirmed == 1).await;
+        session.begin_shutdown(Instant::now() + TIMEOUT).unwrap();
+        wait_for(&mut session, |p| p.rx.requests.is_drained()).await;
+
+        // All actual producers are gone, but the supervisor has not yet
+        // established the TX boundary. Keep polling as in production.
+        drop(sender);
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let p = session.poll();
+            assert_eq!(p.phase, SessionPhase::DrainingProducers);
+            assert!(!p.tx.work.closed && !p.tx.worker_failed);
+            assert!(!p.unexpected_exit && p.tx_joined_ok.is_none());
+            assert!(!p.rx.info.closed);
+        }
+        session.close_tx_after_producers_drained().unwrap();
+        wait_for(&mut session, |p| p.phase == SessionPhase::ReadyToRelease).await;
+        assert!(!rx_dropped.load(Ordering::SeqCst));
+        assert!(!tx_dropped.load(Ordering::SeqCst));
+        let report = session.release().unwrap();
+        assert!(report.is_clean());
+        assert_eq!(report.tx.sent_unconfirmed, 1);
+        assert!(rx_dropped.load(Ordering::SeqCst));
+        assert!(tx_dropped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
