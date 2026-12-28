@@ -292,7 +292,7 @@ Edit the working copies using the actual account IDs and installed paths:
 | File | Minimum adaptation |
 | --- | --- |
 | roles.json | Map actual admin and security_officer UIDs, review other assignments and unknown-user handling. Keep root as system_admin. Avoid duplicate UID entries. |
-| management.json | Verify role separation, initiator roles, MPA threshold and availability of the approver. Retain STOP, POLICY_UPDATE and FLUSH protection. |
+| management.json | Verify role separation, initiator roles, MPA threshold and availability of the approver. Retain STOP, POLICY_UPDATE and FLUSH protection. Review the explicit guard_verify control (non-root admin/officer, no MPA) and shutdown control (non-root admin, independent non-root MPA approver). Obtain a feasible quorum and verified login contexts; do not add root to these roles. |
 | policies/*.json | Use a consistent system_type. This reference is server; workstation requires GUI policy adaptation before ENFORCE. Review all program paths, UID selectors and origin_applet constraints. |
 | 00-teal-core.json | Match actual shell, editor, pager and TEAL installation paths. |
 | 10-platform-trust.json | Match actual kernel/initrd, PAM, SSH, sudo and systemd paths. |
@@ -301,7 +301,7 @@ Edit the working copies using the actual account IDs and installed paths:
 | mailer.json | Optional: set actual SMTP host, port, sender and recipient; retain systemd credential references. |
 | ai.json | Optional: leave enabled=false for the basic installation. See Appendix D for AI setup; it is not a bundle policy file. |
 
-For example, edit `"$WORK/roles.json"` and `"$WORK/policies/10-platform-trust.json"` with your editor. See the Operational Guide for detailed decisions. Do not treat JSON syntax checks as a complete policy validation.
+For example, edit `"$WORK/roles.json"` and `"$WORK/policies/10-platform-trust.json"` with your editor. See the Operational Guide for detailed decisions. Do not treat JSON syntax checks as a complete policy validation. First qualify the adapted configuration in a separate representative environment using the AUDIT and ENFORCE checks in the Operational Guide, sections 9–10. Existing installations must use the normal staged policy update, not these installation commands.
 
 ##### 3. Install the reviewed configuration (fresh installation only)
 

@@ -1,6 +1,6 @@
 # TEAL server reference configuration (PoC)
 
-This is the unchanged nine-JSON configuration exported from the Ubuntu 24.04.5 QEMU guest running Linux 6.8.12-teal after Test 17. It contains six policy files and 53 rules. The recorded test policy hash is `6f2dc3f9b4765ca8d398717dcb42f56913cc4ad871d73a1444a970e64ad31393` (not independently recomputed here). Reference code: `81a1563`; test documentation: `70a2d17`.
+This nine-JSON reference configuration is derived from the configuration exported from the Ubuntu 24.04.5 QEMU guest running Linux 6.8.12-teal after Test 17. It contains six policy files and 53 rules. C5 adds explicit guard_verify and shutdown controls to management.json. The historical Test 17 policy hash (not the hash of this revised bundle) is `6f2dc3f9b4765ca8d398717dcb42f56913cc4ad871d73a1444a970e64ad31393` (not independently recomputed here). Reference code: `81a1563`; test documentation: `70a2d17`.
 
 **AUDIT first. Not a production-ready universal policy.** Copy the configuration to a private working directory, adapt it, and install following `build-teal-system.md`. See `operational-guide-poc.md` for policy adaptation, MPA, validation and recovery. Never overwrite an active installation with these files; use the approved policy update workflow.
 
@@ -11,9 +11,9 @@ This is the unchanged nine-JSON configuration exported from the Ubuntu 24.04.5 Q
 | 00-teal-core.json | bash, less, vim.basic and installed TEAL executable paths |
 | 10-platform-trust.json | actual boot kernel/initrd paths, PAM, sudo, sshd and systemd executable paths |
 | 40-security-notification.json | mailer UID 999; adapt to actual UID if enabled |
-| management.json | START and NOTIFY without MPA; STOP, POLICY_UPDATE and FLUSH with one security_officer approval |
+| management.json | START and NOTIFY without MPA; STOP, POLICY_UPDATE, FLUSH and SHUTDOWN with one security_officer approval; GUARD_VERIFY for non-root admin/officer without MPA |
 
-The six files are loaded in bundle order. Keep the reference order and overlapping rules until their effects have been reviewed and retested. In particular, 31-enforce-prerequisites.json permits some sudo reads without registered login context. Do not claim mandatory login context for all management operations. Socket alias protection (RIM), full workstation ENFORCE, full unattended-upgrade regression, and approved WRITE regression remain outstanding. The optional mailer.json template is included separately from the unchanged nine JSON policy files; no notifications.json is needed in the tested configuration. SMTP credentials are not included. If notification delivery is not installed, remove 40-security-notification.json from the working bundle and omit that file when deploying; retain the socket-deny rule. This variant requires its own AUDIT verification. Never commit credentials or private BLS keys.
+The six files are loaded in bundle order. Keep the reference order and overlapping rules until their effects have been reviewed and retested. In particular, 31-enforce-prerequisites.json permits some sudo reads without registered login context. Management daemon commands require verified login context except STATUS and NETLINK_STATUS. This does not imply all local CLI commands or OS operations are session-bound. Socket alias protection (RIM), full workstation ENFORCE, full unattended-upgrade regression, and the specific approved SSH configuration WRITE test remain outstanding. The optional mailer.json template is included separately from the nine reference JSON policy files; no notifications.json is needed in the tested configuration. SMTP credentials are not included. If notification delivery is not installed, remove 40-security-notification.json from the working bundle and omit that file when deploying; retain the socket-deny rule. This variant requires its own AUDIT verification. Never commit credentials or private BLS keys.
 
 ## Optional email notifications
 

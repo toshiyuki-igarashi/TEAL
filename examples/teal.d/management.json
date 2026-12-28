@@ -34,6 +34,23 @@
         "enabled": false
       }
     },
+    "guard_verify": {
+      "description": "Verify the kernel Guard commitment against the compiled policy",
+      "initiator_roles": ["admin", "security_officer"],
+      "mpa": {
+        "enabled": false
+      }
+    },
+    "shutdown": {
+      "description": "Authorize orderly teald shutdown for maintenance",
+      "initiator_roles": ["admin"],
+      "mpa": {
+        "enabled": true,
+        "threshold": 1,
+        "approver_roles": ["security_officer"],
+        "timeout_minutes": 30
+      }
+    },
     "flush": {
       "description": "Invalidate cached tickets and pending approvals",
       "initiator_roles": ["admin"],

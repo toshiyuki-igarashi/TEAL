@@ -6,7 +6,7 @@ TEAL (Trusted Execution & Authorization Layer) demonstrates post-compromise exec
 
 ## 2. Environment and reference configuration
 
-Complete [the Build Guide](./build-teal-system.md) first. Verify the TEAL kernel, daemon READY, AUDIT mode, an independent recovery console and fresh administrator/approver login sessions. The reference is `examples/teal.d/` in the repository, exported from the Ubuntu 24.04.5 / Linux 6.8.12-teal QEMU guest after Test 17. It is a starting point for Server deployments, not a universal allowlist.
+Complete [the Build Guide](./build-teal-system.md) first. Verify the TEAL kernel, daemon READY, AUDIT mode, an independent recovery console and fresh administrator/approver login sessions. The reference is `examples/teal.d/` in the repository, derived from the Ubuntu 24.04.5 / Linux 6.8.12-teal QEMU guest after Test 17, with later management controls added for C5. It is a starting point for Server deployments, not a universal allowlist.
 
 ```text
 /etc/teal.d/
@@ -24,6 +24,8 @@ Complete [the Build Guide](./build-teal-system.md) first. Verify the TEAL kernel
 ```
 
 `bundle.json` (v1.0) specifies the policy files in load order; `roles.json` (v1.0) defines identity-to-role mappings; `management.json` defines initiators and approval quorums; policy files use v1.4. The optional mailer.json template and systemd units are supplied separately from the nine reference policy JSON files. SMTP credentials are never distributed.
+
+Record the actual TEAL commit and kernel release, installed daemon/CLI builds, service unit and drop-ins, policy bundle and Guard digest before validation. The C5c6 integration tests used the C5b5c kernel and READY protocol v8. The reference configuration is not identical to every later test configuration. An installed binary, a running process and a valid JSON file do not establish that the intended policy is active. Use section 8 to establish the runtime baseline.
 
 | Policy | Purpose |
 | --- | --- |
@@ -59,7 +61,7 @@ All six policies use server mode. To evaluate a workstation, consistently change
 
 ### 3.3 Ownership and permissions
 
-The initial installation commands are in the Build Guide. The active tree uses root:teal, directories 0750, files 0640, named read/traverse ACLs for the staging editor and teal-review group. Stage-init creates the editor-owned staging tree with teal-review, directory mode 2750 and file mode 0640 plus appropriate ACLs. Reviewers may read but not write the stage. Do not grant write access to the active tree or recursively copy/chmod an installed tree. DAC restrictions and TEAL policy both apply; a DAC permission does not imply TEAL authorization.
+The initial installation commands are in the Build Guide. In this reference installation, the active tree uses root:teal, directories 0750, files 0640, named read/traverse ACLs for the staging editor and teal-review group. Stage-init creates the editor-owned staging tree with teal-review, directory mode 2750 and file mode 0640 plus appropriate ACLs. Reviewers may read but not write the stage. Do not grant write access to the active tree or recursively copy/chmod an installed tree. DAC restrictions and TEAL policy both apply; a DAC permission does not imply TEAL authorization.
 
 ## 4. Administrator cryptographic identity
 
@@ -71,7 +73,7 @@ teal-cli keygen
 teal-cli register
 ```
 
-Generate a key only if a suitable key does not exist; protect the private key and never commit it. Re-register after daemon restart when necessary. Registration supplies a public key for signed commands; it does not grant roles, authenticate a PAM session or replace login. START, STOP, POLICY_UPDATE and approval decisions use signed commands in this implementation. FLUSH initiation and public-key registration are not yet covered by the same signature requirement; management login-context enforcement is planned. Do not assume every CLI command is signed or globally subject to PAM binding.
+Generate a key only if a suitable key does not exist; protect the private key and never commit it. Re-register after daemon restart when necessary. Registration supplies a public key for signed commands; it does not grant roles or replace a verified login. START, STOP, SHUTDOWN, POLICY_UPDATE, FLUSH, TICKET, APPROVE and DENY use signed requests. REGISTER is public-key registration, not the same signed decision protocol. Do not regenerate keys merely because the daemon restarted. A signature, a valid login context and permission for the requested operation are separate checks. Not every CLI command is signed.
 
 ## 5. Login context
 
@@ -85,7 +87,7 @@ PAM registration currently supports sshd, login and lightdm. The Build Guide con
 
 Server accepts recognized actual terminal names (console ttyN and SSH ptsN/pts/N). A detached terminal session does not satisfy the interactive requirement. Workstation also accepts a registered GUI session without a TTY. LightDM/XFCE X11 has been evaluated in AUDIT; other desktop stacks and workstation ENFORCE are not yet qualified. If both flags are set, both requirements apply. A session-bound-only rule does not require a TTY. SSH source constraints in roles.json can be expressed as `login_contexts: [{"uid": 1000, "allowed_ssh_sources": ["192.0.2.0/24"]}]` (documentation-only subnet; replace with the actual trusted network). Rule-specific source and authentication constraints must also match when specified. An absent SSH CIDR constraint is not an IP allowlist. Review GUI and local-console behavior separately.
 
-Logout removes registration; daemon restart invalidates old registrations and requires new trusted logins. Already issued Fast Path tickets are intentionally session-independent within their other binding, expiry, usage and epoch conditions; do not equate logout with ticket revocation. PAM peer lifetime races and management login-context enforcement remain open development tasks.
+Logout removes registration; daemon restart invalidates old registrations and requires new trusted logins. Already issued Fast Path tickets are intentionally session-independent within their other binding, expiry, usage and epoch conditions; do not equate logout with ticket revocation. Management login-context validation is implemented for daemon management commands: the peer UID must agree with the Login UID, the login must be registered and the interactive context and applicable restrictions must be valid. Only STATUS and NETLINK_STATUS are excluded from this daemon command gate; local CLI operations and kernel/DAC restrictions are separate. A sudo/su identity switch or a detached command is not a substitute for the required login. Reconnect after daemon restart and verify the actual context before requesting or approving operations. PAM/session lifecycle improvements do not constitute a general guarantee against PID, descriptor or namespace-related races; see the implementation-specific validation reports.
 
 ## 6. Policy evaluation and authoring
 
@@ -99,23 +101,31 @@ A request outside managed scope returns Pass (NotManaged). Within managed scope,
 | effect | allow, deny, need_approval, audit_only |
 | action.ops | Operations defined by the current schema |
 | pre_approval | Explicit ticket-related configuration; enabled=false alone does not disable normal ALLOW ticket caching in the current implementation |
-| max_uses | Fast Path uses, not including the original Slow Path permission |
+| max_uses | Reuse limit for normal cached ALLOW; MPA consumption and cache issuance depend on the operation and authorization path |
 | ticket_profile | Review silent_io, inherit and allow_nameless_ipc carefully; avoid enabling broad reuse for sensitive resources |
+
+Normal ALLOW and explicit TICKET are distinct. A rule may permit normal Fast Path caching even if pre_approval.enabled is false; disabling explicit pre-approval is not a general cache-disable switch. Review TTL, use limits and profiles together. For destructive or namespace-changing operations use the actual operation name: UNLINK is file unlink; DELETE covers directory removal (rmdir); RENAME has both source and destination. Do not substitute one for another or assume an approval covers a different destination.
+
+CONNECT for named UNIX-domain sockets is evaluated through Slow Path, including approved requests. Explicit endpoint rules must not produce reusable CONNECT file tickets. Abstract UNIX IPC caching is restricted to object-independent SubjectOnly ALLOW rules with an explicit SILENT_IO or NAMELESS_IPC profile, no origin script/applet, login-context or time constraints, and a pathless observation; the kernel also verifies the actual abstract UNIX address. Normal file tickets cannot seed CONNECT privileges. SILENT_IO, inheritance and directory preload have their own scopes; do not grant them simply to reduce logging. This is not IP/port policy enforcement or a guarantee against UNIX socket aliasing. Full TEAL-NET endpoint identity and recovery network controls are future work.
 
 Prefer exact resources and verified program identities, minimum operations and carefully scoped subjects. Review prefix/glob matching and rule overlaps. A named program path alone is not a guarantee of executable integrity. Use the current schemas under src/schema and daemon validation; a successful JSON parse or a neutral diff is not a security proof.
 
 ## 7. MPA and explicit pre-approval
 
-`need_approval` does not automatically generate a pending approval when an operation is attempted. Without a matching approved draft/ticket, the operation is denied immediately. There is no suspended process waiting for a human indefinitely.
+`need_approval` does not automatically generate a pending approval when an operation is attempted. In ENFORCE, without matching approval, the operation is denied immediately. There is no suspended process waiting for a human indefinitely.
+
+Explicit TICKET requires effect allow or need_approval, pre_approval.enabled=true, a positive TTL, a single action, exact origin_program (and exact origin_script if specified), and an exact object path for a standard rule. SubjectOnly is a separate scope, not a way to obtain arbitrary resource permissions. Other requester/context and approval checks still apply. A multi-action MPA rule is not a single explicit TICKET request; define narrowly scoped, independently reviewable operations when pre-approval is needed.
 
 The intended sequence is:
 
 1. An eligible requester runs `teal-cli ticket RULE_ID` from an authorized account. Check ticket eligibility, role, CLI access and rule constraints first.
 2. An independent security_officer runs `teal-cli list`, reviews the draft ID, target, rule and epoch, and uses `teal-cli approve DRAFT_ID` (or denies it). Check `teal-cli approve --help` against the installed version.
-3. The requester performs the approved operation; the daemon checks the draft and request context, hydrates the ticket when eligible and authorizes the operation within the configured scope.
-4. Verify expiration, use counts and audit evidence. Never treat approval for one rule as blanket permission.
+3. The requester performs the approved operation; the daemon checks the approved draft against the actual operation, context and epoch, authorizes within its scope, and may issue a kernel cache ticket only when eligible. For named UNIX CONNECT, approval is consumed through Slow Path rather than a CONNECT cache.
+4. Verify expiration, use counts and actual operation outcomes, including an unapproved target or destination and reuse beyond the authorized limit. Do not assume every successful Slow Path operation produces a TICKET_CONSUMED record, or that a TICKET_ISSUED record proves the later operation succeeded. Never treat approval for one rule as blanket permission.
 
 For a non-destructive negative test in the isolated guest, use `sudo /usr/bin/cat /etc/ssh/sshd_config` as the OS operator in ENFORCE; the reference denies the cat READ while permitting sshd and the generator. The Test 17 WRITE attempt without approval was also denied with Rule ID os-sshd-config. No approval was automatically queued. Do not use /etc/shadow as a demo target: it is not part of this reference. The positive MPA WRITE workflow for os-sshd-config (Test 17.10b) is outstanding; in particular the reference separates root's system_admin role from CLI-enabled admin users, so requester eligibility must be designed and validated before attempting that maintenance workflow. Use a disposable resource in an isolated test for positive MPA validation rather than modifying the live SSH configuration. Do not broaden CLI or role privileges merely to force a demo to work.
+
+C5b5 verified positive and negative MPA cases for disposable RENAME, UNLINK, directory DELETE and named UNIX CONNECT targets, including destination isolation and one-use CONNECT approval. These results are operation-specific; they do not qualify the separate SSH configuration WRITE workflow. See [C5b5 verification](./specs.jp/TEAL_開発ドキュメント/C5b5-verification-report.md).
 
 ## 8. Management operations
 
@@ -123,14 +133,36 @@ For a non-destructive negative test in the isolated guest, use `sudo /usr/bin/ca
 | --- | --- | --- |
 | start | admin; no MPA | Enter ENFORCE |
 | stop | admin; one security_officer approval | Return to AUDIT, not daemon termination |
-| shutdown | configured non-root initiator; independent non-root MPA approver(s) | Stop teald after ordered cleanup (requires AUDIT and verified READY) |
-| status / list | Inspect current CLI access policy | Inspect state / pending requests |
+| shutdown | admin; one independent non-root security_officer approval | Stop teald after ordered cleanup (requires AUDIT and verified READY) |
+| status | Daemon login-context gate not applied; CLI/DAC/LSM restrictions still apply | Inspect state and queue health |
+| list | Authorized management login and command access | Inspect pending requests |
+| guard-verify | Explicit guard_verify control; admin or security_officer; non-root; no MPA | Verify active Guard against the compiled policy |
 | stage-init / diff | admin for stage creation; review access for diff | Prepare / review policy |
 | policy-update | admin; one security_officer approval | Apply reviewed policy in AUDIT |
 | flush | admin; one security_officer approval | Invalidate cached tickets and pending approvals; advance epoch, retain mode |
 | notify | admin; no MPA | Notification management/listing; check installed CLI help |
 
-Run commands directly as the assigned user, not through sudo. Example STOP: admin runs `teal-cli stop`, officer runs `teal-cli list` and `teal-cli approve stop AUDIT_ID`. FLUSH approval uses `teal-cli approve flush AUDIT_ID`. Verify mode, epoch, queue lengths, drops and pending requests after each operation. FLUSH is not network isolation, session revocation or revocation of already-open file descriptors/connections.
+Run commands directly as the assigned user, not through sudo. These are reference settings, not universal privileges. The reference management.json includes the optional guard_verify and shutdown controls explicitly. Existing deployments must review and install any missing controls through section 9, not directly edit the active configuration. GUARD_VERIFY requires an explicitly authorized non-root UID with a verified management login and MPA disabled. SHUTDOWN requires MPA enabled and a feasible quorum independent of the initiator; root must not be an eligible initiator or approver. Policy validation rejects invalid control configurations.
+
+Example STOP: admin runs `teal-cli stop`, officer runs `teal-cli list` and `teal-cli approve stop AUDIT_ID`. FLUSH approval uses `teal-cli approve flush AUDIT_ID`. Verify mode, epoch, queue lengths, drops and pending requests after each operation. FLUSH is not network isolation, session revocation or revocation of already-open file descriptors/connections.
+
+For ordinary operation and after each management transition, use an authorized admin or officer session (Bash; pipefail preserves a guard-verify error even when jq runs):
+
+```bash
+set -o pipefail
+teal-cli status
+teal-cli guard-verify | jq 'del(.manifest.entries)'
+teal-cli list
+```
+
+Check all of the following before declaring the intended state ready:
+
+- status=ok, intended is_enforce and kernel runtime_mode (0 AUDIT, 1 ENFORCE), is_storming=false and daemon_ready=true.
+- current_epoch, guard_epoch, last_epoch and policy_epoch agree with the status epoch; guard_state=READY, staged=false and verified=true.
+- kernel active_sha256 equals manifest sha256. Compare expected_entry_count and digest with the reviewed compilation for this deployment; the entries are the daemon's canonical manifest, not a dump of kernel entries. Digest agreement verifies synchronization, not semantic policy correctness.
+- Queue lengths settle after workload quiescence, no unexplained increase in drops, and pending requests are consistent with the intended operation. Do not assume a busy system always has empty queues.
+
+A PENDING response is not completion. For approved commands, observe the resulting state and audit records, and investigate a rejected command, an epoch/digest mismatch or an unexpected restart before continuing. A successful START does not replace the pre-deployment review in section 10.
 
 ### 8.1. Planned teald shutdown and maintenance
 
@@ -209,7 +241,7 @@ before production deployment.
 
 ## 9. Updating policy after installation
 
-Use an authenticated admin login. At present ENFORCE policy replacement involving Guard is rejected because the epoch-bound decision barrier is not implemented. Arrange an approved maintenance window and alternative protection, and use the MPA STOP workflow to enter AUDIT before updating. Never bypass the restriction.
+First validate the exact proposed change in a separate representative environment following section 10. Use an authenticated admin login. The current implementation rejects ENFORCE policy replacement involving Guard; do not bypass the restriction. Arrange an approved maintenance window, independently restrict network access to trusted maintenance sources, retain an independent recovery console and quiesce ordinary workloads before using MPA STOP to enter AUDIT. TEAL-NET does not currently automate this restriction. Record the known-good policy, installed versions, status, Guard digest and available recovery materials before changing anything.
 
 ```bash
 teal-cli stage-init
@@ -228,11 +260,11 @@ chmod --reference="$REF" "$NEW"
 getfacl -a "$REF" | setfacl --set-file=- "$NEW"
 ```
 
-Add new policy files to the staged bundle explicitly. Do not use `stage-init --force` unless intentionally discarding earlier staging edits. The independent reviewer inspects the staged files and diff, then runs `teal-cli list` and `teal-cli approve policy_update AUDIT_ID STAGED_HASH`, using the actual pending ID and hash. Verify successful response, epoch advancement, no pending request, Guard READY and active file/ACL integrity. Known diff limitations include some role/login-context and management changes; inspect JSON differences as well as the CLI classification. Repeat validation of affected operations before START.
+Add new policy files to the staged bundle explicitly. Do not use `stage-init --force` unless intentionally discarding earlier staging edits. The independent reviewer inspects the staged files and diff, then runs `teal-cli list` and `teal-cli approve policy_update AUDIT_ID STAGED_HASH`, using the actual pending ID and hash. Verify the approval response, epoch advancement, no remaining request for this update, matching epochs, Guard READY and digest agreement, and active file/ACL integrity. Compare the active policy and resulting Guard with the reviewed configuration for this installation. Do not infer success solely from approval or from an unchanged entry count. Known diff limitations include some role/login-context and management changes; inspect JSON differences as well as the CLI classification. Repeat validation of affected operations before START, then check ENFORCE and a bounded set of safe positive and negative checks. Keep maintenance restrictions until verification succeeds. If the update is rejected or checks fail, record the outcome, inspect actual state and restore a reviewed known-good configuration through the same authorized staging/update procedure where available; do not overwrite the active tree. If recovery is not possible through normal controls, keep isolation and use the recovery procedure. Do not release the system merely because a policy file was restored.
 
 ## 10. AUDIT validation and ENFORCE readiness
 
-Use several days to several weeks of representative AUDIT operation, judging readiness by coverage, not elapsed time. In AUDIT, ACCESS_ALLOWED is the actual result, while a DENY policy decision signals a potential ENFORCE failure. Classify intended denials, unintended denials of legitimate operations and unexplained decisions. Do not turn every denial into an allow rule.
+Before initial production deployment and before changes to TEAL, policy/roles, the OS/kernel, application or service configuration, prepare a separate environment representative of the intended production configuration. Validate the proposed configuration there before introducing it into production. Use several days to several weeks of representative AUDIT operation as appropriate, judging readiness by workload coverage, not elapsed time. In AUDIT, an ACCESS_ALLOWED event can contain DENY or NEEDAPPROVAL as the evaluated policy decision: TEAL does not enforce that denial in AUDIT. The syscall can still fail for other OS or application reasons. Confirm actual operation results separately, and do not use startup DRAIN as representative AUDIT. Classify intended denials, unintended denials of legitimate operations and unexplained decisions. Do not turn every denial into an allow rule.
 
 | Area | Required representative tests |
 | --- | --- |
@@ -240,12 +272,14 @@ Use several days to several weeks of representative AUDIT operation, judging rea
 | Login | Fresh SSH, console, supported GUI, sudo, detached/unregistered sessions |
 | Scheduled tasks | cron, systemd timers, log rotation, backups and restore |
 | Updates | unattended upgrades, manual updates, shared-library updates, daemon-reload/reexec and service restart |
-| Management | START/STOP, policy review/update, FLUSH, MPA positive and negative paths |
+| Management | START/STOP, GUARD_VERIFY, policy review/update, FLUSH, SHUTDOWN, MPA positive and negative paths |
 | Recovery | OS and daemon restart, new login, independent console, evidence collection |
-| Protection | Unauthorized reads/writes/deletion and other implemented hooks; ticket expiration and epoch invalidation |
+| Protection | Authorized and unauthorized READ/WRITE, UNLINK, DELETE, source/destination RENAME and named UNIX CONNECT as applicable; ticket expiration, usage and epoch invalidation; login and role boundaries |
 | Evidence | Audit accuracy, notification delivery, queue/drops and load |
 
-Exercise infrequent operations deliberately in an isolated representative environment. Record commit, OS/kernel, policy hash, epoch, time, actual outcome, rule ID, decision, evidence and pass/fail. Fix legitimate unexpected denials using minimum permissions and review; verify attack/negative cases separately. Before production deployment, run ENFORCE in the test environment and verify both legitimate operations and intended protection. Only then authorize production activation. Unresolved serious availability problems, unexplained decisions or unverified critical operations block readiness. No finite test can guarantee all future update behavior; revalidate after changes. Do not leave security updates disabled indefinitely.
+For each critical resource and operation in scope, define a positive case (legitimate operation, including approved MPA where required) and a negative case (unapproved, wrong subject/target or otherwise forbidden operation). In AUDIT confirm the evaluated policy decision; in ENFORCE confirm actual success or denial and the corresponding evidence. Confirm that necessary system and application operations remain available. Use disposable test resources and endpoints; avoid destructive tests on production boot, PAM, SSH or business data.
+
+Exercise infrequent operations deliberately in an isolated representative environment. Record commit, OS/kernel, policy hash, epoch, time, actual outcome, rule ID, decision, evidence and pass/fail. Fix legitimate unexpected denials using minimum permissions and review; verify attack/negative cases separately. Before production deployment, run ENFORCE in the test environment and verify both legitimate operations and intended protection. Only then authorize production activation, with an independent review of the exact change and test results. After deployment, repeat safe targeted verification of the actual installed configuration, mode, Guard, management login and monitoring before restoring normal access. Record the tested configuration identity, any exclusions and known limitations; a test on a different policy or kernel is not evidence of readiness. Unresolved serious availability problems, unexplained decisions or unverified critical operations block readiness. No finite test can guarantee all future update behavior; revalidate after changes. Do not leave security updates disabled indefinitely.
 
 ### Case study: Test 17 (SSH recovery)
 
@@ -353,7 +387,7 @@ A pragmatic workflow for creating policy rules is as follows:
 4. Run schema validation and dry-run checks.
 5. Apply the reviewed rules through the normal MPA-protected policy update workflow.
 
-Generated policies are drafts only. They must be reviewed, minimized, validated, and approved before being installed under `/etc/teal.d/policies/`.
+Generated policies are drafts only. A denial is not evidence that permission should be granted. Separate legitimate workload requirements from intended denials and unexplained events; review the actual operation, subject, target, and relevant policy and context. Validate candidate rules in the separate representative environment and apply them through the authorized staging workflow in section 9. Never copy generated drafts directly into the active policy tree.
 
 ```bash
 # Generate allow-rule candidates from recent denied or unmanaged events
