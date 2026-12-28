@@ -95,6 +95,7 @@ enum teal_nl_commands {
     TEAL_CMD_GUARD_ABORT = 13,
     TEAL_CMD_GUARD_STATUS = 14,
     TEAL_CMD_DAEMON_READY = 15, /* Epoch/Guard-bound recovery completion */
+    TEAL_CMD_INFO_STATUS = 16, /* optional read-only INFO statistics */
     __TEAL_CMD_MAX,
 };
 #define TEAL_CMD_MAX (__TEAL_CMD_MAX - 1)
@@ -104,7 +105,67 @@ enum teal_info_evt {
     TEAL_INFO_TICKET_CONSUMED = 0,
     TEAL_INFO_TICKET_EXPIRED = 1,
     TEAL_INFO_EPOCH_MISMATCH = 2,
+    TEAL_INFO_EVT_COUNT,
 };
+
+/* C5e2: count selected observations, not all successful operations.
+ * The counters are boot-lifetime and never reset on daemon/epoch changes.
+ * Wire order is fixed by INFO_STATUS schema v1.
+ */
+enum teal_info_counter {
+    TEAL_INFO_ELIGIBLE = 0,
+    TEAL_INFO_SENT_OK,
+    TEAL_INFO_CONTEXT_ALLOC_FAILED,
+    TEAL_INFO_NO_RECEIVER,
+    TEAL_INFO_SKB_ALLOC_FAILED,
+    TEAL_INFO_ENCODE_FAILED,
+    TEAL_INFO_UNICAST_FAILED,
+    TEAL_INFO_COUNTER_COUNT,
+};
+
+#define TEAL_INFO_STATUS_VERSION 1U
+
+struct teal_info_stats {
+    atomic64_t value[TEAL_INFO_COUNTER_COUNT];
+};
+
+static struct teal_info_stats teal_info_stats[TEAL_INFO_EVT_COUNT];
+
+static inline void teal_info_count(struct teal_info_stats *stats,
+                                   enum teal_info_evt evt,
+                                   enum teal_info_counter counter)
+{
+    atomic64_inc(&stats[evt].value[counter]);
+}
+
+/* Preserve the original send return code, count exactly one terminal
+ * outcome at its actual failure stage (not by guessing from errno).
+ */
+static inline int teal_info_send_result(struct teal_info_stats *stats,
+                                        enum teal_info_evt evt,
+                                        enum teal_info_counter counter,
+                                        int rc)
+{
+    teal_info_count(stats, evt, counter);
+    return rc;
+}
+
+static inline enum teal_info_counter teal_info_unicast_result(int rc)
+{
+    return rc ? TEAL_INFO_UNICAST_FAILED : TEAL_INFO_SENT_OK;
+}
+
+static void teal_info_read_counters(
+    const struct teal_info_stats stats[TEAL_INFO_EVT_COUNT],
+    u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT])
+{
+    int evt, counter;
+
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++)
+        for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
+            values[evt][counter] = (u64)atomic64_read(
+                &stats[evt].value[counter]);
+}
 
 /*
  * 2. 属性定義 (Attributes / TLV)
@@ -180,6 +241,32 @@ enum teal_nl_attrs {
     TEAL_ATTR_KERNEL_EPOCH = 60, /* u32: epoch at decision commit */
     TEAL_ATTR_EVENT_TIME_NS = 61, /* u64: CLOCK_REALTIME at evidence point */
     TEAL_ATTR_REQ_EPOCH = 62, /* u32: READY epoch at REQ admission, 0 if unavailable */
+    TEAL_ATTR_INFO_STATUS_VERSION = 63, /* u16 */
+    TEAL_ATTR_INFO_STATUS_RX_PORTID = 64, /* u32 */
+    TEAL_ATTR_INFO_STATUS_GENERATION = 65, /* u64 */
+    TEAL_ATTR_INFO_STATUS_BEGIN_NS = 66, /* u64 */
+    TEAL_ATTR_INFO_STATUS_END_NS = 67, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_ELIGIBLE = 68, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_SENT_OK = 69, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_CONTEXT_ALLOC_FAILED = 70, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_NO_RECEIVER = 71, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_SKB_ALLOC_FAILED = 72, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_ENCODE_FAILED = 73, /* u64 */
+    TEAL_ATTR_INFO_CONSUMED_UNICAST_FAILED = 74, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_ELIGIBLE = 75, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_SENT_OK = 76, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_CONTEXT_ALLOC_FAILED = 77, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_NO_RECEIVER = 78, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_SKB_ALLOC_FAILED = 79, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_ENCODE_FAILED = 80, /* u64 */
+    TEAL_ATTR_INFO_EXPIRED_UNICAST_FAILED = 81, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_ELIGIBLE = 82, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_SENT_OK = 83, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_CONTEXT_ALLOC_FAILED = 84, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_NO_RECEIVER = 85, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_SKB_ALLOC_FAILED = 86, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_ENCODE_FAILED = 87, /* u64 */
+    TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED = 88, /* u64 */
     __TEAL_ATTR_MAX,
 };
 #define TEAL_ATTR_MAX (__TEAL_ATTR_MAX - 1)
@@ -239,6 +326,32 @@ static const struct nla_policy teal_nl_policy[TEAL_ATTR_MAX + 1] = {
     [TEAL_ATTR_RECOVERY_STATE] = { .type = NLA_U8 },
     [TEAL_ATTR_READY_VERSION] = { .type = NLA_U16 },
     [TEAL_ATTR_REQ_EPOCH] = { .type = NLA_U32 },
+    [TEAL_ATTR_INFO_STATUS_VERSION] = { .type = NLA_U16 },
+    [TEAL_ATTR_INFO_STATUS_RX_PORTID] = { .type = NLA_U32 },
+    [TEAL_ATTR_INFO_STATUS_GENERATION] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_STATUS_BEGIN_NS] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_STATUS_END_NS] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_ELIGIBLE] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_SENT_OK] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_CONTEXT_ALLOC_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_NO_RECEIVER] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_SKB_ALLOC_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_ENCODE_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_CONSUMED_UNICAST_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_ELIGIBLE] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_SENT_OK] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_CONTEXT_ALLOC_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_NO_RECEIVER] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_SKB_ALLOC_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_ENCODE_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_EXPIRED_UNICAST_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_ELIGIBLE] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_SENT_OK] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_CONTEXT_ALLOC_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_NO_RECEIVER] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_SKB_ALLOC_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_ENCODE_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED] = { .type = NLA_U64 },
 };
 
 struct teal_request {
@@ -296,6 +409,7 @@ static int teal_nl_recv_guard_add(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_guard_abort(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_guard_status(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_daemon_ready(struct sk_buff *skb, struct genl_info *info);
+static int teal_nl_recv_info_status(struct sk_buff *skb, struct genl_info *info);
 static void teal_guard_discard_staging(void);
 static int teal_guard_failure_decision(const struct teal_request *req,
                                        const char *reason, int send_rc);
@@ -310,61 +424,77 @@ static const struct genl_ops teal_nl_ops[] = {
         .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
         .doit = teal_nl_recv_register,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_APPROVE,
         .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
         .doit = teal_nl_recv_approve,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_DENY,
         .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
         .doit = teal_nl_recv_deny,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_TICKET_ADD,
         .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
         .doit = teal_nl_recv_ticket_add,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_MODE_SWITCH,
         .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
         .doit = teal_nl_recv_mode_switch,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_POLICY_UPDATE,
         .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
         .doit = teal_nl_recv_policy_update,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     /* New Guard commands deliberately use strict attribute validation. */
     {
         .cmd = TEAL_CMD_GUARD_BEGIN,
         .doit = teal_nl_recv_guard_begin,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_GUARD_ADD,
         .doit = teal_nl_recv_guard_add,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_GUARD_ABORT,
         .doit = teal_nl_recv_guard_abort,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_GUARD_STATUS,
         .doit = teal_nl_recv_guard_status,
         .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
     },
     {
         .cmd = TEAL_CMD_DAEMON_READY,
         .doit = teal_nl_recv_daemon_ready,
+        .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_REQ_EPOCH,
+    },
+    {
+        .cmd = TEAL_CMD_INFO_STATUS,
+        .doit = teal_nl_recv_info_status,
         .policy = teal_nl_policy,
     },
 };
@@ -380,7 +510,7 @@ static struct genl_family teal_nl_family = {
     .module = THIS_MODULE,
     .ops = teal_nl_ops,
     .n_ops = ARRAY_SIZE(teal_nl_ops),
-    .resv_start_op = __TEAL_CMD_MAX,
+    .resv_start_op = TEAL_CMD_INFO_STATUS,
 };
 
 /* tealdのポートID (0は未接続状態) */
@@ -1356,6 +1486,43 @@ static bool teal_ticket_consumption_logged(const struct teal_ticket_add_payload 
             (ticket->audit_flags == 0 && uses == 0));
 }
 
+/* Flat u64 TLVs: contiguous groups in schema-v1 wire order.
+ * UNSPEC is reserved exclusively for alignment padding in this reply.
+ */
+static int teal_info_put_counters(
+    struct sk_buff *reply,
+    const u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT])
+{
+    int evt, counter;
+
+    BUILD_BUG_ON(TEAL_ATTR_INFO_EXPIRED_ELIGIBLE !=
+                 TEAL_ATTR_INFO_CONSUMED_ELIGIBLE + TEAL_INFO_COUNTER_COUNT);
+    BUILD_BUG_ON(TEAL_ATTR_INFO_MISMATCH_ELIGIBLE !=
+                 TEAL_ATTR_INFO_EXPIRED_ELIGIBLE + TEAL_INFO_COUNTER_COUNT);
+    BUILD_BUG_ON(TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED !=
+                 TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
+                 TEAL_INFO_EVT_COUNT * TEAL_INFO_COUNTER_COUNT - 1);
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++)
+        for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
+            if (nla_put_u64_64bit(reply, TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
+                                 evt * TEAL_INFO_COUNTER_COUNT + counter,
+                                 values[evt][counter], TEAL_ATTR_UNSPEC))
+                return -EMSGSIZE;
+    return 0;
+}
+
+/* Called only after the existing INFO selection predicate succeeds. */
+static struct teal_log_entry *teal_info_alloc_log(enum teal_info_evt evt)
+{
+    struct teal_log_entry *log;
+
+    teal_info_count(teal_info_stats, evt, TEAL_INFO_ELIGIBLE);
+    log = kmalloc(sizeof(*log), GFP_ATOMIC);
+    if (!log)
+        teal_info_count(teal_info_stats, evt, TEAL_INFO_CONTEXT_ALLOC_FAILED);
+    return log;
+}
+
 /* ticket is immutable apart from uses_left and kept alive by RCU or the
  * update mutex. Never source the generation from send-time daemon state. */
 static void teal_fill_ticket_info(struct teal_log_entry *log,
@@ -1426,7 +1593,12 @@ static int handle_approve_deny(const struct genl_info *info, u64 id,
              * the pending list. Never dereference req after unlock/wakeup. */
             audit_portid = (u32)atomic_read(&teal_daemon_rx_portid);
             event_time_ns = ktime_get_real_ns();
+            teal_info_count(teal_info_stats, TEAL_INFO_EPOCH_MISMATCH,
+                            TEAL_INFO_ELIGIBLE);
             audit_req = kmemdup(req, sizeof(*req), GFP_ATOMIC);
+            if (!audit_req)
+                teal_info_count(teal_info_stats, TEAL_INFO_EPOCH_MISMATCH,
+                                TEAL_INFO_CONTEXT_ALLOC_FAILED);
         }
         break;
     }
@@ -2335,7 +2507,94 @@ static void teal_c5b5c_abstract_scope_kunit(struct kunit *test)
                        (struct sockaddr *)&inet6, sizeof(inet6)));
 }
 
+static void teal_info_accounting_kunit(struct kunit *test)
+{
+    struct teal_info_stats stats[TEAL_INFO_EVT_COUNT] = {};
+    u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT];
+    u64 terminal;
+    int evt, counter;
+
+    /* Synthetic observations exercise independent 64-bit counters,
+     * including an incomplete in-flight observation.
+     */
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++) {
+        for (counter = TEAL_INFO_SENT_OK;
+             counter < TEAL_INFO_COUNTER_COUNT; counter++) {
+            int rc = counter == TEAL_INFO_SENT_OK ? 0 : -ENOMEM;
+
+            teal_info_count(stats, evt, TEAL_INFO_ELIGIBLE);
+            KUNIT_EXPECT_EQ(test, teal_info_send_result(stats, evt,
+                                                       counter, rc), rc);
+        }
+        teal_info_count(stats, evt, TEAL_INFO_ELIGIBLE);
+    }
+    teal_info_read_counters(stats, values);
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++) {
+        terminal = 0;
+        for (counter = TEAL_INFO_SENT_OK;
+             counter < TEAL_INFO_COUNTER_COUNT; counter++) {
+            KUNIT_EXPECT_EQ(test, values[evt][counter], 1ULL);
+            terminal += values[evt][counter];
+        }
+        KUNIT_EXPECT_EQ(test, values[evt][TEAL_INFO_ELIGIBLE],
+                        terminal + 1);
+        teal_info_send_result(stats, evt, TEAL_INFO_SENT_OK, 0);
+    }
+    teal_info_read_counters(stats, values);
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++) {
+        terminal = 0;
+        for (counter = TEAL_INFO_SENT_OK;
+             counter < TEAL_INFO_COUNTER_COUNT; counter++)
+            terminal += values[evt][counter];
+        KUNIT_EXPECT_EQ(test, values[evt][TEAL_INFO_ELIGIBLE], terminal);
+    }
+    KUNIT_EXPECT_EQ(test, teal_info_unicast_result(0), TEAL_INFO_SENT_OK);
+    KUNIT_EXPECT_EQ(test, teal_info_unicast_result(-ENOMEM),
+                    TEAL_INFO_UNICAST_FAILED);
+    KUNIT_EXPECT_EQ(test, teal_info_unicast_result(-ESRCH),
+                    TEAL_INFO_UNICAST_FAILED);
+}
+
+static void teal_info_wire_kunit(struct kunit *test)
+{
+    u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT];
+    struct sk_buff *skb;
+    struct nlattr *attr;
+    int evt, counter, id;
+
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++)
+        for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
+            values[evt][counter] = (1ULL << 40) + evt * 100 + counter;
+
+    skb = alloc_skb(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, skb);
+    KUNIT_EXPECT_EQ(test, teal_info_put_counters(skb, values), 0);
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++) {
+        for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++) {
+            id = TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
+                 evt * TEAL_INFO_COUNTER_COUNT + counter;
+            attr = nla_find((const struct nlattr *)skb->data, skb->len, id);
+            KUNIT_EXPECT_NOT_NULL(test, attr);
+            if (attr) {
+                KUNIT_EXPECT_EQ(test, nla_len(attr), (int)sizeof(u64));
+                KUNIT_EXPECT_EQ(test, nla_get_u64(attr),
+                                values[evt][counter]);
+            }
+        }
+    }
+    kfree_skb(skb);
+
+    skb = alloc_skb(0, GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, skb);
+    /* Force the encoder's first TLV to exceed the remaining tailroom. */
+    skb_put(skb, skb_tailroom(skb));
+    KUNIT_EXPECT_EQ(test, teal_info_put_counters(skb, values), -EMSGSIZE);
+    kfree_skb(skb);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_info_accounting_kunit),
+    KUNIT_CASE(teal_info_wire_kunit),
     KUNIT_CASE(teal_c5b5c_abstract_scope_kunit),
     KUNIT_CASE(teal_c4b_ticket_info_snapshot_kunit),
     KUNIT_CASE(teal_approve_epoch_status_kunit),
@@ -2784,6 +3043,73 @@ out_ticket:
     mutex_unlock(&teal_ticket_update_mutex);
     mutex_unlock(&teal_daemon_lifecycle_mutex);
     return rc;
+}
+
+/* Optional diagnostics: no READY requirement, no state change, no INFO
+ * accounting for the control reply. The request carries no attributes.
+ * Snapshot bounds are monotonic; counter reads are individually atomic,
+ * not a globally atomic snapshot. Registration metadata is coherent.
+ */
+static int teal_nl_recv_info_status(struct sk_buff *skb, struct genl_info *info)
+{
+    u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT];
+    struct teal_daemon_owner *owner;
+    struct sk_buff *reply;
+    unsigned long flags;
+    u64 begin_ns, end_ns, generation;
+    u32 epoch, rx_portid;
+    u8 ready;
+    void *hdr;
+    int rc;
+
+    if (!info || nlmsg_len(info->nlhdr) != GENL_HDRLEN)
+        return -EINVAL;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    if (rc) {
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+        return rc;
+    }
+    owner = rcu_dereference_protected(teal_current_daemon_owner,
+                         lockdep_is_held(&teal_daemon_state_lock));
+    generation = owner->generation;
+    epoch = (u32)atomic_read(&teal_current_epoch);
+    ready = (u8)atomic_read(&teal_daemon_ready);
+    rx_portid = (u32)atomic_read(&teal_daemon_rx_portid);
+    begin_ns = ktime_get_ns();
+    teal_info_read_counters(teal_info_stats, values);
+    end_ns = ktime_get_ns();
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+
+    reply = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+    if (!reply)
+        return -ENOMEM;
+    hdr = genlmsg_put_reply(reply, info, &teal_nl_family, 0,
+                            TEAL_CMD_INFO_STATUS);
+    if (!hdr)
+        goto out_free;
+    if (nla_put_u16(reply, TEAL_ATTR_INFO_STATUS_VERSION,
+                    TEAL_INFO_STATUS_VERSION) ||
+        nla_put_u32(reply, TEAL_ATTR_EPOCH, epoch) ||
+        nla_put_u8(reply, TEAL_ATTR_RECOVERY_STATE, ready) ||
+        nla_put_u32(reply, TEAL_ATTR_INFO_STATUS_RX_PORTID, rx_portid) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_GENERATION,
+                         generation, TEAL_ATTR_UNSPEC) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_BEGIN_NS,
+                         begin_ns, TEAL_ATTR_UNSPEC) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_END_NS,
+                         end_ns, TEAL_ATTR_UNSPEC) ||
+        teal_info_put_counters(reply, values)) {
+        genlmsg_cancel(reply, hdr);
+        goto out_free;
+    }
+    genlmsg_end(reply, hdr);
+    return genlmsg_reply(reply, info);
+
+out_free:
+    nlmsg_free(reply);
+    return -EMSGSIZE;
 }
 
 /* The new daemon has finished Guard COMMIT and started its workers.
@@ -3554,12 +3880,15 @@ static int teal_genl_send_epoch_mismatch(const struct teal_request *req,
 {
     struct sk_buff *skb;
     void *hdr;
+    int rc;
 
     if (!portid)
-        return -ENOTCONN;
+        return teal_info_send_result(teal_info_stats, TEAL_INFO_EPOCH_MISMATCH,
+                                     TEAL_INFO_NO_RECEIVER, -ENOTCONN);
     skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
     if (!skb)
-        return -ENOMEM;
+        return teal_info_send_result(teal_info_stats, TEAL_INFO_EPOCH_MISMATCH,
+                                     TEAL_INFO_SKB_ALLOC_FAILED, -ENOMEM);
     hdr = genlmsg_put(skb, 0, atomic_inc_return(&teal_nl_seq),
                       &teal_nl_family, 0, TEAL_CMD_INFO);
     if (!hdr)
@@ -3581,10 +3910,13 @@ static int teal_genl_send_epoch_mismatch(const struct teal_request *req,
         nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, req->new_target_ino, TEAL_ATTR_UNSPEC))
         goto fail;
     genlmsg_end(skb, hdr);
-    return genlmsg_unicast(&init_net, skb, portid);
+    rc = genlmsg_unicast(&init_net, skb, portid);
+    return teal_info_send_result(teal_info_stats, TEAL_INFO_EPOCH_MISMATCH,
+                                 teal_info_unicast_result(rc), rc);
 fail:
     nlmsg_free(skb);
-    return -EMSGSIZE;
+    return teal_info_send_result(teal_info_stats, TEAL_INFO_EPOCH_MISMATCH,
+                                 TEAL_INFO_ENCODE_FAILED, -EMSGSIZE);
 }
 
 /*
@@ -3696,26 +4028,30 @@ static int teal_genl_send_info(struct teal_log_entry *log)
     struct sk_buff *skb;
     void *hdr;
     u32 portid = atomic_read(&teal_daemon_rx_portid);
+    enum teal_info_evt evt = log->type == TICKET_CONSUMED ?
+                             TEAL_INFO_TICKET_CONSUMED :
+                             TEAL_INFO_TICKET_EXPIRED;
     int rc;
 
     if (portid == 0)
-        return -ESRCH;
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_NO_RECEIVER, -ESRCH);
 
     /* Fast Path から呼ばれるため、GFP_ATOMIC で高速に確保 */
     skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
     if (!skb)
-        return -ENOMEM;
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_SKB_ALLOC_FAILED, -ENOMEM);
 
     hdr = genlmsg_put(skb, 0, atomic_inc_return(&teal_nl_seq), &teal_nl_family, 0, TEAL_CMD_INFO);
     if (!hdr) {
         nlmsg_free(skb);
-        return -EMSGSIZE;
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_ENCODE_FAILED, -EMSGSIZE);
     }
 
     /* v7 INFO: all fields are mandatory; never send a partial observation. */
-    if (nla_put_u8(skb, TEAL_ATTR_INFO_EVT,
-                   log->type == TICKET_CONSUMED ? TEAL_INFO_TICKET_CONSUMED :
-                                                  TEAL_INFO_TICKET_EXPIRED) ||
+    if (nla_put_u8(skb, TEAL_ATTR_INFO_EVT, evt) ||
         nla_put_u64_64bit(skb, TEAL_ATTR_TICKET_ID, log->ticket_id, TEAL_ATTR_UNSPEC) ||
         nla_put_u32(skb, TEAL_ATTR_EPOCH, log->epoch) ||
         nla_put_u64_64bit(skb, TEAL_ATTR_EVENT_TIME_NS, log->event_time_ns, TEAL_ATTR_UNSPEC) ||
@@ -3729,13 +4065,15 @@ static int teal_genl_send_info(struct teal_log_entry *log)
         nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, log->new_obj_ino, TEAL_ATTR_UNSPEC)) {
         genlmsg_cancel(skb, hdr);
         nlmsg_free(skb);
-        return -EMSGSIZE;
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_ENCODE_FAILED, -EMSGSIZE);
     }
 
     genlmsg_end(skb, hdr);
 
     rc = genlmsg_unicast(&init_net, skb, portid);
-    return rc;
+    return teal_info_send_result(teal_info_stats, evt,
+                                 teal_info_unicast_result(rc), rc);
 }
 
 // --- LSM フック実装 ---
@@ -3946,7 +4284,8 @@ static bool __check_ticket_for_inode(struct inode *target_inode, enum teal_event
                 break;
 
             if (teal_ticket_consumption_logged(ticket, current_uses)) {
-                struct teal_log_entry *log = kmalloc(sizeof(*log), GFP_ATOMIC);
+                struct teal_log_entry *log =
+                    teal_info_alloc_log(TEAL_INFO_TICKET_CONSUMED);
                 if (log) {
                     teal_fill_ticket_info(log, ticket, TICKET_CONSUMED,
                                           (u32)current_uses, event_time_ns);
@@ -4052,7 +4391,7 @@ static void teal_gc_worker(struct work_struct *work)
             ticket->ticket_id != 0 &&
             ticket->audit_flags != 1) {
 
-            log = kmalloc(sizeof(*log), GFP_ATOMIC);
+            log = teal_info_alloc_log(TEAL_INFO_TICKET_EXPIRED);
 
             if (log) {
                 memset(log, 0, sizeof(*log));
@@ -4634,7 +4973,7 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
                 break;
 
             if (teal_ticket_consumption_logged(ticket, current_uses)) {
-                log = kmalloc(sizeof(*log), GFP_ATOMIC);
+                log = teal_info_alloc_log(TEAL_INFO_TICKET_CONSUMED);
                 if (log) {
                     teal_fill_ticket_info(log, ticket, TICKET_CONSUMED,
                                           (u32)current_uses, event_time_ns);
