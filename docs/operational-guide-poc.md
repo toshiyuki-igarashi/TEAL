@@ -164,80 +164,131 @@ Check all of the following before declaring the intended state ready:
 
 A PENDING response is not completion. For approved commands, observe the resulting state and audit records, and investigate a rejected command, an epoch/digest mismatch or an unexpected restart before continuing. A successful START does not replace the pre-deployment review in section 10.
 
-### 8.1. Planned teald shutdown and maintenance
+### 8.1. Planned maintenance and authorized teald shutdown
 
-Use the same restricted operating environment for maintenance and incident
-recovery. Before lowering ENFORCE, independently restrict network access to
-the approved maintenance SSH source and retain a trusted console. Do not
-rely on TEAL-NET to enforce this condition yet. Keep the maintenance
-restrictions in place until the intended protection is verified again.
+STOP changes ENFORCE to AUDIT while keeping teald running. SHUTDOWN is a separate MPA-authorized operation that terminates teald after ordered cleanup. Use STOP alone when the work only requires an AUDIT policy update (section 9). Use STOP followed by SHUTDOWN when maintenance requires the daemon to be absent, for example before replacing its binary or rebooting the host. Do not request SHUTDOWN in ENFORCE.
 
-SHUTDOWN is optional in management.json; lack of a configured control means
-the management operation is unavailable, not an MPA bypass. Enable it only
-through a reviewed policy update. Example addition under `controls` (adjust
-roles, quorum and timeout to the site):
+#### 8.1.1. Prepare a restricted maintenance environment
 
-```json
-"shutdown": {
-  "description": "Authorize orderly teald shutdown for maintenance",
-  "initiator_roles": ["admin"],
-  "mpa": {
-    "enabled": true,
-    "threshold": 1,
-    "approver_roles": ["security_officer"],
-    "timeout_minutes": 30
-  }
-}
-```
+Use the same restricted operating environment for planned maintenance and incident recovery.
 
-1. Confirm the maintenance window, trusted login contexts and independent
-   approver availability. Preserve relevant evidence and current Guard hash.
-2. If in ENFORCE, complete the separate MPA STOP workflow, then verify AUDIT
-   (not startup DRAIN), matching epochs and READY with `teal-cli status`
-   and `teal-cli guard-verify`. Do not use STOP as the shutdown request.
-3. The eligible administrator runs `teal-cli shutdown`. An independent
-   eligible officer reviews `teal-cli list` and runs
-   `teal-cli approve shutdown AUDIT_ID`. Approval means the shutdown
-   was authorized, not that cleanup or persistence finished.
-4. From the OS operator's console, inspect the terminal report and service
-   result:
+- Review the exact work and its separate-environment validation results (section 10). Arrange an authorized maintenance window, a known-good configuration and recovery materials.
+- Restrict network access using trusted controls independent of teald, before lowering ENFORCE. Permit only the approved maintenance access (e.g. SSH from the designated management network); restrict other ingress and egress according to the maintenance plan. Verify this restriction and retain an independent trusted console. TEAL-NET does not yet provide automatic maintenance or recovery isolation.
+- Quiesce ordinary application workloads, scheduled jobs and other nonessential activity where appropriate. Preserve necessary system and management services; do not disable them indiscriminately. Record and check pending operational work and approvals.
+- Verify separate, eligible administrator and security officer login contexts, registration and approval availability. Use direct logins, not sudo/su to impersonate a TEAL role. Record the current boot, policy, service PID, mode, Epoch, and Guard digest using section 8; preserve relevant audit records and journal. Arrange independent monitoring for the maintenance window.
+- Confirm the installed daemon, CLI, kernel and systemd service are compatible. The shutdown and guard_verify controls must be present in the active management policy. The reference configuration includes both (section 8); if missing, add them using a reviewed policy update, not an edit of the active tree. If the controls are unavailable, normal MPA shutdown is unavailable; this is not permission to bypass it.
+
+Keep these restrictions in place until maintenance is complete and the intended protection has been restored and verified.
+
+#### 8.1.2. Perform the two independent management operations
+
+1. If ENFORCE is active, the TEAL administrator runs:
 
    ```bash
-   sudo journalctl -u teald.service -b --no-pager | grep 'TEAL_SHUTDOWN_'
-   sudo systemctl show teald.service -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts
-   pgrep -ax teald
+   teal-cli stop
+   teal-cli list
    ```
 
-   With the matching systemd unit and no intervening start, expect
-   `TEAL_SHUTDOWN_END result=COMPLETE cause=AuthorizedManagement`,
-   the matching audit_id, exit status 42, and an inactive daemon.
-   A manually launched daemon also returns 42 in this case.
-   Saved pending notifications can be recovered at the next daemon startup;
-   this does not mean that SMTP delivery has completed. An incomplete result,
-   missing report or restarted service needs investigation, not a declaration
-   of successful shutdown.
-5. After the maintenance, start teald using the OS service manager, verify
-   kernel/daemon epoch, Guard digest and READY, establish fresh trusted
-   logins, and complete the authorized START workflow if appropriate.
-   Restore normal network access only after the intended protection and
-   ordinary workload have been verified.
+   From an independent security officer login, review the actual pending STOP request and, if appropriate, approve it with its own audit ID:
 
-The example unit restarts the daemon after direct external termination or
-failure, subject to systemd start limits. Explicit `systemctl stop` and OS
-shutdown retain their normal OS semantics and do not automatically restart
-the service. They are not MPA-authorized SHUTDOWN. SIGINT/SIGTERM observed by
-the Supervisor generate a local structured alert, independent of cleanup
-success. Collect and monitor the journal externally; an uncatchable kill,
-early startup failure or host failure may leave no terminal report, and
-email transmission is not guaranteed. Investigate missing daemon/heartbeat
-events using independent monitoring. A privileged attacker who also controls
-the OS service manager can prevent restart. The remaining kernel protection
-depends on the existing Guard and runtime mode; daemon termination itself
-does not switch ENFORCE to AUDIT or implement network lockdown.
+   ```bash
+   teal-cli list
+   teal-cli approve stop STOP_AUDIT_ID
+   ```
 
-This workflow describes C5c5f2f implementation behavior. C5c6 must validate
-the actual service, audit/notification persistence, Guard and recovery
-before production deployment.
+   Replace STOP_AUDIT_ID with the displayed ID. Verify section 8 again: AUDIT (is_enforce=false, runtime_mode=0), a settled daemon (not startup DRAIN), daemon_ready=true, verified=true, matching epochs and Guard digest, and no outstanding STOP. If already in settled, verified AUDIT, a further STOP is unnecessary.
+
+2. The TEAL administrator requests a separate SHUTDOWN:
+
+   ```bash
+   teal-cli shutdown
+   teal-cli list
+   ```
+
+   Expect PENDING under the reference configuration. The independent security officer checks the pending command, initiator, audit ID and MPA requirements against the agreed maintenance request, then runs:
+
+   ```bash
+   teal-cli list
+   teal-cli approve shutdown SHUTDOWN_AUDIT_ID
+   ```
+
+   Use the actual SHUTDOWN audit ID, not the STOP ID. Capture the pre-shutdown service identity and time as described in the next section before final approval. Never reuse an old or denied approval. If the request is not authorized, the officer can deny it with `teal-cli deny shutdown SHUTDOWN_AUDIT_ID`. Under the reference configuration a single independent non-root security officer is required; a site-specific quorum may require additional approvers.
+
+   ENFORCE, an unverified Guard, a changed epoch or an invalid approval must not be worked around. The final authorization rechecks lifecycle conditions. An approved request (or CLI OK) is not proof that the daemon has stopped or that its evidence has been saved.
+
+#### 8.1.3. Verify actual termination and persistence
+
+The trusted OS operator checks the service and its journal using OS administration privileges, separately from TEAL management authorization. Before requesting SHUTDOWN, record the current service PID, restart count and UTC time so the terminal report can be associated with this invocation. For example:
+
+```bash
+sudo systemctl show teald.service -p MainPID -p NRestarts
+date -u
+```
+
+After approval, wait for the terminal report and check the service outcome:
+
+```bash
+sudo journalctl -u teald.service -b --no-pager | grep 'TEAL_SHUTDOWN_'
+sudo systemctl show teald.service \
+    -p MainPID -p ActiveState -p SubState -p Result \
+    -p ExecMainCode -p ExecMainStatus -p NRestarts
+pgrep -ax teald
+```
+
+Use the current boot, captured PID, time window and audit ID; an earlier successful shutdown in the journal is not proof of this request's completion.
+
+| Check | Expected for completed authorized shutdown |
+| --- | --- |
+| TEAL_SHUTDOWN_END | result=COMPLETE, cause=AuthorizedManagement, mpa_authorized=true, matching audit_id |
+| Finalization | terminal_phase=Complete, all_reports_clean=true, issues=[] |
+| Persistence | Evidence final synchronization succeeded; Notification shutdown snapshot saved successfully |
+| Exit | exit_code=42, ExecMainStatus=42, Result=success |
+| Service | MainPID=0, inactive/dead, no teald process, no automatic restart after this exit |
+
+Inspect the associated worker and downstream reports in the journal. The Supervisor uses one shared 30-second monotonic deadline, not 30 seconds per worker. The example unit has TimeoutStopSec=45s for OS-initiated service stops, with margin beyond the Supervisor deadline. These are configured processing bounds, not a guarantee that every shutdown succeeds within the deadline.
+
+Evidence synchronization and notification snapshot persistence are distinct from processing approval. A saved pending notification may be delivered after startup, but a saved queue is not proof of SMTP receipt. AI may be disabled; when enabled, the AI shutdown report must be checked separately. Clean drain covers accepted work and does not assert delivery of every Netlink message, or processing of all new requests arriving after admission closes.
+
+If completion is missing, INCOMPLETE, or the service restarted unexpectedly, do not proceed with work requiring the daemon to be absent. Keep isolation, inspect the journal and actual service state, and resolve the failure. Neither approval nor an inactive service on its own establishes successful shutdown. A manually launched matching daemon also exits with 42 on completed authorized shutdown, but systemd service properties are only applicable to a systemd-managed invocation.
+
+#### 8.1.4. Maintenance and return to normal operation
+
+Carry out only the reviewed maintenance work after the required state is confirmed. During the planned AUDIT/daemon-absent interval, do not assume ENFORCE Guard protection. Retain the restricted network, console and required monitoring. Do not directly overwrite the active policy to avoid MPA; use section 9 for policy changes and follow the recovery procedure if normal management is unavailable.
+
+After maintenance, start the service from the trusted OS operator login (if it is not already active):
+
+```bash
+sudo systemctl start teald.service
+sudo systemctl status teald.service --no-pager
+sudo journalctl -u teald.service -b --no-pager
+```
+
+For an OS reboot, use the approved boot procedure in the Build Guide. If the unit is enabled, it can start automatically at boot; do not start another daemon. Check the intended kernel and active LSM, installed program versions, service definition, daemon READY ACK and Guard synchronization. Wait for startup DRAIN to settle before testing or issuing START.
+
+Distinguish these cases:
+
+| Startup situation | Expected kernel mode |
+| --- | --- |
+| Fresh OS boot | AUDIT initially; validate before authorized START |
+| Daemon restarted after planned SHUTDOWN from AUDIT, same OS boot | AUDIT |
+| Daemon reconnects to the same running kernel after ENFORCE loss | Retain ENFORCE; do not implicitly replace a different committed Guard |
+
+A daemon reconnect within the same boot advances the registered epoch; a new OS boot can start a new epoch sequence. Record the boot identity as well as Epoch. Obtain fresh trusted administrator and officer login sessions after teald is READY and re-register existing keys if needed. Perform the checks in section 8. Compare against the known-good or deliberately reviewed configuration for this maintenance, not a fixed test digest.
+
+For return from AUDIT to normal ENFORCE, confirm the tested maintenance results, verify the intended policy and Guard, and use the authorized START workflow. If recovery preserved ENFORCE, verify it rather than automatically issuing START or STOP. In both cases confirm representative legitimate operations, intended rejection of safe negative probes, fresh MPA where required, audit and configured notification/monitoring health. Do not assume pre-shutdown tickets or approvals remain usable. Restore scheduled workloads and normal network access only after the intended protection and operational readiness are confirmed.
+
+#### 8.1.5. Service restart semantics and validation boundary
+
+| Termination | Terminal exit / result | Behavior with the matching systemd unit |
+| --- | --- | --- |
+| MPA SHUTDOWN, all phases complete | 42 / COMPLETE | Automatic restart suppressed |
+| Direct external SIGINT/SIGTERM, complete cleanup | 0 / COMPLETE, not MPA authorized | Automatic restart, subject to service start limits |
+| Failed or incomplete Supervisor shutdown | 1 / INCOMPLETE when the terminal report is produced | Automatic restart, subject to service start limits |
+| Explicit systemctl stop or OS shutdown | OS-directed termination, not MPA SHUTDOWN | No automatic restart as part of that stop; enabled service may start at next boot |
+
+The example Restart=always is not a mechanism preventing a privileged attacker from stopping or altering the service. SIGINT/SIGTERM observed by the Supervisor produce TEAL_SHUTDOWN_ALERT in the local journal, independently of cleanup success. Independent external monitoring is required to detect unexpected termination, failed restart or missing heartbeat; do not rely on a daemon sending its own final email. Uncatchable termination or host failure may leave no terminal report.
+
+C5c6 verified authorized exit 42 and restart suppression after the Netlink TX lifetime fix, and ENFORCE recovery after external termination after the Guard operation-mask fix. It also verified selective Guard protection and ticket invalidation during daemon absence after orderly SIGTERM cleanup. These tests used the C5b5c kernel and READY v8 with AI disabled; they are not proof of arbitrary crash/power-loss persistence or universal protection. See [C5c6 verification](./specs.jp/TEAL_開発ドキュメント/C5c6-verification-report.md). Validate the actual deployed policy and service before relying on this procedure. Incident recovery and limitations are covered in sections 14–16.
 
 ## 9. Updating policy after installation
 

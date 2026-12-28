@@ -345,27 +345,22 @@ Add exactly one active `session optional pam_teal.so` to common-session and one 
 
 #### Create a systemd Service for `teald`
 
-Install the basic daemon unit from the repository (this unit does not configure optional AI credentials):
+Install the basic daemon unit from the repository (this unit does not configure optional AI credentials). These installation commands are for a fresh installation; for an existing deployment, first follow the authorized maintenance procedure in [Operational Guide section 8.1](./operational-guide-poc.md#81-planned-maintenance-and-authorized-teald-shutdown).
 
 ```bash
 cd ~/TEAL
+sudo systemd-analyze verify examples/systemd/teald.service
 sudo install -o root -g root -m 0644 examples/systemd/teald.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable teald.service
+sudo systemctl cat teald.service
+sudo systemctl show teald.service \
+    -p LoadState -p FragmentPath -p DropInPaths -p Restart \
+    -p RestartUSec -p SuccessExitStatus -p RestartPreventExitStatus -p TimeoutStopUSec
 ```
 
-The managed Supervisor is the normal daemon path from C5c5f2f. Install the
-matching daemon binary and unit together during an approved maintenance window.
-For an existing installation, inspect local overrides with
-`systemctl cat teald.service`; keep site-specific credentials and other
-necessary settings. The example uses `Restart=always`,
-`SuccessExitStatus=42`, `RestartPreventExitStatus=42`, and
-`TimeoutStopSec=45s` (30-second Supervisor budget plus margin). Only
-MPA-authorized and complete shutdown returns 42. Do not set an automatic
-STOP command in the unit. An explicit systemd stop remains an OS operation,
-not a signed TEAL shutdown. See Operational Guide section 8 for the
-maintenance procedure and verification; live validation is required before
-deployment. These timeout values are initial settings for C5c6 measurement.
+The managed Supervisor is the normal daemon path from C5c5f2f. Use a matching daemon/CLI and compatible kernel/READY protocol; use the corrected C5c6 implementation (including the TX lifetime and Guard operation-mask fixes) or later qualified versions. Preserve site-specific credentials and necessary local overrides during approved maintenance. Inspect the effective unit, not just the repository template. The example uses Restart=always, RestartSec=2s, SuccessExitStatus=42, RestartPreventExitStatus=42, and TimeoutStopSec=45s (30-second Supervisor budget plus margin). C5c6 verified the configured unit in the test VM. Only MPA-authorized and complete shutdown returns 42; an explicit systemd stop remains an OS operation, not a signed TEAL shutdown. Do not configure an automatic STOP command in the unit.
+
+For the first installation, defer enabling automatic startup until the correct kernel has booted and the startup and policy validation procedures have succeeded. This permits a controlled first start. Do not start teald on the old kernel. For an existing enabled service, assume it can start automatically at the next OS boot, and maintain the trusted maintenance network restrictions accordingly. Follow section 3 for initial startup.
 
 #### Optional: Install Security Alert Notification Service
 
@@ -429,7 +424,7 @@ sudo update-grub
 For production-like high-load environments, refer to `examples/01-bundle.json` and `examples/02-bundle.json`. These examples demonstrate how to correctly configure `silent_io` and inheritance settings to avoid audit log storms.
 
 **4. Reboot the System**
-Reboot and select the newly compiled TEAL kernel from the GRUB menu.
+For a fresh installation, reboot and select the newly compiled TEAL kernel from the GRUB menu. For an existing TEAL installation, complete the planned maintenance and authorized SHUTDOWN procedure in the Operational Guide before an intended reboot; keep the recovery console and independent network restrictions. Verify that boot assets for the selected kernel are covered by the reviewed policy, not just those of a previous release.
 
 ```bash
 sudo reboot
@@ -437,33 +432,49 @@ sudo reboot
 
 ### 3 Starting the Daemon
 
-After booting the TEAL kernel, confirm `uname -r` and `cat /sys/kernel/security/lsm` (must include teal). Keep a recovery console. A fresh daemon starts in AUDIT; restarting an existing ENFORCE installation is not a way to disable protection.
+This section describes the controlled first start on a newly booted TEAL kernel. For daemon-only recovery or a planned maintenance restart, also follow the Operational Guide section 8.1. Keep the independent recovery console and maintenance network restrictions until validation is complete.
 
-Launch `teald`, which serves as the core authorization engine:
-
-```bash
-sudo systemctl start teald
-```
-
-Check that the daemon is running:
+As the trusted OS operator, check the actual boot and active security modules:
 
 ```bash
-sudo systemctl status teald --no-pager
+uname -r
+cat /sys/kernel/security/lsm
+cat /proc/sys/kernel/random/boot_id
+sudo systemctl status teald.service --no-pager
 ```
 
-View the systemd journal if needed:
+Confirm that the intended TEAL kernel is running, the LSM list includes teal, and the reference policy has been adapted to the actual kernel/initrd and executable paths. Verify the deployed daemon/CLI binary versions and effective teald.service against the qualified configuration. If the service is already running (for example after reboot with an enabled unit), do not launch a second teald.
+
+If inactive and there is no unresolved failure, start the daemon:
 
 ```bash
-journalctl -u teald -f
+sudo systemctl start teald.service
+sudo systemctl status teald.service --no-pager
+sudo journalctl -u teald.service -b --no-pager
 ```
 
-Verify TEAL operation via logs:
+Confirm the current invocation's DAEMON_READY ACK and DAEMON_READY confirmed, managed workers ready (C5C5F2_MANAGED_WORKERS_READY), and successful initialization. On a fresh boot, wait for the startup log storm to settle and the daemon to transition from DRAIN to AUDIT. A successful systemctl start, or a listening socket alone, is not proof of readiness.
+
+After READY, log in again directly as the TEAL administrator and security officer. Use existing BLS keys or generate keys only for a new identity as described in the Operational Guide, then register if necessary. As an authorized administrator or officer, run:
 
 ```bash
-sudo teal-logview tail
+set -o pipefail
+teal-cli status --wait-settle --timeout 120
+teal-cli status
+teal-cli guard-verify | jq 'del(.manifest.entries)'
+teal-cli list
 ```
 
-Log in again as the TEAL administrator and security officer, run `teal-cli status` as the administrator, and confirm `status=ok`, `is_enforce=false` and a valid policy epoch. Check daemon/kernel READY and registration logs. Do not run START yet. Follow the [Operational Guide](./operational-guide-poc.md) for keys, policy adaptation, long-term AUDIT validation and ENFORCE readiness.
+The wait-settle command checks Netlink buffer usage; it is a supplementary check, not a replacement for READY, mode, Epoch, Guard and journal checks. Apply all readiness checks in Operational Guide section 8. For a fresh boot expect AUDIT, matching epochs, verified Guard and no unexplained failure. In the isolated validation environment, perform START only after the AUDIT checks in Operational Guide section 10 pass, and then conduct the ENFORCE tests there. On production, issue START only after that separate qualification and the deployment checks pass. For an AUDIT maintenance restart, confirm the same mode; for a daemon-only reconnect to an ENFORCE kernel, expect ENFORCE and verification of the previous committed Guard before the new epoch becomes operational. A Guard mismatch can prevent recovery; investigate without weakening protection. Epoch values can repeat across OS boots, so retain the boot identity with the logs.
+
+After qualifying the configuration, enable startup on boot if that is the approved service policy:
+
+```bash
+sudo systemctl enable teald.service
+systemctl is-enabled teald.service
+```
+
+Enabling startup is not an MPA shutdown bypass: the unit's exit 42 behavior applies to automatic restart after the current process terminates, not activation at a later OS boot. If startup fails or validation does not pass, retain maintenance restrictions and use the recovery procedure. Do not start normal workloads merely because systemd reports active/running.
 
 #### Optional: Build Alloy-based Policy Verifier
 
