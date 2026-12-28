@@ -391,7 +391,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable teal-mailer.socket
 ```
 
-The socket is activated by systemd at boot. Do not enable the mailer service itself; the listening socket starts it on demand. After booting the TEAL kernel, check `sudo systemctl status teal-mailer.socket --no-pager` before testing notifications. For delivery verification and troubleshooting see Operational Guide section 11. SMTP errors must not change access-control decisions.
+The socket is activated by systemd at boot. Do not enable the mailer service itself; the listening socket starts it on demand. After booting the TEAL kernel, check `sudo systemctl status teal-mailer.socket --no-pager` before testing notifications. For delivery verification, bounded queue/recovery behavior and handling permanently undelivered notifications see Operational Guide sections 11.4–11.7. SMTP errors must not change access-control decisions; SMTP acceptance is not proof of final mailbox delivery.
 
 #### Kernel Switch & Boot Preparation
 
@@ -517,11 +517,14 @@ GRUB_SAVEDEFAULT=true
 
 #### B. Log Rotation
 
-In Audit mode, TEAL may generate a significant volume of logs. To prevent disk space exhaustion, configure `logrotate` for the TEAL log directory.
-Create a file at `/etc/logrotate.d/teal`:
+TEAL can generate significant audit volume in both AUDIT and ENFORCE. Establish deployment-specific capacity, retention and authorized archival before enabling automated rotation. See Operational Guide section 11.1.2. The managed audit writer keeps an open file descriptor, periodically synchronizes it and handles SIGHUP by synchronizing the old file before reopening the active path. SIGHUP is a rotation request, not a shutdown, policy update or MPA operation.
+
+The following is an illustrative configuration for the systemd-managed reference daemon, **not a qualified production retention policy**. Adapt retention, ownership, permissions and ACLs to the verified deployment. Do not apply to an existing log tree without checking evidence preservation and TEAL authorization for logrotate, compression, rename, create and expiration/unlink. Use the authorized configuration/maintenance procedure for changes; never relax protection simply to make rotation pass.
+
+Example `/etc/logrotate.d/teal` for the primary audit log:
 
 ```text
-/var/log/teal/*.jsonl {
+/var/log/teal/audit.jsonl {
     daily
     rotate 7
     compress
@@ -532,11 +535,28 @@ Create a file at `/etc/logrotate.d/teal`:
     sharedscripts
     postrotate
         if /usr/bin/systemctl is-active --quiet teald.service; then
-            /usr/bin/pkill -HUP teald > /dev/null 2>&1 || true
+            /usr/bin/systemctl kill --kill-who=main --signal=HUP teald.service
         fi
     endscript
 }
 ```
+
+The example targets the managed service's main process, rather than signaling all processes named teald or hiding signal delivery errors. A successful signal request does not confirm successful reopen. Do not use copytruncate: it can lose concurrent evidence. The AI results file uses a separate append-and-sync path without a persistent writer; qualify its own archival/rotation procedure if AI is enabled. Do not assume audit SIGHUP covers it. Likewise, do not include notification recovery files in logrotate.
+
+First inspect the effective timer, status and dry run:
+
+```bash
+sudo systemctl status logrotate.timer --no-pager
+sudo systemctl status logrotate.service --no-pager
+sudo logrotate --debug /etc/logrotate.conf
+sudo journalctl -u logrotate.service -u teald.service -b --no-pager
+df -h /var/log/teal /var/lib/teal
+sudo ls -li /var/log/teal
+```
+
+An inactive oneshot logrotate service between runs is normal; check its timer, last execution and result. Debug checks configuration, not the actual authorization or ability to rotate. In a separate representative environment, test an actual rotation of disposable audit evidence under AUDIT and then ENFORCE under the intended timer/service context. Check preserved old records, new file identity and permissions, SIGHUP received/reopening message, absence of rotation errors and new evidence in the active file. Confirm that the old segment is not still receiving writes before compression or removal. Failed sync or reopen can leave the old writer in use. Check retention expiration, compression, disk headroom, all required OS/TEAL permissions and the service result; avoid forced global rotation in production. Do not erase or truncate evidence to recover from a failed rotation.
+
+No automatic boot-ID field or boot-boundary rotation is implied by this example. Keep boot identity and time provenance separately when archiving; preserve all relevant segments before any authorized deletion. A rotation policy must be validated against the actual deployment, including the protection of archived files and any investigation hold.
 
 #### C. Kernel Signing with Machine Owner Key (MOK)
 

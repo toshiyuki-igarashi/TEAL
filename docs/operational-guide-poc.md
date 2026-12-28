@@ -338,18 +338,71 @@ On 2026-12-05 unattended upgrades triggered daemon reload and SSH service restar
 
 ## 11. Audit logging and optional notifications
 
-Use the OS operator and permitted log viewer, for example:
+### 11.1 Audit records and their interpretation
+
+The primary Evidence file is `/var/log/teal/audit.jsonl`. Each line is a JSON record. Service and kernel journals provide separate evidence of worker failures, transition state and operations for which JSONL evidence may not exist. Use the permitted OS operator and log viewer; protect the originals and all exported copies.
+
+| Record type | Interpretation |
+| --- | --- |
+| ACCESS_ALLOWED | Slow Path authorization/observation. In AUDIT, the operation may proceed even when the recorded policy decision is DENY or NEEDAPPROVAL. In ENFORCE, inspect the original decision and response admission; not proof that the syscall completed. |
+| ACCESS_DENIED | Policy denial with the normal denial response path in ENFORCE, or a denied management operation. Check context and response rather than assuming an attack. |
+| INTERACTIVE_DECISION | Interactive authorization/approval evidence; inspect its decision and MPA proof. Not proof that a later operation executed. |
+| TICKET_ISSUED | Ticket issuance evidence, including MPA grant issuance; not evidence that the corresponding operation occurred or that a kernel cache entry was installed. |
+| TICKET_CONSUMED | Kernel Fast Path ticket-use evidence. Does not establish successful completion of the underlying syscall. |
+| TICKET_EXPIRED | Kernel ticket-expiry evidence, not an access operation. Absence of this record alone does not establish a ticket is still valid. |
+| NOT_MANAGED | An unmanaged operation in the applicable policy context, not a universal authorization. |
+| EPOCH_MISMATCH | Kernel-reported rejection of a stale approval; not an ordinary policy denial. |
+| RESPONSE_ERROR | Primary response could not enter the TX queue; inspect any fallback denial separately. |
+| MPA_EPOCH_REJECTED | Stale MPA grant rejected by teald; not an ordinary policy denial. |
+
+C5c1–C5c4 preserve the evaluated policy generation, rule attributes, actual request operation, decision time and required MPA threshold/roles in delayed Slow Path evidence. C5c2 corrected the old display discrepancy in which the rule's action set (e.g. WRITE UNLINK) was recorded instead of the actual WRITE. Historical records are not rewritten. Approval requirements and actual approval signatures are separate; a required threshold is not proof that it was met.
+
+For ENFORCE Resolved records, inspect `policy_eval.response` in the original JSON:
+
+| Field | Meaning |
+| --- | --- |
+| policy_decision | Original evaluated decision kind, including approved or need_approval |
+| primary | approve_queued, deny_queued, approve_failed or deny_failed; TX queue admission only |
+| fallback_deny | queued or failed, when a fallback was attempted |
+| mpa_epoch_rejected | Whether a stale MPA grant was rejected |
+| approval_ticket_id | MPA grant evaluated, if present; not necessarily a kernel cache ticket |
+| cache | not_requested, not_queued or queued; cache submission outcome, not kernel installation |
+
+The legacy issued_ticket field in Resolved evidence describes cache submission, not confirmed installation. Match kernel INFO with issuance and actual operation evidence. Some approved Slow Path operations, notably destination-specific UNIX CONNECT, need no cached authorization. Older records and AUDIT observations may omit the response field. Do not treat absence as confirmation. Use the observed operation return value, relevant kernel/journal evidence and policy evaluation together.
+
+### 11.1.1 Viewing and correlating evidence
+
+Examples (replace the illustrative time, epoch, ticket and path for the actual incident):
 
 ```bash
-sudo teal-logview view --mode debug
-sudo journalctl -u teald --no-pager
+sudo teal-logview view --since 15m --mode debug
+sudo teal-logview view --since 1h --deny-only --mode debug
+sudo teal-logview view --since 1h --epoch 34 --ticket T-000000003 --mode debug
+sudo teal-logview view --since 1h --path /opt/teal-test/b054-normal.txt --mode debug
+sudo journalctl -u teald.service -b --utc --no-pager
 ```
 
-Inspect both actual event outcome and policy evaluation. `teal-logview` currently may display the rule action set (e.g. WRITE UNLINK) where the notification reports actual WRITE; this discrepancy requires further source review. Do not classify every DENY as an attack. Preserve logs with restricted access and validate rotation/retention before enabling automated maintenance; the protected log tree can affect rotation.
+The path filter is an exact match against the subject, target or rename destination as represented by the viewer. The deny-only filter selects displayed DENY results rather than all anomalies; inspect an unfiltered view for response errors, MPA epoch rejection and missing metadata. Debug is the useful expanded CSV-style view; trace is not implemented in this version. For the full record, use approved access to original JSONL in a protected evidence copy (e.g. jq on the copied file). Do not broaden production DAC or TEAL policy to run arbitrary log readers.
 
-### 11.1 Notification architecture and purpose
+Record hostname, OS boot ID, UTC time range, daemon invocation and Epoch. Epoch and ticket IDs can recur across boots, and a kernel transaction ID is scoped to its running kernel. Correlate within the known boot/time range; do not combine unrelated runs because their numeric epoch or ticket ID agrees. Delayed records may be written after a policy change: do not infer decision order or generation from JSONL line order. Slow Path timestamps describe the captured decision time; Fast Path INFO uses kernel event time. Review the original record when correlating the paths or times.
 
-DENY notifications report a denied operation, not a confirmed attack. AI anomaly assessments are advisory and must not independently authorize or deny requests. teald produces notifications separately from the kernel decision path; the dedicated mailer receives them through `/run/teal/teal-notify.sock` and sends SMTP mail. A delivery failure must not alter the authorization result. Full queue saturation, restart and delivery-failure testing remains separate work.
+Fast Path correlation_status=matched indicates metadata correlation, not syscall success. metadata_missing retains kernel evidence without inventing the missing authorization context. A legacy record without correlation_status is not proof of a match. A pathless CONNECT may intentionally have no target path; do not reconstruct one from unrelated records. The viewer may display a dash for unavailable fields.
+
+Use the global file option to inspect a retained, uncompressed JSONL segment, for example `sudo teal-logview --file /var/log/teal/audit.jsonl.1 view --mode debug` if access to that file is qualified. Decompress archived segments into a protected working copy, not the live log. Ticket metadata needed by the viewer's per-file index can be in an earlier segment; preserve and examine the relevant segments in their original append order within the same boot. Do not silently discard malformed records or missing segments. Raw JSONL remains the primary evidence.
+
+### 11.1.2 Persistence, monitoring and retention
+
+An Evidence queue handoff, successful buffered write and synchronization are distinct. The managed writer periodically flushes and synchronizes (configured interval 1 second), synchronizes the old writer before reopening on SIGHUP, and performs a final synchronization on orderly shutdown. The interval is not a guaranteed maximum loss window. At shutdown inspect TEAL_AUDIT_DRAIN, TEAL_EVIDENCE_DRAIN and TEAL_SHUTDOWN_END for the current invocation (section 8.1.3), including failed/abandoned work, write/sync/rotation errors and final_sync_ok. A successful final sync does not erase a recorded earlier failure.
+
+Monitor Netlink drops, queue backlogs, ticket correlation misses, disk space, JSONL write/sync/rotation failures, daemon health and unexpected denials. Preserve audit JSONL, archived segments, kernel and service journals and policy generations for the site's retention period. Automatic boot-aware log separation is not implemented; keep boot/time provenance independently. Missing records, rate-limited kernel diagnostics, silent policy modes and daemon absence limit coverage. See sections 14–16 for incident handling; use monitoring beyond the affected host's administrative trust boundary.
+
+Configure and qualify log rotation as described in Build Guide Appendix B. Do not truncate an active log, force deletion of protected evidence or use STOP as a workaround for routine rotation failure. Check storage usage in both AUDIT and ENFORCE, particularly before upgrades or maintenance. Retain any evidence under investigation independently of routine expiration.
+
+### 11.1.3 Notification architecture and purpose
+
+DENY notifications are security/operational signals, not confirmed attacks. For ordinary ENFORCE Slow Path policy denials, C5c3 requires successful primary DENY queue admission and audit queue admission before ordinary DENY notification submission. Queue admission is not proof of kernel receipt or durable audit storage. Response anomalies and stale MPA rejection are not ordinary policy DENY notifications. Lack of email therefore cannot be used as proof that every access succeeded or that there was no attack.
+
+AI anomaly assessments are advisory and must not independently authorize or deny requests. teald submits notifications through independent bounded queues to the dedicated mailer via `/run/teal/teal-notify.sock`. Delivery failure must not alter the policy decision. See Appendix A for optional AI analysis.
 
 ### 11.2 Configuration and identity
 
@@ -377,9 +430,19 @@ If mail delivery is omitted, remove 40-security-notification.json from the worki
 
 ### 11.4 DENY aggregation and evidence
 
-The observed messages include hostname, UID, PID, program, actual action, rule ID (possibly absent), epoch, target parent, target samples, occurrence count, first/last observation times, representative audit event ID and early aggregation flush. Use the event ID and epoch to correlate with audit records. The intended aggregation key is hostname, UID, program, action, rule ID and target parent; the design specifies up to ten target samples. Exact current aggregation bounds, queue capacity, overflow and shutdown persistence behavior must be checked against the deployed implementation before relying on them as delivery guarantees.
+The current aggregation key is hostname, UID, program, actual action, rule ID (possibly absent), target parent directory **and policy Epoch**. PID and individual target paths are evidence fields, not keys. The first event is submitted immediately; subsequent events in the window are summarized, without double-counting that first event. Quiet windows have no follow-up. A displaced group's pending summary can be flushed early. Mailer rate limiting, retry and queueing can delay actual receipt.
 
-Test 17 verified two independent DENY emails (unauthorized READ and unapproved WRITE), including the matched rule in the latter. It did not establish high-load aggregation or AI notification delivery guarantees. In particular the log viewer displayed WRITE UNLINK while the email reported WRITE; the display discrepancy is a backlog item.
+| Transport / aggregation parameter | Current source default |
+| --- | --- |
+| DENY aggregation window | 300 seconds |
+| Maximum active DENY groups | 1,000 |
+| Distinct target samples per notification | 10 |
+| DENY / AI queue capacities | 896 / 128 |
+| AI emergency spool queue | 64 |
+| Automatic retry settings | 5 attempts, 600-second elapsed limit |
+| Recovery storage limits | 256 MiB total, 4,096 undelivered records |
+
+These are bounded implementation settings (not guaranteed throughput, retention or delivery). Correlate the representative audit event ID, time range, epoch, rule and sampled targets with actual audit evidence. An aggregate is not a list of every affected path. Test 17 verified independent DENY emails; C5b5/C5c6 tested additional authorization and recovery cases. C5c5e includes deterministic lifecycle/failure regression tests, not all production traffic loads.
 
 ### 11.5 Verification and troubleshooting
 
@@ -391,6 +454,38 @@ sudo getfacl /etc/teal.d /etc/teal.d/mailer.json
 ```
 
 An inactive service before the first notification is not necessarily a failure: activation is on demand. In an isolated test environment, after AUDIT validation and authorized ENFORCE transition, repeat a known harmless denied READ from Test 17 (root cat of sshd_config) and verify the denial, audit record and recipient email. Do not change the protected file or trigger arbitrary production denials. Check SMTP authentication, credential IDs, socket activation, mailer UID, ACLs and the READ rule if delivery fails. Do not print credentials. Verify notification failure does not disrupt policy decisions, and restore AUDIT after the test with the approved STOP workflow. See Build Guide Appendix E for credential setup and rotation.
+
+### 11.6 Pending and undelivered notification recovery
+
+The default recovery root is `/var/lib/teal/notifications`. On orderly shutdown, accepted pending delivery work, including incomplete DENY aggregation windows, is gathered into the pending snapshot. An interrupted IPC exchange can preserve delivery_uncertain and retry history. In-flight completion, SMTP acceptance and snapshot persistence are different outcomes. Check TEAL_NOTIFICATION_DRAIN, the shutdown snapshot saved message, pending/uncertain counts and TEAL_SHUTDOWN_END for this invocation. Do not wait for every email during an isolated maintenance window. Preserve pending work locally and restore delivery only through an approved network arrangement.
+
+On startup the validated pending snapshot and emergency records are restored with original IDs and retry metadata, then the consumed input files are removed by the recovery code. This is not an exactly-once delivery protocol or a crash-proof outbox. A missing snapshot after startup is not proof of delivery. Permanently undelivered records remain for an explicit administrative decision and are not automatically retried as pending work. Preserve recovery files and journals if restoration fails. Do not edit or delete recovery JSON files directly.
+
+From an eligible registered management login, use the NOTIFY interface:
+
+```bash
+teal-cli notify list --limit 50
+teal-cli notify list --offset 50 --limit 50
+# Replace the illustrative ID with one from the list.
+teal-cli notify show 'DENY-EXAMPLE' --json
+```
+
+The current reference management control notify permits the admin role with MPA disabled. All four subcommands require eligible management login and the configured initiator UID; there is no implicit root bypass. If MPA is enabled for this control the current implementation rejects these commands rather than offering an approval flow. This is a separate limitation from MPA-protected resource operations. Do not disable MPA on other controls to troubleshoot notification access.
+
+After checking recipient-side evidence, the original ID, delivery history and uncertainty, an authorized operator may explicitly retry or archive a record:
+
+```bash
+# Examples only: use the actual reviewed ID, and choose ONE appropriate action.
+teal-cli notify retry 'DENY-EXAMPLE' --yes
+# Alternatively, administratively resolve without claiming mail delivery:
+# teal-cli notify resolve 'DENY-EXAMPLE' --yes
+```
+
+Retry may duplicate a message already accepted by SMTP, especially if delivery_uncertain is true. Resolve archives the record as administratively resolved; it does not mean a message was delivered or a security incident was resolved. Record the reason, review the command result and NOTIFY journal evidence, and confirm the resulting state. These commands require a live teald. Use read-only trusted evidence preservation when the daemon is absent. Never use direct spool deletion as a substitute.
+
+### 11.7 Operational acceptance
+
+Before deployment, verify normal audit processing, expected ENFORCE denial and correlated recipient email, aggregate window behavior, retry and manual recovery, queue limits, storage failure handling, and shutdown/restart without network delivery, using harmless test resources in a representative isolated system. Confirm the actual authorization return separately. Check SMTP acceptance versus receipt in the designated mailbox and independent monitoring of failure or absence. Test log rotation, retention and storage headroom. C5c5e verified controlled Evidence/AI/Notification shutdown and failure cases; C5c6 verified integrated shutdown/ENFORCE recovery with AI disabled. Neither qualifies every crash, notification provider or overload scenario.
 
 ## 12. Optional: Policy Logical Verification (Alloy-based)
 
@@ -451,7 +546,7 @@ teal-logview profile --since 1h --target anti-storm --threshold 1000 --optimize 
 teal-logview optimize policy-draft.json --annotate-reason > policy-draft.optimized.json
 ```
 
-For production use, generated rules should be treated as starting points for policy authoring, not as automatically trusted allow rules.
+For production use, generated rules should be treated as starting points for policy authoring, not as automatically trusted allow rules. Current profiling excludes explicit missing ticket metadata, RESPONSE_ERROR and MPA_EPOCH_REJECTED; EPOCH_MISMATCH cannot generate an allow draft. These filters are not a substitute for manual review of historical and incomplete evidence. Review only representative, correctly scoped boot/time segments.
 
 ---
 
@@ -617,7 +712,7 @@ The runtime configuration path is `/etc/teal.d/ai.json`, as defined by `AI_CONFI
 | collector.event_queue_capacity | 8192 | Event queue capacity setting |
 | collector.analysis_queue_capacity | 2 | Analysis queue capacity setting |
 
-These values reproduce the supplied configuration. They are not recommended capacity guarantees; window semantics, overflow handling, timeout scope and validation limits must be checked against the current collector and adapters. The local Ollama integration tests in the Build Guide are the existing documented test path. Cloud model availability, API quotas, accepted model IDs must be verified before enabling a cloud provider.
+These values reproduce the supplied configuration. They are not recommended capacity guarantees; the collector batches within the configured window/event limits and forwarding is nonblocking; full or closed queues can omit events or batches from AI analysis. Provider timeout and storage/notification capacity must be qualified for the deployment. The local Ollama integration tests in the Build Guide are the existing documented test path. Cloud model availability, API quotas, accepted model IDs must be verified before enabling a cloud provider.
 
 ### A.2 Data boundary and credentials
 
@@ -627,4 +722,12 @@ Prefer a local provider when audit records must stay on the host. A cloud provid
 
 Enable AI first in an isolated AUDIT environment. Record provider, model, settings and TEAL commit. Check initialization, READY, actual mode, audit processing, analysis results, queue/backpressure indicators, resource use and notification delivery if configured. Test timeout, provider outage, invalid credentials/configuration, malformed responses and queue saturation separately; verify that authorization and evidence collection remain correct. Do not infer successful AI notification from a DENY email. The available daemon startup source propagates errors from `ai::init_ai()`; invalid AI initialization can therefore prevent daemon startup. Runtime isolation and failure behavior require explicit regression testing, not an unconditional availability guarantee.
 
-To disable AI, restore `enabled: false` through the authorized configuration procedure, remove unneeded cloud credentials/drop-ins and restart in a controlled maintenance window. Confirm READY, mode, audit flow and new trusted logins; daemon restart invalidates previous PAM registrations. Preserve evidence before recovery. Do not weaken policy to permit model connectivity. Cloud-provider tests, AI notification end-to-end tests for this release, and saturation/failure tests remain unverified.
+To disable AI, restore `enabled: false` through the authorized configuration procedure, remove unneeded cloud credentials/drop-ins and restart in a controlled maintenance window. Confirm READY, mode, audit flow and new trusted logins; daemon restart invalidates previous PAM registrations. Preserve evidence before recovery. Do not weaken policy to permit model connectivity. C5c5e exercised controlled AI cancellation, queue pressure, persistence and notification handoff failure cases; cloud-provider and full mail delivery qualification for the deployed release remains separate.
+
+### A.4 Analysis evidence and maintenance shutdown
+
+The current AI collector selects eligible Slow Path ALLOW/AUDITONLY evidence, not the full audit stream: Fast Path, kernel rejection, RESPONSE_ERROR and MPA_EPOCH_REJECTED are excluded, as are recognized unmanaged and selected management records. This is not a comprehensive attack detector. Compare any assessment against the original evidence. AI forwards asynchronously after the Evidence write path and can drop input under pressure; lack of an anomaly result does not mean lack of an attack.
+
+Analysis results are stored separately in `/var/log/teal/ai-results.jsonl`; each result includes provider, input window/count and source_event_ids for correlation. The append path synchronizes its data, independently of the audit writer. Review result persistence and AI notification submission separately. Keep both logs protected.
+
+During normal shutdown, stop new provider analysis, cancel unresolved analysis and account for skipped, dropped or cancelled events/batches. Results already acquired are processed for persistence and notification submission within the shared shutdown deadline. Inspect TEAL_AI_DRAIN and its input, collector and analysis reports, including skipped/cancelled work, analysis failures, saved/save_failed and notification outcomes. A clean shutdown may intentionally leave unanalysed events; their audit evidence is not a guarantee of automatic AI replay. Pending notifications are handled by the downstream recovery mechanism in section 11.6. Do not reopen provider connectivity only to finish analysis in a restricted maintenance environment.
