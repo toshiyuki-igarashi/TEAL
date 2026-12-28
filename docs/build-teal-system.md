@@ -1015,14 +1015,29 @@ References: [systemd Credentials](https://systemd.io/CREDENTIALS/), [systemd-cre
 
 #### F. Troubleshooting
 
-If TEAL fails to start or the system becomes unstable, follow these steps:
+For daemon failure, suspected compromise, Guard mismatch or unsafe runtime state, follow [Operational Guide sections 14–16](./operational-guide-poc.md#14-incident-response-and-recovery) for containment, evidence preservation and recovery. The following checks supplement that procedure.
 
-1. **Daemon Initialization Failure:**
-   Check the `teald` logs using `sudo journalctl -u teald -f`. TEAL enforces strict JSON schema validation. A single syntax error or missing bracket in `/etc/teal.d/` will cause the daemon to refuse startup for safety reasons.
-2. **Boot Loops or Kernel Panics:**
-   Hard reboot the machine, hold `Shift` or `Esc` to access the GRUB menu, and select your original stock Ubuntu kernel (e.g., 6.8.0-xx-generic) to recover the system.
-3. **Module Loading Issues:**
-   Run `dmesg | grep -i teal` to check for kernel-level initialization errors, LSM registration failures, or Fast Path cache allocation issues.
+1. **Daemon initialization failure:** Check the current service invocation and kernel journal, correct kernel/LSM and compatible READY protocol, compiled policy validity, executable/configuration ownership and ACLs, and effective service settings. For example:
+
+   ```bash
+   sudo systemctl status teald.service --no-pager -l
+   sudo journalctl -u teald.service -b --no-pager
+   sudo journalctl -k -b --no-pager
+   ```
+
+   Invalid required policy configuration can prevent startup. A running process is not proof of READY. Do not directly edit active policy or circumvent a Guard mismatch; use the authorized update or trusted recovery procedure.
+
+2. **Boot loops or kernel panics:** Use the trusted recovery console; preserve available journal/console evidence before reboot where feasible. Restrict network and workload access independently. If necessary, select a known-good qualified kernel through the approved boot recovery procedure. A stock kernel is a last-resort recovery option, not equivalent TEAL protection. After recovery, verify the correct kernel, LSM, Guard, mode and operational readiness before resuming normal access. Avoid unconditional hard reboot and repeated restart attempts without investigating the cause.
+
+3. **Kernel initialization / LSM issues:** Check the actual kernel and security module list, then inspect the retained kernel log for TEAL registration, initialization or cache errors.
+
+   ```bash
+   uname -r
+   cat /sys/kernel/security/lsm
+   sudo journalctl -k -b --no-pager
+   ```
+
+   TEAL in the reference kernel is a built-in LSM; do not assume it can be fixed by loading or unloading a conventional module.
 
 #### G. QEMU/KVM and libvirt guest configuration (development VM only)
 

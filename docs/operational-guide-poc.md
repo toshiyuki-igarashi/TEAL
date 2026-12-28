@@ -457,18 +457,142 @@ For production use, generated rules should be treated as starting points for pol
 
 ## 14. Incident response and recovery
 
-Preserve existing trusted management sessions and an independent console. Capture service state, audit/journal evidence, policy hash and epoch before restarting components. If compromise is suspected, isolate through an external trusted network control, investigate and restore trusted binaries/configuration; do not simply switch off enforcement. Daemon loss does not imply AUDIT; ENFORCE recovery uses REGISTER/epoch synchronization and READY. Old PAM sessions are invalid after restart; establish fresh trusted logins. FLUSH is not network lockdown. Stock kernel fallback is a recovery option in a controlled maintenance environment, not equivalent protection.
+TEAL is designed to retain protection for critical operations covered by the committed Kernel Guard when decision service is unavailable in ENFORCE. It does not make teald impossible to stop. Unexpected termination, loss of monitoring and unexplained denials require investigation even if the daemon restarts automatically.
 
-For SSH startup failure, inspect `sudo ss -lntp 'sport = :22'`, `sudo systemctl status ssh.service ssh.socket --no-pager -l`, and `sudo journalctl -b -u ssh.service -u ssh.socket --no-pager`. Compare actual policy decisions. After authorized recovery in AUDIT and correction of the underlying problem, `sudo systemctl reset-failed ssh.service ssh.socket`, `sudo systemctl daemon-reload`, `sudo systemctl start ssh.socket` and `sudo systemctl start ssh.service` may restore the reference Ubuntu setup. Verify new SSH/SCP before closing existing sessions. Check generator errors even if daemon-reload exits zero. Do not use this procedure to override a deliberate security denial.
+### 14.1. Detect and classify the event
+
+Normal ENFORCE operation should have been qualified in a separate environment (section 10). Treat unexpected policy denials as security or operational anomalies that require investigation; a denial is not proof of an attack. Distinguish intended negative tests, legitimate work rejected after a change, suspected compromise, and failure of the authorization or audit infrastructure.
+
+| Observation | Initial interpretation |
+| --- | --- |
+| ACCESS_DENIED / unexpected DENY notification in ENFORCE | Review the actual operation, identity, target, rule, context and authorization path; do not automatically add an ALLOW rule |
+| TEAL_SHUTDOWN_ALERT, cause=SIGINT or SIGTERM | External termination observed by Supervisor; not MPA-authorized SHUTDOWN |
+| TEAL_SHUTDOWN_END, result=INCOMPLETE, or no terminal report | Cleanup or persistence is failed or unconfirmed; inspect current service state and evidence |
+| Daemon missing, unexpected PID change, repeated restart or missed health check | Decision service may be unavailable; investigate even if no notification arrived |
+| Guard mismatch, epoch inconsistency, daemon_ready=false or stuck transition | Protection/readiness cannot be inferred from service running status; investigate before returning to service |
+
+Use independent monitoring outside the potentially affected host's administrative trust boundary for daemon availability, unexpected restart, missing heartbeat or evidence flow, and notification failure. The example service does not implement an external heartbeat collector. Configure and validate external monitoring for the deployment; report a known maintenance window but continue monitoring. A local structured alert is not proof of remote delivery. Missing email or audit records do not establish that no incident occurred.
+
+### 14.2. Contain and preserve evidence
+
+Use the restricted operating environment in section 8.1 for investigation and recovery as well as planned maintenance.
+
+1. If compromise or loss of protection is suspected, promptly restrict network access using trusted controls independent of the affected host/teald. Allow only the designated maintenance access as required; verify the restriction, retain an independent console, and do not rely on future TEAL-NET functionality.
+2. Quiesce affected ordinary workloads and scheduled activity where possible without losing necessary evidence or impairing essential recovery access. Escalate to the responsible security officer and OS operator. Preserve trusted access; do not assume existing sessions from the affected host remain trustworthy.
+3. Record the time window, boot identity, service invocation/PID, restart count, daemon and kernel state, known-good policy and software identities. Preserve relevant audit JSONL (including rotated segments where available), service and kernel journal, and notification state in an approved evidence location. Keep the original records and restrict access; they may contain sensitive details. Use an independently collected copy or trusted recovery environment when local integrity is in doubt.
+4. Investigate before restarting, modifying policies or deleting state, unless urgent containment or availability requirements justify an immediate action. Document any such action and resulting evidence gap. Do not use STOP merely because normal operations are failing; lowering ENFORCE requires an authorized, isolated maintenance decision. FLUSH is neither network lockdown nor revocation of all open resources.
+
+From a trusted OS operator session or console, collect read-only diagnostics as available:
+
+```bash
+date -u
+cat /proc/sys/kernel/random/boot_id
+uname -r
+cat /sys/kernel/security/lsm
+sudo systemctl show teald.service \
+    -p MainPID -p ActiveState -p SubState -p Result \
+    -p ExecMainCode -p ExecMainStatus -p NRestarts
+sudo journalctl -u teald.service -b --utc --no-pager
+sudo journalctl -k -b --utc --no-pager
+```
+
+If the incident occurred in a previous boot, identify and collect the corresponding retained boot journal rather than only the current boot. If teald is reachable, authorized management users perform the status, Guard and pending-request checks in section 8. If it is absent, teal-cli cannot verify the kernel Guard through teald: use the last trusted verification, kernel evidence and later recovery checks, and record present state as unconfirmed where necessary. Local results from a compromised host are not independent proof of integrity.
+
+### 14.3. Understand the Kernel Guard failure boundary
+
+Loss of the registered Netlink session does not itself perform STOP or switch ENFORCE to AUDIT. The kernel closes daemon readiness, invalidates the active decision epoch and old tickets (including cached authorization), and retains the last committed Guard and runtime mode. The disconnect handler also schedules queue/cache cleanup. ENFORCE fallback uses the committed Guard and epoch/transition checks rather than reevaluating the entire user-space policy.
+
+| ENFORCE fallback classification | TEAL decision |
+| --- | --- |
+| PROTECTED (target and operation covered by committed Guard) | DENY |
+| UNPROTECTED (reliably classified outside the Guard scope) | ALLOW by TEAL; ordinary OS controls still apply |
+| UNKNOWN (e.g. no valid matching-epoch Guard for classification) | DENY |
+| TRANSITION_OR_EPOCH (fallback blocked by transition or epoch change) | DENY |
+
+This table describes the fallback decision path, not all LSM requests or all Linux operations. Do not assume all normal activity will remain available during a transition. Do not assume the same protection in AUDIT. Guard coverage depends on the actual compiled operation/target masks and installed hooks, not on the resource name alone; non-Guard user-space policy restrictions may not be applied while its decision service is absent. An ALLOW from TEAL is not proof of syscall completion.
+
+C5c6 verified, using disposable test resources and the C5b5c kernel with READY v8, denial of protected WRITE and UNLINK for both an ordinary test user and effective UID 0, invalidation of a still-unexpired approved READ ticket, and continued availability of selected nonprotected operations. Following the explicit operation-mask correction, MPA WRITE/UNLINK entries no longer expand to unrelated READ/EXECUTE/CONNECT solely because they contain multiple actions. Recovery of teald, SSH and sudo was verified for that configuration. These results do not qualify every root operation, host configuration or abrupt failure mode.
+
+Kernel journal markers such as teald disconnected, All queues and ticket caches flushed, and GUARD_FAILURE with reason=RECOVERING and a classification/verdict help correlate this state. GUARD_FAILURE diagnostics are rate-limited; they are not a complete per-operation audit trail. Requests while teald is absent may not appear in JSONL or generate DENY email later. Preserve the kernel journal separately and record the monitoring gap.
+
+### 14.4. Recover trusted operation
+
+If software, policy or credentials may have been compromised, first establish integrity from a trusted recovery environment or independent records. Restore verified software and configuration, and resolve credential compromise through the site's approved process. A successful restart on an untrusted host or a matching Guard digest alone does not establish that compromise has been removed.
+
+For an isolated daemon/service failure on an otherwise trusted host:
+
+1. Investigate the cause using the journal and section 16. If systemd already recovered the service, do not start another instance. If inactive, and the underlying failure is resolved, use the trusted OS service manager to start the verified daemon. Refer to section 8.1.4 for the commands and startup checks.
+2. On the same running ENFORCE kernel, expect recovery to retain ENFORCE. The startup implementation verifies the previous committed Guard digest and epoch before making the new generation operational. If the configuration or compiled Guard differs, recovery can be rejected; do not try to force replacement or relax Guard solely to pass startup. Investigate differences against the known-good policy, binaries and configuration. Use an approved controlled recovery procedure if normal management cannot proceed.
+3. Verify DAEMON_READY, managed worker initialization, expected mode, settled startup state and the new Epoch. Obtain fresh eligible administrator/officer logins and re-register existing keys if necessary. Old registered sessions, pending requests and tickets are not a basis for renewed authorization. Check the active policy and GUARD_VERIFY from section 8.
+4. Confirm normal workload access, intended denials on safe probes, fresh MPA when required, and audit/notification/monitoring function (section 10). Confirm root cause and any unverified evidence or operation is addressed according to the incident response plan. Do not automatically issue START or STOP just because teald restarted; check the actual kernel mode.
+5. If an OS reboot is required, preserve evidence first where possible; verify the selected kernel, LSM and boot identity after reboot. A fresh boot starts in AUDIT: verify the previously qualified configuration and readiness, then use authorized START before claiming ENFORCE protection. If software or policy changed, perform the separate qualification required by section 10. Use the trusted recovery console and approved boot procedure. Booting a trusted stock kernel can be a last-resort availability measure in an isolated recovery environment; it is not equivalent TEAL protection. Record the loss of protection, and restore the qualified TEAL configuration before resuming normal operation.
+
+Keep isolation and monitoring until the intended protection and normal service are verified again and the responsible operators authorize return to service. If integrity or availability cannot be established, retain isolation and escalate. See [C5c6 verification](./specs.jp/TEAL_開発ドキュメント/C5c6-verification-report.md) for the tested failure/recovery cases and their limitations.
+
+### 14.5. Example: SSH service recovery
+
+For SSH startup or connection failure in the reference Ubuntu environment, retain a trusted console and investigate the service, socket, generator and TEAL policy decisions:
+
+```bash
+sudo ss -lntp 'sport = :22'
+sudo systemctl status ssh.service ssh.socket --no-pager -l
+sudo journalctl -b -u ssh.service -u ssh.socket --no-pager
+```
+
+Adapt the port and unit names to the actual installation. Check generator errors even if daemon-reload exits zero. Distinguish an SSH configuration or OS failure from an intended TEAL denial. A legitimate operation blocked by policy requires a narrow, separately validated correction through the authorized policy update procedure (sections 9–10). Do not disable protection to silence the error.
+
+After authorized recovery and correction of the underlying problem, the following may restore the reference Ubuntu socket-activated setup:
+
+```bash
+sudo systemctl reset-failed ssh.service ssh.socket
+sudo systemctl daemon-reload
+sudo systemctl start ssh.socket
+sudo systemctl start ssh.service
+```
+
+Reset failed state only after investigating the failure. Use the applicable service activation method for the installation, and verify fresh SSH/SCP and eligible management login contexts from trusted sources before closing the recovery console or releasing maintenance restrictions. The earlier Test 17 confirmed targeted SSH recovery, not full unattended-upgrade safety (section 10).
 
 ## 15. Known limitations
 
-Kernel compromise is outside the present protection boundary. RIM/alias-resistant management socket identity, full management login-context enforcement, epoch-bound decision barrier, ticket-consumption evidence consistency, PAM peer lifetime race, end-to-end daemon shutdown validation, and approved WRITE regression remain open. Network control is not comprehensive TEAL-NET enforcement. Hook coverage and resource identity must be assessed for the actual operation; the reference does not guarantee protection of every replacement, alias or namespace mutation. See development-backlog.md and the current specifications and test reports in the repository. Workstation ENFORCE and full unattended-upgrade regression remain unverified.
+This guide describes the current PoC and the scope of its tests, not a production security certification. The C3/C4/C5 implementation and regression work addressed several of the earlier open issues. The remaining boundaries must be evaluated separately for each deployment.
+
+| Area | Implemented or verified boundary and remaining work |
+| --- | --- |
+| Kernel and boot trust | Arbitrary kernel compromise, boot chain compromise and privileged alteration outside the implemented hooks are outside the blanket guarantee. Assess the actual trusted boot and protected boot files separately. |
+| Resource identity / RIM | Alias-resistant management UNIX socket identity and broader resource/namespace identity protection remain incomplete. Path/operation rules alone do not cover every alias, replacement, namespace mutation or already-open file descriptor/connection. |
+| Management login / PAM | Verified management login context and session lifecycle checks are implemented and regression-tested for defined cases; STATUS and NETLINK_STATUS are daemon-gate exceptions. This does not certify every PAM service, PID/FD race, namespace case, or all root-originated activity. |
+| Epoch / policy updates | START/STOP/FLUSH and recovery have epoch-bound transitions and ticket invalidation. ENFORCE Guard policy replacement remains rejected pending the full policy-update decision barrier; use the staged AUDIT workflow. |
+| Ticket and audit correlation | C4 and C5 improved epoch/time correlation and Slow Path decision metadata, including delayed events. Missing or uncertain INFO, queue loss, response anomalies and incomplete records must not be reconstructed as confirmed operations; boot identity matters across restarts. |
+| Shutdown / persistence | Ordered worker drain, Evidence synchronization, Notification persistence and MPA SHUTDOWN were implemented and validated in C5c6. That test used orderly termination and AI disabled. SIGKILL, OOM, power loss, disk failures and every admitted/in-flight boundary are not covered by a general persistence guarantee. |
+| Guard / service availability | Selective ENFORCE fallback is verified for tested targets and operations. A privileged attacker may stop or interfere with teald/service recovery. Guard coverage is not full user-space policy enforcement during daemon absence. Independent containment and monitoring remain necessary. |
+| Network / TEAL-NET | Named UNIX CONNECT authorization and restricted abstract IPC caching are implemented; full IP/port policy, alias-resistant endpoint identity and automatic maintenance/recovery network restrictions are future work. Use independent network controls. |
+| Platform and workload qualification | Workstation ENFORCE, comprehensive unattended-upgrade replay, long-term workload coverage, and the specific approved SSH configuration WRITE test (Test 17.10b) remain unqualified. C5b5 verified other MPA operations; do not generalize those cases. |
+| Optional AI and mail | C5c5e covered bounded AI/notification shutdown cases; C5c6 used AI disabled. Provider failures, SMTP acceptance vs final delivery, and deployment-specific credentials, independent monitoring and network restrictions must be validated in the intended environment. |
+
+See the current specifications, [C5b5 verification](./specs.jp/TEAL_開発ドキュメント/C5b5-verification-report.md), [C5c6 verification](./specs.jp/TEAL_開発ドキュメント/C5c6-verification-report.md) and development-backlog.md for the implementation history and pending work. Historical backlog entries may reflect an earlier implementation baseline; use the associated verification reports to establish the current tested scope.
 
 ## 16. Troubleshooting
 
-For build/toolchain failures, use the pinned versions and `make rustavailable` in the Build Guide. For daemon startup, inspect `sudo systemctl status teald`, `sudo journalctl -u teald`, kernel logs, JSON validity, ownership/ACLs, and READY/epoch. For CLI failures, distinguish DAC, roles, key registration, PAM state and runtime policy. For an unexpected denial, inspect the full event and matched rule before editing policy. Do not weaken access control simply to silence diagnostics.
+Use the trusted containment and evidence-preservation procedure in section 14 when protection is uncertain or compromise is suspected. Begin with read-only observations; do not loosen DAC/ACL, role, MPA or Guard rules to clear a symptom. The following messages are examples from the implementation or tested environment; wording can differ by version.
 
+| Symptom / message | What to check / next action |
+| --- | --- |
+| CLI: failed to connect to teald / No such file or directory | Check the service PID/state, startup journal, socket existence and configured paths, kernel/READY compatibility. If absent, CLI Guard verification is unavailable; do not infer AUDIT. |
+| Shell: Permission denied executing teal-cli (rc=126) | Check actual UID, file/dir DAC and TEAL execution policy evidence. This is distinct from a daemon rejection after connection. |
+| LoginUidMismatch / LoginContextRejected / SessionNotRegistered | Check actual direct login UID, terminal and registered PAM session, source restrictions and daemon restart history. Establish a fresh permitted login; sudo/su does not substitute for it. |
+| GUARD_VERIFY control is not configured / not permitted for this UID | Check active management control, non-root permitted role and registered login. Use the approved policy update procedure if a control is absent. |
+| Guard mismatch / ENFORCE recovery blocked | Preserve current evidence, verify the prior known-good policy, compiled manifest and runtime state. Do not replace an active Guard implicitly, repeat START/STOP blindly, or bypass the synchronization check. |
+| Systemd 203/EXEC / unexpected restart loop | Verify executable installation, service/unit/drop-ins, dependency and kernel/LSM denial evidence. C5c6 found an excessive Guard operation mask that interfered with recovery; the correction was verified, but 203/EXEC has multiple possible causes. Investigate before resetting failure state or attempting another start. |
+| SHUTDOWN requires AUDIT mode / kernel AUDIT and READY | Verify actual mode and lifecycle readiness. Use the distinct MPA STOP workflow only in a prepared maintenance environment. |
+| MPA rejected / audit_id mismatch / request expired | Review the current pending request, epoch, eligible initiator/approver, independent approval and timeout. Never reuse a denied, expired or previous-generation request. |
+| Guard policy replacement in ENFORCE requires epoch-bound decision barrier | ENFORCE replacement is intentionally unavailable; validate changes separately and use the authorized AUDIT update procedure. |
+| STAGE_INIT: staging already contains files | Review existing staged edits. Use --force only for deliberately authorized discard, not as a routine error recovery step. |
+| TICKET_ADD skipped / suspended during epoch transition | Check login context, epoch transition and queue state; an optional cache issuance failure does not by itself prove denial of the original operation. Check actual response and evidence. |
+| Unexpected ACCESS_DENIED / EACCES | Inspect the actual request action, subject, target/destination, rule and contextual constraints, and OS permissions. Decide whether it is intended rejection, a legitimate workload issue or anomalous activity; do not blindly allow. |
+| Increasing drops, queue backlog or prolonged DRAIN | Check workload, buffer/queue health, audit disk capacity and worker/journal reports. Keep protection prerequisites and investigate; a wait-settle success alone is insufficient. |
+| No notification received / missing evidence | Check daemon and mailer status, evidence/notification reports and independent monitoring; missing delivery is not proof that no DENY occurred. See section 11. |
+
+For build/toolchain failures, check the pinned versions and `make rustavailable` in the Build Guide. Review JSON syntax, schema, ownership and ACLs in a private working copy where possible; a syntax check alone does not establish valid semantics. For diagnosis of a specific denial, filter the audit records to the actual time, boot context, Epoch, path or ticket as applicable (section 11). Validate an operational or policy change in the representative isolated environment before deployment, and use the readiness checks in section 8 to confirm recovery.
 
 ## Appendix A. Optional AI Interface
 
