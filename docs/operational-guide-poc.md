@@ -69,11 +69,12 @@ From each actual admin and security_officer login, without sudo:
 
 ```bash
 teal-cli status
-teal-cli keygen
+# Only for a new identity with no existing key files:
+# teal-cli keygen
 teal-cli register
 ```
 
-Generate a key only if a suitable key does not exist; protect the private key and never commit it. Re-register after daemon restart when necessary. Registration supplies a public key for signed commands; it does not grant roles or replace a verified login. START, STOP, SHUTDOWN, POLICY_UPDATE, FLUSH, TICKET, APPROVE and DENY use signed requests. REGISTER is public-key registration, not the same signed decision protocol. Do not regenerate keys merely because the daemon restarted. A signature, a valid login context and permission for the requested operation are separate checks. Not every CLI command is signed.
+The keygen command writes the private and public key files; it is not a presence check. For a new identity only, verify that neither ~/.teal/id_bls nor ~/.teal/id_bls.pub exists (including symlinks), then run keygen before register. If only one file exists or a key must be rotated, recover or replace it through a reviewed identity procedure, not by unconditionally generating a new key. Protect the private key and never commit it. Re-register after daemon restart when necessary. Registration supplies a public key for signed commands; it does not grant roles or replace a verified login. START, STOP, SHUTDOWN, POLICY_UPDATE, FLUSH, TICKET, APPROVE and DENY use signed requests. REGISTER is public-key registration, not the same signed decision protocol. Do not regenerate keys merely because the daemon restarted. A signature, a valid login context and permission for the requested operation are separate checks. Not every CLI command is signed.
 
 ## 5. Login context
 
@@ -104,7 +105,21 @@ A request outside managed scope returns Pass (NotManaged). Within managed scope,
 | max_uses | Reuse limit for normal cached ALLOW; MPA consumption and cache issuance depend on the operation and authorization path |
 | ticket_profile | Review silent_io, inherit and allow_nameless_ipc carefully; avoid enabling broad reuse for sensitive resources |
 
-Normal ALLOW and explicit TICKET are distinct. A rule may permit normal Fast Path caching even if pre_approval.enabled is false; disabling explicit pre-approval is not a general cache-disable switch. Review TTL, use limits and profiles together. For destructive or namespace-changing operations use the actual operation name: UNLINK is file unlink; DELETE covers directory removal (rmdir); RENAME has both source and destination. Do not substitute one for another or assume an approval covers a different destination.
+Normal ALLOW and explicit TICKET are distinct. A rule may permit normal Fast Path caching even if pre_approval.enabled is false; disabling explicit pre-approval is not a general cache-disable switch. Review TTL, use limits and profiles together. Use the schema's operation identifiers in policy JSON, not the shorter labels in audit output:
+
+| Policy JSON action.ops | Typical audit action | Meaning |
+| --- | --- | --- |
+| READ | READ | Read |
+| WRITE | WRITE | Write |
+| EXECUTE | EXECUTE | Execute |
+| FILE_UNLINK | UNLINK | Remove file name (unlink) |
+| FILE_DELETE | DELETE | Remove directory (rmdir) |
+| FILE_RENAME | RENAME | Rename, including both source and destination |
+| FILE_CHMOD | CHMOD | Change permissions |
+| FILE_CHOWN | CHOWN | Change ownership |
+| NET_CONNECT | CONNECT | Currently implemented UNIX socket connection checks; full IP/port policy is future work |
+
+Do not substitute UNLINK for DELETE or assume an approved RENAME covers a different destination. These are authorization hook operations, not a complete list of all possible filesystem or network effects.
 
 CONNECT for named UNIX-domain sockets is evaluated through Slow Path, including approved requests. Explicit endpoint rules must not produce reusable CONNECT file tickets. Abstract UNIX IPC caching is restricted to object-independent SubjectOnly ALLOW rules with an explicit SILENT_IO or NAMELESS_IPC profile, no origin script/applet, login-context or time constraints, and a pathless observation; the kernel also verifies the actual abstract UNIX address. Normal file tickets cannot seed CONNECT privileges. SILENT_IO, inheritance and directory preload have their own scopes; do not grant them simply to reduce logging. This is not IP/port policy enforcement or a guarantee against UNIX socket aliasing. Full TEAL-NET endpoint identity and recovery network controls are future work.
 
@@ -119,7 +134,7 @@ Explicit TICKET requires effect allow or need_approval, pre_approval.enabled=tru
 The intended sequence is:
 
 1. An eligible requester runs `teal-cli ticket RULE_ID` from an authorized account. Check ticket eligibility, role, CLI access and rule constraints first.
-2. An independent security_officer runs `teal-cli list`, reviews the draft ID, target, rule and epoch, and uses `teal-cli approve DRAFT_ID` (or denies it). Check `teal-cli approve --help` against the installed version.
+2. For an MPA-required draft, an independent security_officer runs `teal-cli list`, reviews the draft ID, target, rule and epoch, and uses `teal-cli approve DRAFT_ID` (or denies it). Check `teal-cli approve --help` against the installed version.
 3. The requester performs the approved operation; the daemon checks the approved draft against the actual operation, context and epoch, authorizes within its scope, and may issue a kernel cache ticket only when eligible. For named UNIX CONNECT, approval is consumed through Slow Path rather than a CONNECT cache.
 4. Verify expiration, use counts and actual operation outcomes, including an unapproved target or destination and reuse beyond the authorized limit. Do not assume every successful Slow Path operation produces a TICKET_CONSUMED record, or that a TICKET_ISSUED record proves the later operation succeeded. Never treat approval for one rule as blanket permission.
 
@@ -137,7 +152,7 @@ C5b5 verified positive and negative MPA cases for disposable RENAME, UNLINK, dir
 | status | Daemon login-context gate not applied; CLI/DAC/LSM restrictions still apply | Inspect state and queue health |
 | list | Authorized management login and command access | Inspect pending requests |
 | guard-verify | Explicit guard_verify control; admin or security_officer; non-root; no MPA | Verify active Guard against the compiled policy |
-| stage-init / diff | admin for stage creation; review access for diff | Prepare / review policy |
+| stage-init / diff | policy_update initiator for stage creation; local read access for diff | Prepare / review policy; neither applies it |
 | policy-update | admin; one security_officer approval | Apply reviewed policy in AUDIT |
 | flush | admin; one security_officer approval | Invalidate cached tickets and pending approvals; advance epoch, retain mode |
 | notify | admin; no MPA | Notification management/listing; check installed CLI help |
@@ -292,7 +307,7 @@ C5c6 verified authorized exit 42 and restart suppression after the Netlink TX li
 
 ## 9. Updating policy after installation
 
-First validate the exact proposed change in a separate representative environment following section 10. Use an authenticated admin login. The current implementation rejects ENFORCE policy replacement involving Guard; do not bypass the restriction. Arrange an approved maintenance window, independently restrict network access to trusted maintenance sources, retain an independent recovery console and quiesce ordinary workloads before using MPA STOP to enter AUDIT. TEAL-NET does not currently automate this restriction. Record the known-good policy, installed versions, status, Guard digest and available recovery materials before changing anything.
+First validate the exact proposed change in a separate representative environment following section 10. Use an authenticated admin login. The current implementation rejects POLICY_UPDATE in ENFORCE; do not bypass the restriction. Arrange an approved maintenance window, independently restrict network access to trusted maintenance sources, retain an independent recovery console and quiesce ordinary workloads before using MPA STOP to enter AUDIT. TEAL-NET does not currently automate this restriction. Record the known-good policy, installed versions, status, Guard digest and available recovery materials before changing anything.
 
 ```bash
 teal-cli stage-init
@@ -311,7 +326,7 @@ chmod --reference="$REF" "$NEW"
 getfacl -a "$REF" | setfacl --set-file=- "$NEW"
 ```
 
-Add new policy files to the staged bundle explicitly. Do not use `stage-init --force` unless intentionally discarding earlier staging edits. The independent reviewer inspects the staged files and diff, then runs `teal-cli list` and `teal-cli approve policy_update AUDIT_ID STAGED_HASH`, using the actual pending ID and hash. Verify the approval response, epoch advancement, no remaining request for this update, matching epochs, Guard READY and digest agreement, and active file/ACL integrity. Compare the active policy and resulting Guard with the reviewed configuration for this installation. Do not infer success solely from approval or from an unchanged entry count. Known diff limitations include some role/login-context and management changes; inspect JSON differences as well as the CLI classification. Repeat validation of affected operations before START, then check ENFORCE and a bounded set of safe positive and negative checks. Keep maintenance restrictions until verification succeeds. If the update is rejected or checks fail, record the outcome, inspect actual state and restore a reviewed known-good configuration through the same authorized staging/update procedure where available; do not overwrite the active tree. If recovery is not possible through normal controls, keep isolation and use the recovery procedure. Do not release the system merely because a policy file was restored.
+Add new policy files to the staged bundle explicitly. Do not use `stage-init --force` unless intentionally discarding earlier staging edits. The independent reviewer inspects the staged files and diff, then runs `teal-cli list` and `teal-cli approve policy_update AUDIT_ID STAGED_HASH`, using the actual pending ID and hash. Verify the approval response, epoch advancement, no remaining request for this update, matching epochs, Guard READY and digest agreement, and active file/ACL integrity. Compare the active policy and resulting Guard with the reviewed configuration for this installation. Do not infer success solely from approval or from an unchanged entry count. Known diff limitations include some role/login-context and management changes; inspect JSON differences as well as the CLI classification. The staged directory hash covers non-hidden JSON content, including optional ai.json and mailer.json when present; inspect such files explicitly even if the classified policy diff does not show them. This hash is distinct from the canonical Guard digest and does not cover external credentials or unit files. It neither validates optional subsystem settings nor guarantees their live activation. If the change also requires binary, service or AI startup changes, remain in restricted AUDIT after verifying the policy update, complete the separate MPA SHUTDOWN and maintenance procedure (section 8.1), and defer START until the post-start checks pass. Otherwise repeat validation of affected operations before START, then check ENFORCE and a bounded set of safe positive and negative checks. Keep maintenance restrictions until verification succeeds. If the update is rejected or checks fail, record the outcome, inspect actual state and restore a reviewed known-good configuration through the same authorized staging/update procedure where available; do not overwrite the active tree. If recovery is not possible through normal controls, keep isolation and use the recovery procedure. Do not release the system merely because a policy file was restored.
 
 ## 10. AUDIT validation and ENFORCE readiness
 
@@ -656,7 +671,7 @@ This guide describes the current PoC and the scope of its tests, not a productio
 | Kernel and boot trust | Arbitrary kernel compromise, boot chain compromise and privileged alteration outside the implemented hooks are outside the blanket guarantee. Assess the actual trusted boot and protected boot files separately. |
 | Resource identity / RIM | Alias-resistant management UNIX socket identity and broader resource/namespace identity protection remain incomplete. Path/operation rules alone do not cover every alias, replacement, namespace mutation or already-open file descriptor/connection. |
 | Management login / PAM | Verified management login context and session lifecycle checks are implemented and regression-tested for defined cases; STATUS and NETLINK_STATUS are daemon-gate exceptions. This does not certify every PAM service, PID/FD race, namespace case, or all root-originated activity. |
-| Epoch / policy updates | START/STOP/FLUSH and recovery have epoch-bound transitions and ticket invalidation. ENFORCE Guard policy replacement remains rejected pending the full policy-update decision barrier; use the staged AUDIT workflow. |
+| Epoch / policy updates | START/STOP/FLUSH and recovery have epoch-bound transitions and ticket invalidation. POLICY_UPDATE remains rejected in ENFORCE pending the full policy-update decision barrier; use the staged AUDIT workflow. |
 | Ticket and audit correlation | C4 and C5 improved epoch/time correlation and Slow Path decision metadata, including delayed events. Missing or uncertain INFO, queue loss, response anomalies and incomplete records must not be reconstructed as confirmed operations; boot identity matters across restarts. |
 | Shutdown / persistence | Ordered worker drain, Evidence synchronization, Notification persistence and MPA SHUTDOWN were implemented and validated in C5c6. That test used orderly termination and AI disabled. SIGKILL, OOM, power loss, disk failures and every admitted/in-flight boundary are not covered by a general persistence guarantee. |
 | Guard / service availability | Selective ENFORCE fallback is verified for tested targets and operations. A privileged attacker may stop or interfere with teald/service recovery. Guard coverage is not full user-space policy enforcement during daemon absence. Independent containment and monitoring remain necessary. |
@@ -680,7 +695,7 @@ Use the trusted containment and evidence-preservation procedure in section 14 wh
 | Systemd 203/EXEC / unexpected restart loop | Verify executable installation, service/unit/drop-ins, dependency and kernel/LSM denial evidence. C5c6 found an excessive Guard operation mask that interfered with recovery; the correction was verified, but 203/EXEC has multiple possible causes. Investigate before resetting failure state or attempting another start. |
 | SHUTDOWN requires AUDIT mode / kernel AUDIT and READY | Verify actual mode and lifecycle readiness. Use the distinct MPA STOP workflow only in a prepared maintenance environment. |
 | MPA rejected / audit_id mismatch / request expired | Review the current pending request, epoch, eligible initiator/approver, independent approval and timeout. Never reuse a denied, expired or previous-generation request. |
-| Guard policy replacement in ENFORCE requires epoch-bound decision barrier | ENFORCE replacement is intentionally unavailable; validate changes separately and use the authorized AUDIT update procedure. |
+| POLICY_UPDATE in ENFORCE is not supported | ENFORCE replacement is intentionally unavailable; validate changes separately and use the authorized AUDIT update procedure. |
 | STAGE_INIT: staging already contains files | Review existing staged edits. Use --force only for deliberately authorized discard, not as a routine error recovery step. |
 | TICKET_ADD skipped / suspended during epoch transition | Check login context, epoch transition and queue state; an optional cache issuance failure does not by itself prove denial of the original operation. Check actual response and evidence. |
 | Unexpected ACCESS_DENIED / EACCES | Inspect the actual request action, subject, target/destination, rule and contextual constraints, and OS permissions. Decide whether it is intended rejection, a legitimate workload issue or anomalous activity; do not blindly allow. |
@@ -722,7 +737,7 @@ Prefer a local provider when audit records must stay on the host. A cloud provid
 
 Enable AI first in an isolated AUDIT environment. Record provider, model, settings and TEAL commit. Check initialization, READY, actual mode, audit processing, analysis results, queue/backpressure indicators, resource use and notification delivery if configured. Test timeout, provider outage, invalid credentials/configuration, malformed responses and queue saturation separately; verify that authorization and evidence collection remain correct. Do not infer successful AI notification from a DENY email. The available daemon startup source propagates errors from `ai::init_ai()`; invalid AI initialization can therefore prevent daemon startup. Runtime isolation and failure behavior require explicit regression testing, not an unconditional availability guarantee.
 
-To disable AI, restore `enabled: false` through the authorized configuration procedure, remove unneeded cloud credentials/drop-ins and restart in a controlled maintenance window. Confirm READY, mode, audit flow and new trusted logins; daemon restart invalidates previous PAM registrations. Preserve evidence before recovery. Do not weaken policy to permit model connectivity. C5c5e exercised controlled AI cancellation, queue pressure, persistence and notification handoff failure cases; cloud-provider and full mail delivery qualification for the deployed release remains separate.
+To disable AI, restore `enabled: false` through the staged and MPA-approved configuration procedure in section 9. Remain in restricted AUDIT, complete the independent MPA SHUTDOWN (section 8.1), remove unneeded cloud credentials/drop-ins and start the daemon as described in Build Guide Appendix D. Do not use a routine OS service restart as a substitute for SHUTDOWN. Confirm READY, mode, audit flow and new trusted logins; daemon restart invalidates previous PAM registrations. Preserve evidence before recovery. Do not weaken policy to permit model connectivity. C5c5e exercised controlled AI cancellation, queue pressure, persistence and notification handoff failure cases; cloud-provider and full mail delivery qualification for the deployed release remains separate.
 
 ### A.4 Analysis evidence and maintenance shutdown
 

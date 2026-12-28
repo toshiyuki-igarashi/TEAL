@@ -28,6 +28,8 @@ TEAL is implemented as an experimental Linux Security Module (LSM) integrated in
 
 ### 2 Installation
 
+The installation commands below target a fresh evaluation host. On an existing TEAL installation, source checkout and compilation may be performed separately, but do not install replacement kernels, binaries, PAM modules, service units or active configuration before completing the applicable authorized change and maintenance procedure in the [Operational Guide](./operational-guide-poc.md), sections 8.1 and 9. Qualify the exact release in a separate environment first.
+
 First, install the necessary build tools (excluding Rust):
 
 ```bash
@@ -209,13 +211,21 @@ This option requires `CONFIG_DEBUG_KERNEL=y` and `CONFIG_LOCK_DEBUGGING_SUPPORT=
 Save your changes and exit the interface. When executing the build, ensure that you accept the default values for any unconfigured option prompts.
 
 ```bash
+# Example: choose a distinct suffix for this build.
+./scripts/config --file ../kernel_build_v6.8/.config --set-str LOCALVERSION "-teal-eval1"
+LIBCLANG_PATH=/usr/lib/llvm-17/lib make LLVM=-17 O=../kernel_build_v6.8 olddefconfig
+make LLVM=-17 O=../kernel_build_v6.8 rustavailable
+make -s LLVM=-17 O=../kernel_build_v6.8 kernelrelease
+
 # Final build using LLVM 17
 LIBCLANG_PATH=/usr/lib/llvm-17/lib make LLVM=-17 O=../kernel_build_v6.8 -j$(nproc)
+make -s LLVM=-17 O=../kernel_build_v6.8 kernelrelease
+cat ../kernel_build_v6.8/include/generated/utsrelease.h
 ```
 
 #### Install Kernel and Modules
 
-Install the compiled kernel and modules, then update the GRUB bootloader.
+Use the actual reported kernelrelease, not the source directory name, to identify the build. Verify that the release is distinct from installed fallback kernels before installation. Check the corresponding vmlinuz, initrd and modules directory after installation; retain a known-good boot entry. Install the compiled kernel and modules, then update the GRUB bootloader.
 
 ```bash
 # Install modules
@@ -234,8 +244,12 @@ sudo update-grub
 ```bash
 cd ~/TEAL/src
 
-rustup update
-cargo build --release
+# Use the qualified user-space toolchain (separate from the kernel Rust toolchain).
+rustup show active-toolchain
+rustc --version
+cargo --version
+git rev-parse HEAD
+cargo build --locked --release
 
 # Deploy binaries with correct ownership (root) and permissions (755)
 sudo install -o root -g root -m 0755 target/release/libpam_teal.so /lib/x86_64-linux-gnu/security/pam_teal.so
@@ -310,14 +324,21 @@ If `/etc/teal.d` already exists, stop here and use the Operational Guide's polic
 ```bash
 (
     set -euo pipefail
-    test ! -e /etc/teal.d && test ! -L /etc/teal.d
+    if sudo test -e /etc/teal.d || sudo test -L /etc/teal.d; then
+        printf '%s\n' 'Existing configuration: use the authorized update procedure.' >&2
+        exit 1
+    fi
     for f in "$WORK"/*.json "$WORK"/policies/*.json; do jq -e . "$f" >/dev/null; done
+    policy_files=$(jq -er '.policy_files | if type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9_-]+[.]json$")) then .[] else error("invalid policy_files") end' "$WORK/bundle.json")
+    while IFS= read -r n; do
+        [[ "$n" =~ ^[A-Za-z0-9_-]+\.json$ ]]
+        test -f "$WORK/policies/$n"
+    done <<< "$policy_files"
     sudo install -d -o root -g teal -m 0750 /etc/teal.d /etc/teal.d/policies
     sudo install -o root -g teal -m 0640 "$WORK"/{bundle,roles,management}.json /etc/teal.d/
-    for n in $(jq -r '.policy_files[]' "$WORK/bundle.json"); do
-        [[ "$n" =~ ^[A-Za-z0-9_-]+\.json$ ]]
+    while IFS= read -r n; do
         sudo install -o root -g teal -m 0640 "$WORK/policies/$n" /etc/teal.d/policies/
-    done
+    done <<< "$policy_files"
     for d in /etc/teal.d /etc/teal.d/policies; do
         sudo setfacl --set 'u::rwx,u:tealadmin:r-x,g::r-x,g:teal-review:r-x,m::r-x,o::---,d:u::rwx,d:u:tealadmin:r-x,d:g::r-x,d:g:teal-review:r-x,d:m::r-x,d:o::---' "$d"
     done
@@ -398,10 +419,10 @@ The socket is activated by systemd at boot. Do not enable the mailer service its
 Before starting the daemon, you must boot into the newly compiled TEAL kernel.
 
 **1. Secure Boot Considerations**
-If your system has UEFI Secure Boot enabled, you must either sign the newly compiled kernel and modules with your Machine Owner Key (MOK) or temporarily disable Secure Boot in the BIOS/UEFI settings for this PoC.
+If UEFI Secure Boot is enabled, use a qualified signing and key enrollment procedure for the actual kernel and modules (see Appendix C). Disabling Secure Boot weakens the boot trust boundary and is acceptable only for an explicitly isolated experiment, not as a production installation or recovery step.
 
 **2. GRUB Configuration (`/etc/default/grub`)**
-For an isolated TEAL-only experiment and easy fallback to the stock kernel, update your GRUB configuration. Do not disable other LSMs on a production system merely to install TEAL; the QEMU reference was tested with multiple LSMs active. *(An example configuration is provided at `examples/grub` in the repository).*
+For an isolated TEAL-only experiment and easy fallback to the stock kernel, update your GRUB configuration. Do not disable other LSMs on a production system merely to install TEAL; the QEMU reference was tested with multiple LSMs active. *(The historical example is [examples/default/grub](../examples/default/grub); adapt it to your intended LSM set rather than copying it verbatim.)*
 
 Modify `/etc/default/grub` to include:
 
@@ -421,7 +442,7 @@ sudo update-grub
 ```
 
 **3. Advanced Example Policies (Log Storm Prevention)**
-For production-like high-load environments, refer to `examples/01-bundle.json` and `examples/02-bundle.json`. These examples demonstrate how to correctly configure `silent_io` and inheritance settings to avoid audit log storms.
+For policy examples, see [policy-examples.md](./policy-examples.md) and the [reference bundle](../examples/teal.d/bundle.json). Review the exact scope of `silent_io`, inheritance and directory preloading; do not broaden authorization to reduce log volume. Qualify performance and negative authorization cases separately.
 
 **4. Reboot the System**
 For a fresh installation, reboot and select the newly compiled TEAL kernel from the GRUB menu. For an existing TEAL installation, complete the planned maintenance and authorized SHUTDOWN procedure in the Operational Guide before an intended reboot; keep the recovery console and independent network restrictions. Verify that boot assets for the selected kernel are covered by the reviewed policy, not just those of a previous release.
@@ -560,19 +581,26 @@ No automatic boot-ID field or boot-boundary rotation is implied by this example.
 
 #### C. Kernel Signing with Machine Owner Key (MOK)
 
-If you need to sign the kernel in an Ubuntu/Xubuntu environment due to UEFI Secure Boot, follow the procedures below.
+This historical MOK example covers kernel image signing and enrollment, not a complete module-signing or verified-boot deployment. Qualify your distribution-specific boot chain, module signatures and trust configuration independently before use. Reuse an existing trusted signing key when appropriate; do not regenerate or expose it merely because the kernel release changed.
 
 **Step 1: Generate and Import the MOK**
 
 ```bash
-# 1. Create the private key (MOK.priv) and PEM certificate (MOK.pem) in one step
+# New signing identity only, in a private directory; protect the key.
+umask 077
+# 1. Create the private key (MOK.priv) and PEM certificate (MOK.pem)
 openssl req -new -x509 -newkey rsa:2048 -keyout MOK.priv -out MOK.pem -nodes -days 3650 -subj "/CN=TEAL Verification Key/"
 
 # 2. Generate DER format (MOK.der) from PEM to import into mokutil
 openssl x509 -in MOK.pem -outform DER -out MOK.der
 
-# 3. Sign the kernel (using PEM)
-sudo sbsign --key MOK.priv --cert MOK.pem /boot/vmlinuz-6.8.12 --output /boot/vmlinuz-6.8.12
+# 3. Sign the actual new kernel image (using PEM); never use the running
+# kernel's release by default. Replace the example with kernelrelease.
+KREL=6.8.12-teal-eval1
+sudo sbsign --key MOK.priv --cert MOK.pem "/boot/vmlinuz-$KREL" --output "vmlinuz-$KREL.signed"
+sbverify --cert MOK.pem "vmlinuz-$KREL.signed"
+# After successful verification, retain the original in a protected backup
+# and install the signed image through the qualified maintenance procedure.
 
 # 4. Schedule the key for enrollment in UEFI (using DER)
 sudo mokutil --import MOK.der
@@ -594,7 +622,7 @@ When executing `mokutil`, you will be prompted for passwords in two distinct sta
 
 > **Crucial Warning for the MOK Password (Stage 2)**
 > The UEFI screen (blue screen) after reboot frequently defaults to a "US (English) layout". If you use symbols like `@` or `_` assuming a JIS (Japanese) layout, you may be unable to type them correctly, resulting in authentication failure.
-> **Recommendation:** To prevent lockout, set a password using **"only numbers (e.g., 12345678)" or "only simple lowercase letters"**. This password is a throwaway used merely to enroll the key into the firmware, so high cryptographic strength is unnecessary here.
+> **Recommendation:** Choose a strong, unique temporary enrollment password that can be entered reliably on the firmware keyboard layout. Do not reuse an account password or publish the enrollment password.
 
 **Step 2: Reboot and Enroll the Key in UEFI**
 
@@ -611,7 +639,7 @@ Upon restarting the PC, before the OS (GRUB) boots, a blue screen titled **"Perf
 
 ##### D.1 Common AI configuration (all providers)
 
-AI analysis is optional and advisory. Complete the basic installation and verify AUDIT operation first. No AI provider or API key is needed for the basic deployment. The distributed `examples/teal.d/ai.json` is the supplied evaluation configuration, with `enabled: false`. Do not add it to `bundle.json`.
+AI analysis is optional and advisory. Qualify the basic installation in AUDIT before adding AI. For an existing installation, use the staged update and authorized maintenance procedure below. No AI provider or API key is needed for the basic deployment. The distributed `examples/teal.d/ai.json` is the supplied evaluation configuration, with `enabled: false`. Do not add it to `bundle.json`.
 
 The following settings are examples from the supplied configuration, not a guarantee that a cloud model is currently available:
 
@@ -632,7 +660,22 @@ AI_WORK=$(mktemp -d "$HOME/teal-ai.XXXXXXXX")
 cp examples/teal.d/ai.json "$AI_WORK/ai.json"
 ```
 
-The current source defines `AI_CONFIG_PATH` as `/etc/teal.d/ai.json` in `src/teald/src/ai/mod.rs`. Edit the working copy (`nano "$AI_WORK/ai.json"`) to select the provider and model; keep `enabled: false` until provider setup is complete. The Groq and Gemini adapters require `GROQ_API_KEY` and `GEMINI_API_KEY`, respectively, and reject missing or empty values. Do not assume AI settings are included in the policy hash or MPA update.
+The current source defines `AI_CONFIG_PATH` as `/etc/teal.d/ai.json` in `src/teald/src/ai/mod.rs`. Edit the working copy (`nano "$AI_WORK/ai.json"`) to select the provider and model; keep `enabled: false` until provider setup is complete. The Groq and Gemini adapters require `GROQ_API_KEY` and `GEMINI_API_KEY`, respectively, and reject missing or empty values. The current directory hash includes non-hidden JSON files recursively (excluding the active root staging directory), including ai.json when present. This is distinct from the Guard digest and does not mean the policy compiler validates AI settings or dynamically reloads the provider. Credentials and systemd drop-ins outside the tree are not included.
+
+After provider setup and separate qualification, set `enabled` to true in the working copy and check its JSON syntax:
+
+```bash
+jq -e . "$AI_WORK/ai.json" >/dev/null
+```
+
+For a **fresh installation before the first daemon start**, install the reviewed configuration:
+
+```bash
+sudo install -o root -g teal -m 0640 "$AI_WORK/ai.json" /etc/teal.d/ai.json
+sudo setfacl --set 'u::rw-,u:tealadmin:r--,g::r--,g:teal-review:r--,m::r--,o::---' /etc/teal.d/ai.json
+```
+
+For an **existing installation**, follow Operational Guide section 9: restrict access, use MPA STOP if in ENFORCE, stage and review the exact ai.json contents (including appropriate ACLs), and complete MPA POLICY_UPDATE. Keep the restricted AUDIT state and perform the independent MPA SHUTDOWN procedure in section 8.1; verify exit status 42 and persistence before modifying daemon service configuration or credentials. Do not use the fresh-install copy commands on the active tree.
 
 For cloud providers, obtain a key separately and verify the selected model and permitted data processing. The evaluation daemon unit used `/etc/teal/ai-secrets.env` as an EnvironmentFile. If using that method, create a root-only file and edit it without printing secrets:
 
@@ -661,23 +704,15 @@ EnvironmentFile=/etc/teal/ai-secrets.env
 
 Do not add the drop-in for the basic or local-only installation. Never commit API keys or print them in logs. Environment variables are not a defense against root compromise. For local-only experiments no cloud API credential should be needed; confirm the adapter behavior.
 
-After configuring the selected provider, set `enabled` to true in the working copy and validate its JSON syntax:
+After the reviewed configuration and any service changes are in place, reload the units and start the daemon **only when inactive** (after verified authorized SHUTDOWN for an existing deployment):
 
 ```bash
-jq -e . "$AI_WORK/ai.json" >/dev/null
-```
-
-For initial installation (or an authorized, isolated AUDIT maintenance window), install the reviewed file. Do not overwrite a live configuration outside the authorized change procedure; keep a protected backup of any existing AI configuration first.
-
-```bash
-sudo install -o root -g teal -m 0640 "$AI_WORK/ai.json" /etc/teal.d/ai.json
-sudo setfacl --set 'u::rw-,u:tealadmin:r--,g::r--,g:teal-review:r--,m::r--,o::---' /etc/teal.d/ai.json
 sudo systemctl daemon-reload
-sudo systemctl restart teald.service
+sudo systemctl start teald.service
 sudo systemctl status teald.service --no-pager
 ```
 
-These commands assume the accounts, groups and systemd service from the basic installation. Verify READY and the expected AUDIT mode with `teal-cli status` from an authorized administrator session, re-establish trusted login sessions and register management keys as required. Do not assume a restart switches ENFORCE to AUDIT. AI initialization errors may prevent startup in the current implementation; test invalid configuration and recovery in isolation. See the Operational Guide AI appendix for queue settings, external-data considerations and fault tests.
+These commands assume the accounts, groups and systemd service from the basic installation. Never use a routine OS service restart as a substitute for MPA SHUTDOWN. Retain the maintenance restrictions until the return-to-operation checks in section 8.1 pass. Verify READY and the expected AUDIT mode with `teal-cli status` from an authorized administrator session, re-establish trusted login sessions and register management keys as required. Do not assume a restart switches ENFORCE to AUDIT. AI initialization errors may prevent startup in the current implementation; test invalid configuration and recovery in isolation. See the Operational Guide AI appendix for queue settings, external-data considerations and fault tests.
 
 ##### D.2 Local Ollama provider: installation and integration tests
 
