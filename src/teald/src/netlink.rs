@@ -3824,12 +3824,14 @@ pub fn compile_guard_manifest(bundle: &CompiledBundle) -> Result<GuardManifest> 
             continue;
         }
         let raw_ops = rule.action_match.to_u32();
-        // ActionMatcher::to_u32() is already used for single-action tickets,
-        // but its multi-action encoding is not available for review here.
-        // A multi-action or ANY policy is therefore broadened to ALL ops.
-        let exactly_one = matches!(&rule.action_match,
-            ActionMatcher::OneOf(set) if set.len() == 1);
-        let ops = if !exactly_one || raw_ops == 0 || raw_ops & !GUARD_OP_BITS != 0 {
+        // OneOf is a logical OR of known actions: to_u32() combines their
+        // individual wire bits. Preserve that union, including multi-action
+        // MPA rules. Broadening WRITE|UNLINK to ALL would block daemon
+        // bootstrap READ/EXECUTE and unrelated CONNECT during recovery.
+        // Any, empty or unsupported masks still conservatively cover ALL.
+        let ops = if matches!(&rule.action_match, ActionMatcher::Any)
+            || raw_ops == 0 || raw_ops & !GUARD_OP_BITS != 0
+        {
             GUARD_OP_BITS
         } else {
             raw_ops
@@ -4106,6 +4108,176 @@ impl NlWriter {
 #[cfg(test)]
 mod guard_sync_compiler_tests {
     use super::*;
+
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use teal_policy_engine::errors::CompileWarnings;
+    use teal_policy_engine::ir::{
+        AuditCfg, CompiledDefaults, CompiledPolicy, CompiledPreApproval,
+        CompiledPreApprovalDefaults, CompiledRolesCore, CompiledRule,
+        GroupRoleIndex, ManagedScopeIndex, MpaMatcher, ObjectMatcher, PolicyVersion,
+        RoleCatalog, SubjectMatcher, SubjectRoleIndex, TicketProfile,
+    };
+    use teal_policy_engine::types::{Action, AuditLevel, Effect, RuleType, SystemType};
+
+    fn mpa_rule(path: &str, actions: ActionMatcher) -> CompiledRule {
+        CompiledRule {
+            id: path.into(),
+            source_file: None,
+            description: None,
+            rule_type: RuleType::Standard,
+            effect: Effect::NeedApproval,
+            max_uses: 1,
+            subject: SubjectMatcher {
+                uid: None,
+                required_roles: HashSet::new(),
+                origin_program: None,
+                origin_script: None,
+                origin_applet: None,
+                login_context: None,
+            },
+            time_constraints: Vec::new(),
+            object: Some(ObjectMatcher {
+                path: Some(PathMatcher::Exact(PathBuf::from(path))),
+                ..ObjectMatcher::default()
+            }),
+            action_match: actions,
+            mpa: Some(MpaMatcher {
+                threshold: 1,
+                approver_roles: HashSet::from(["security_officer".into()]),
+            }),
+            audit: AuditCfg::default(),
+            pre_approval: CompiledPreApproval { enabled: false, ttl_sec: 60 },
+            audit_level: AuditLevel::Standard,
+            out_reason: "Guard recovery regression".into(),
+            ticket_profile: TicketProfile { flags: 0 },
+        }
+    }
+
+    fn bundle_with_rules(rules: Vec<CompiledRule>) -> CompiledBundle {
+        CompiledBundle {
+            policy: CompiledPolicy {
+                version: PolicyVersion::V1_4,
+                system_type: SystemType::Server,
+                scope: ManagedScopeIndex::from_rules(&rules),
+                rules,
+                pre_approval_defaults: CompiledPreApprovalDefaults::default(),
+                ttl_minutes: 10,
+                sweep_minutes: 5,
+            },
+            roles: CompiledRolesCore {
+                roles: RoleCatalog {
+                    known_roles: HashSet::new(),
+                    meta: HashMap::new(),
+                },
+                assignments: SubjectRoleIndex::default(),
+                group_assignments: GroupRoleIndex::default(),
+                defaults: CompiledDefaults {
+                    roles_for_unknown_user: HashSet::new(),
+                    deny_if_role_unknown: true,
+                },
+                allowed_ssh_networks: HashMap::new(),
+            },
+            warnings: CompileWarnings::default(),
+        }
+    }
+
+    fn actions(ops: &[Action]) -> ActionMatcher {
+        ActionMatcher::OneOf(ops.iter().copied().collect())
+    }
+
+    #[test]
+    fn c5c6d4b_multi_action_mpa_preserves_recovery_read_and_exec() {
+        let paths = ["/usr/local/sbin/teald", "/etc/sudoers"];
+        let bundle = bundle_with_rules(paths.iter().map(|path| {
+            mpa_rule(path, actions(&[Action::Write, Action::FileUnlink]))
+        }).collect());
+        let manifest = compile_guard_manifest(&bundle).unwrap();
+        assert_eq!(manifest.entries.len(), 2);
+        for (entry, path) in manifest.entries.iter().zip(paths) {
+            assert_eq!(entry.op_mask, 2 | 16);
+            assert_eq!(entry.target_mask, 1);
+            assert_eq!(entry.object_type, GuardObjectType::Path);
+            assert_eq!(entry.match_type, GuardMatchType::Exact);
+            assert_eq!(entry.path.as_deref(), Some(path.as_bytes()));
+        }
+        let again = compile_guard_manifest(&bundle).unwrap();
+        assert_eq!(manifest.sha256, again.sha256);
+        assert_eq!(manifest.total_bytes, again.total_bytes);
+    }
+
+    #[test]
+    fn c5c6d4b_multi_action_rename_keeps_both_targets_and_explicit_write() {
+        let mut rule = mpa_rule("/test/src", actions(&[
+            Action::Write, Action::FileRename,
+        ]));
+        rule.object.as_mut().unwrap().new_path =
+            Some(PathMatcher::Exact(PathBuf::from("/test/dst")));
+        let bundle = bundle_with_rules(vec![rule]);
+        let manifest = compile_guard_manifest(&bundle).unwrap();
+        assert_eq!(manifest.entries.len(), 3);
+        for (entry, path) in manifest.entries[..2].iter().zip(["/test/src", "/test/dst"]) {
+            assert_eq!(entry.op_mask, GUARD_RENAME_BIT);
+            assert_eq!(entry.target_mask, 3);
+            assert_eq!(entry.path.as_deref(), Some(path.as_bytes()));
+        }
+        assert_eq!(manifest.entries[2].op_mask, Action::Write.to_mask());
+        assert_eq!(manifest.entries[2].target_mask, 1);
+    }
+
+    #[test]
+    fn c5c6d4b_explicit_connect_still_protects_all_connect_in_wire_v1() {
+        let bundle = bundle_with_rules(vec![
+            mpa_rule("/test/socket", actions(&[Action::Write, Action::NetConnect])),
+        ]);
+        let manifest = compile_guard_manifest(&bundle).unwrap();
+        assert_eq!(manifest.entries.len(), 2);
+        assert_eq!(manifest.entries[0], guard_all(GUARD_CONNECT_BIT));
+        assert_eq!(manifest.entries[1].op_mask, Action::Write.to_mask());
+        assert_eq!(manifest.entries[1].path.as_deref(), Some(&b"/test/socket"[..]));
+    }
+
+    #[test]
+    fn c5c6d4b_unsupported_paths_broaden_paths_but_not_known_ops() {
+        let mut rule = mpa_rule("/test/partial", actions(&[
+            Action::Read, Action::Write,
+        ]));
+        rule.object.as_mut().unwrap().path =
+            Some(PathMatcher::Prefix(PathBuf::from("/test/partial")));
+        let manifest = compile_guard_manifest(&bundle_with_rules(vec![rule])).unwrap();
+        assert_eq!(manifest.entries, vec![guard_all(1 | 2)]);
+    }
+
+    #[test]
+    fn c5c6d4b_any_empty_and_unknown_masks_remain_conservative() {
+        for matcher in [
+            ActionMatcher::Any,
+            actions(&[]),
+            actions(&[Action::Write, Action::Unknown]),
+        ] {
+            let manifest = compile_guard_manifest(&bundle_with_rules(vec![
+                mpa_rule("/test/target", matcher),
+            ])).unwrap();
+            assert_eq!(manifest.entries.len(), 3);
+            let union = manifest.entries.iter().fold(0, |mask, entry| mask | entry.op_mask);
+            assert_eq!(union, GUARD_OP_BITS);
+            assert!(manifest.entries.contains(&guard_all(GUARD_CONNECT_BIT)));
+        }
+    }
+
+    #[test]
+    fn c5c6d4b_single_action_and_non_mpa_rules_preserve_existing_semantics() {
+        let mut allow = mpa_rule("/test/allow", ActionMatcher::Any);
+        allow.effect = Effect::Allow;
+        let manifest = compile_guard_manifest(&bundle_with_rules(vec![
+            allow,
+            mpa_rule("/test/protected", actions(&[Action::Read])),
+        ])).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].op_mask, Action::Read.to_mask());
+        assert_eq!(manifest.entries[0].path.as_deref(), Some(&b"/test/protected"[..]));
+    }
+
     #[test]
     fn digest_matches_sha256_vectors() {
         let empty = guard_sha256(b"");
