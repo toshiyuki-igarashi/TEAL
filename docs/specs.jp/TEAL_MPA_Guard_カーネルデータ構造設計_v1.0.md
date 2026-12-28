@@ -2,8 +2,22 @@
 
 - 策定日: 2026-11-17
 - 対象: TEAL LSM / `teald` / Generic Netlink
-- 状態: **設計案。未実装。**
+- 状態: **旧設計記録（2026-11-17時点）**
 - 参照: `TEALシステム実装構成仕様書_2_2.md`、2026-11-17時点の`teal_lsm.c`およびFast Path v5差分
+
+## 0. C5d2時点の現行仕様（2026-12-28）
+
+以下は旧設計の経緯を残した資料である。概念構造体・属性・コマンド・障害時遷移を現行コードのABIと見なさない。現行仕様は [システム実装構成仕様書](TEALシステム実装構成仕様書.md) 第2.2、3.3、4.10、5、6、12章、およびC3/C5c6検証報告を優先する。
+
+- GuardはMPA対象のobject × operationの安全側集合。C5c6（3ec9d29）で明示操作の正確な和集合を維持するよう修正。WRITE+UNLINKを理由にREAD等を暗黙追加しない。wildcard・空・未対応操作は保守的な扱い。RENAMEは両対象を扱う。
+- READY v8を要求。実モード変更は旧mode・Epoch・digestの比較確定とE+1、同一modeではno-op。REQは受理時Epoch必須、APPROVEは評価Epoch束縛。旧REQの自動再評価・再実行を行わない。
+- Guard digest一致はdaemonのコンパイル済み内容とカーネルのdigestの照合であり、エントリdumpではない。ACK不明時は状態を確認し、無条件に再送しない。
+- teald不在・応答不能時のENFORCEでは最後の確定Guardによる選択的保護を行う。旧チケットは無効化される。通常AUDIT、daemon再接続、OS再起動を区別する。全操作・全資源・全ネットワークの封鎖を意味しない。
+- POLICY_UPDATEはAUDIT限定。FLUSHはmodeを変更しない。SHUTDOWNは別のMPA管理操作であり、保守・復旧時のネットワーク制限は現在は運用前提。TEAL-NETでの自動制限は将来設計。
+
+詳細なwire定義、タイムアウト、構造体は対応する実装を参照する。RIM、ENFORCE中のポリシー更新、INFO欠落計測等は [Backlog](TEAL_開発ドキュメント/development-backlog.md) に残す。
+
+---
 
 ## 1. 目的と境界
 

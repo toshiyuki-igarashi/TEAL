@@ -1,4 +1,4 @@
-# TEAL モード遷移時のチケットライフサイクル管理仕様書（案）
+# TEAL モード遷移時のチケットライフサイクル管理仕様書（C5d2追補・旧設計記録）
 
 | 項目 | 内容 |
 |---|---|
@@ -9,6 +9,28 @@
 | 関連資料 | `docs/specs.jp/TEALシステム実装構成仕様書.md` §2.2、§4.2.1、§4.10、§7.10、§11.9、`docs/specs.jp/B05.4-verification-report.md` §6 |
 | 状態 | 認可のEpoch束縛・カーネルでの最終照合・不一致時DENY・運用方針は合意済み。C1の簡略化方針を反映。遷移プロトコル詳細は設計中。未実装・未検証 |
 | 関連課題 | B03（epoch-bound decision barrier）、B04（ticket-consumed evidence）、B07（flush semantics）、B06（audit shutdown order） |
+
+## 0. C5時点の現行仕様（2026-12-28）
+
+以下の§1以降と旧版の表は2026-12-13時点の設計経緯を残したものであり、本節と [システム実装構成仕様書](../TEALシステム実装構成仕様書.md) が現行仕様として優先する。
+
+| 項目 | 現行の契約 |
+|---|---|
+| START/STOP | 実変更時E+1、同一modeは検証済みno-op。管理認可、MODE_SWITCHの比較・確定、READYの閉鎖・再成立を順序付ける。 |
+| READY | v8必須。旧版を混在配備しない。Guard digest/epoch/modeの照合。ACK不確定の場合は状態照会し、無条件再試行しない。 |
+| REQ | 受理時REQ_EPOCH必須。未READYは0。旧REQを新Epochに読み替えない。 |
+| APPROVE/DENY | APPROVEは評価Epochを保持しカーネル確定時に照合。DENYはtransaction ID。応答queue受理はsyscall完了やkernel ACKではない。 |
+| 一時認可 | Draft、未決承認、未実体化承認、Ticket、Self-Bakingを旧世代から再利用しない。PAMログイン台帳は維持。 |
+| FLUSH | modeを維持して世代を進める。一時認可を無効化するが、全操作停止・既存FDの取消・ネットワーク封鎖ではない。 |
+| POLICY_UPDATE | AUDIT限定。ENFORCE中の任意更新は未実装・禁止維持。 |
+| Ticket audit | TX公開前にメタデータを登録し、旧EpochとIDを保持。退役と回収を分け、欠落時は現存情報を残す。 |
+| Slow Path audit | 評価時のルール属性、実操作、判定時刻、MPA要求・実際の承認を保存。最新ポリシーの再照合で変更しない。 |
+| CONNECT | 名前付きUNIX接続先特定はSlow Path。抽象UNIXの明示的主体権限のみ限定Fast Path。 |
+| SHUTDOWN | STOPとは別のMPA管理操作。AUDITで認可後Supervisorへ。外部信号と区別し、全処理完了・永続化結果を確認する。 |
+
+実証範囲はC1〜C4の各検証報告書、C5b5、C5c4、C5c6報告書を参照。C4のINFO相関保持は有限であり、送信前の欠落・任意クラッシュの証跡保存は残課題。同一Epoch内のAPPROVE不成立とキャッシュ発行、ENFORCE中のpolicy updateは現行の境界を緩めず別途判断する。Backlog B03/B04/B18/B23を参照。
+
+---
 
 ## 1. 目的と範囲
 

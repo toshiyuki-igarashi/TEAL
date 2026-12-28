@@ -1,8 +1,19 @@
 # TEAL システム実装構成仕様書
 
-**2026-12-13 追補（B05.4）:** PAM peer認証・生存監視・発行境界の実装と検証結果を反映。モード遷移時のチケット残存は未解決。第2章、第4章、第7章、第11章の追補は従来記述と矛盾する場合に優先する。
+**2026-12-28 C5d2改訂（C5c6・C5d1までの反映）**
 
-**2026-12-16 追補（C2）:** MPA承認・Ticketの世代整合性、認可応答とキャッシュ登録の分離、NoCache条件、監査上の区別を反映。第2.2節、第3.1.2節、第4.7節、第4.10節、第7.12節を現行実装の正本とする。START/STOPの世代更新（C3）と監査相関情報の寿命管理（C4）は未完了。検証範囲は `C2-verification-report.md` を参照。
+現行実装の参照基準はブランチ `fix/mode-transition-ticket-lifecycle` の `fcc7fbe`。本書は実装仕様と将来設計を区別する。旧版の検証記録・設計例は歴史的資料として保持し、矛盾する場合は本追補、第2.2、3.3、4.10、5、6、7.12、12章の現行仕様を優先する。
+
+- C1〜C3: 認可のEpoch束縛、認可とキャッシュの分離、実モード切替に伴う旧承認・チケット・Self-Bakingの無効化。ENFORCE中のポリシー置換は禁止のまま。
+- C4: Ticket監査メタデータを認可状態と独立して保持し、遅延INFOを元のEpochとIDで相関する。
+- C5b5: RENAMEの両対象、UNLINKとDELETEの区別、名前付きUNIXソケットCONNECTの接続先別Slow Path。READY protocol v8。
+- C5c: Slow Path監査情報を元の評価結果・時刻から生成し、Supervisorによる順序付き終了、MPA認可SHUTDOWN、外部終了と復旧を実装・検証。
+- C5c6: daemon不在時の選択的Kernel Guard、ENFORCE復旧、明示的なGuard操作マスクの和集合を検証。
+- C5d1: [導入ガイド](../build-teal-system.md) と [運用ガイド](../operational-guide-poc.md) を更新済み。
+
+検証範囲は [開発Backlog](TEAL_開発ドキュメント/development-backlog.md)、[C3報告](TEAL_開発ドキュメント/C3-verification-report.md)、[C4報告](TEAL_開発ドキュメント/C4-verification-report.md)、[C5b5報告](TEAL_開発ドキュメント/C5b5-verification-report.md)、[C5c4報告](TEAL_開発ドキュメント/C5c4-verification-report.md)、[C5c6報告](TEAL_開発ドキュメント/C5c6-verification-report.md)、[C5d1報告](TEAL_開発ドキュメント/C5d1-verification-report.md) を参照する。
+
+本改訂は新規機能の追加でも全攻撃に対する防御保証でもない。RIM、既存FD等の対象外経路、INFO欠落計測、長期負荷・比較性能、TEAL-NET、実配備の信頼基盤は未完了または追加検証を要する。
 
 ---
 
@@ -22,7 +33,7 @@
 ### 1.1 真のDefault-Deny（プロセスベース実行制御）
 
 本システムは、監視対象のファイルリスト（ターゲットリスト）に依存しない。特定のファイルのみを監視した場合、攻撃者がリスト外のテンポラリファイルを用いてペイロードを展開する「安全地帯」を生むためである。
-本システムが Default-Deny とするのは「ファイルへのアクセス」ではなく、「承認されていないプロセスによるあらゆる自律的アクション」である。事前に `teald` から権限を付与されていないプロセスは、対象が重要ファイルであろうと無名ファイルであろうと、実行および特定のI/O操作がデフォルトでブロックされる。
+現行ENFORCEのDefault-Denyは管理対象の操作に適用する。NotManagedや明示的な高速化・除外経路は別扱いであり、全システムコールや全I/Oを一律に拒否する実装ではない。
 
 ### 1.2 セキュリティ脅威モデルと防御保証範囲（2026-11-21改訂）
 
@@ -73,13 +84,13 @@ TEALの主要な防御目的は、**ユーザー空間のroot権限が攻撃者�
 1. **AUDITモード（学習・監視フェーズ）**
    
    * **通常のポリシー判定対象の**動作を許可する。第1.2.4節に定めるセキュリティ基盤の強制保護は例外とする（当該保護は設計・実装・検証の完了後に保証可能となる）。
-   * システムの動作およびアクセス判定イベントをログとして出力する（全件監査・プロファイリング）。
+   * システムの動作およびアクセス判定イベントをログとして出力する（プロファイリング。意図的な省略や受信・送信欠落があり、全件記録を保証しない）。
    * **特徴:** システムのパフォーマンスに影響を与えないよう、ノンブロッキング（非同期）で動作する。
 
 2. **ENFORCEモード（防御フェーズ）**
    
    * ポリシーに基づき、動作を厳格に制御する。
-   * **特徴:** 承認済み動作は「高速パス」で処理し、未承認の重要動作のみを「承認待ち（ブロッキング）」にするハイブリッド構造。
+   * **特徴:** 有効なキャッシュがあればFast Path、それ以外はSlow Pathで判定する。事前承認型MPAの未承認操作は拒否され、自動的に承認待ちを生成するとは限らない。
 
 ### 2.1 AUDITモードにおけるログストーム対策（動的Fast Path）
 
@@ -88,19 +99,15 @@ AUDITモードは通常のポリシー判定対象の操作を許可するが、
 * `teald` は、AUDITモードであっても既知の高負荷プロセス（例：`make`, `gcc`）からの初回 `REQ` に対して、明示的に `SILENT_IO` および `INHERIT` フラグを付与したチケットを発行する。
 * これにより、当該プロセスおよびその子プロセスが生成する無数のテンポラリファイルへのI/Oログはカーネル内でスキップ（Fast Path）され、通信量を劇的に削減しつつ、大枠のプロファイリングに必要なプロセス起動ログのみを安全に収集する。
 
-### 2.2 AUDIT／ENFORCE 移行時の一時状態（2026-12-13）
+### 2.2 AUDIT／ENFORCE移行時の一時状態（C3以降）
 
-**設計目標:** モード遷移前の一時承認状態が意図せず遷移後に利用されないこと。PAMのログイン台帳とチケットのライフサイクルは別管理とする。
+START/STOPは管理認可を経て実行する。実際のモード変更は旧mode・Epoch・Guard digestを照合し、新Epochを E+1 とする。既に要求されたmodeなら検証済みno-opであり、Epochや一時状態を変更しない。
 
-**現行実装（B05.4検証時点）:** `execute_start()` と `execute_stop()` はMODE_SWITCHを送信し、`clear_ephemeral_state_for_enforce()` でDraft、`ACTIVE_TICKETS`、pending requests/controlを消去する。承認済み未実体化チケット (`state.fast.approved`) はこの関数では消去しない。カーネルのMODE_SWITCHはモードを変更するが、キャッシュの消去やEpochの変更を行わない。PAM台帳、PIDFDはモード切替で維持される。
+遷移gateで新規Ticket発行等を制限し、MODE_SWITCHでREADYを閉じ、旧一時承認・キャッシュを論理失効させる。新snapshotとKernel Guardの整合を確認し、DAEMON_READYを成立させてからgateを開く。ACK不明時は同じTX経路で状態照会し、結果を無条件に再送・ロールバックしない。PAM台帳はモード切替で維持する。
 
-**実証済みの未解決事項:** Epoch 5で発行したMPAチケット T-000000121 がSTOP→START後、約54秒以内（TTL 120秒）に再承認なしで利用された。同時にtealdは `Received kernel event for unknown ticket id` を記録し、消費の監査ログを生成できなかった。現行のモード切替をチケット失効の保証として使用してはならない。
+REQの受理Epochは必須。READYでない場合の0を有効な世代として使用しない。旧REQ、旧承認、旧Self-Bakingを新Epochへ読み替えない。意図的な遷移と通常の通信障害時のGuard判定を混同しない。遅延INFOの相関情報はC4の保持期間中は旧Epochのまま保持される。
 
-**C1実装・検証時点（2026-12-15）:** Slow PathのAPPROVEを評価時Epochに束縛し、カーネルで認可確定時に検証する（第3.1.1節）。既存のMPA FLUSHによるEpoch更新・Guard再同期と、TTL内の旧MPA承認の無効化を実環境で確認した。ただしSTART／STOP自体は依然としてEpochを更新しない。第2.2節のB05.4で実証したSTOP→START時の問題が解消されたとは扱わない。
-
-**C2実装・検証時点（2026-12-16）:** MPA承認元と評価時Epochの一致を利用時に検証する。既存FLUSHで承認待ち・承認済み未実体化・登録済みTicketを無効化し、旧承認を意図的に残存させても新Epochの認可に使えないことを試験専用バイナリで確認した。ただしSTART/STOPは同一Epochのままであり、C2の照合だけでは同一世代の旧承認やSelf-Baking権限の残存を解消できない。
-
-**後続工程:** `mode-transition-ticket-lifecycle-spec.md`（設計検討版v0.4）の設計方針に沿い、C3でモード切替・旧権限の無効化とGuard/READYの境界、C4で監査相関情報の保持・回収、C5で総合回帰・負荷評価を進める。既存B03/B04/B07との責務を区別する。
+B05.4のSTOP→START後の旧Ticket利用は旧実装の再現事実であり、C3/C5の検証範囲で修正済み。詳細は [モード遷移仕様](TEAL_開発ドキュメント/mode-transition-ticket-lifecycle-spec.md) と [Epoch運用](TEAL_開発ドキュメント/epoch-transition-operations.md) を参照。
 
 ---
 
@@ -244,36 +251,15 @@ C1のカーネル認可確定条件を維持する。通常認可において、
    
    * ユーザー空間の都合の良いタイミングでキューからログを回収し、記録する。
 
-### 3.3 Fail-Safe モード（teald 停止・応答不能時）
+### 3.3 Fail-Safe（teald停止・応答不能時）
 
-**目的:** 攻撃による `teald` の無効化（DoSや強制終了）を防ぎ、制御不能な状態での操作を許さない（Fail-Safe）。
+現行の防御は選択的Kernel Guardであり、daemonを絶対に停止不能にすることを目的としない。ENFORCEで通常認可不能な場合、確定済みの認可を上書きせず、最後に確定したGuard分類に従いPROTECTED/UNKNOWNを拒否し、UNPROTECTEDを許可する。未同期・不正状態の扱いはGuard実装の条件に従う。通常のAUDITは観測モードであり、ENFORCE daemon喪失時と同じ防御ではない。
 
-**現行C1の障害時動作（下記目標仕様と区別）:** ENFORCEで通常認可不能となった未決要求については、最後に確定したGuardによる分類を使用する。UNPROTECTEDはALLOW、PROTECTED/UNKNOWNはDENY。今回TIMEOUTおよびRECOVERINGにおけるUNPROTECTEDのALLOWを確認した。確定済み認可は障害時判定で上書きしない（第3.1.1節）。切断・再登録ではREADY等を無効化し、既存FLUSHでキャッシュ・未決要求を処理する。C1で既存Guard方針そのものは変更しない。
+daemon切断・再登録ではREADYと旧認可の利用境界を更新する。daemon単独再起動とOS全体の再起動を区別し、前者で元のENFORCEを復旧する経路を検証済み。復旧完了はmode、Epoch、Guard READY/digestおよび正常・拒否操作の確認で判断する。
 
-**目標仕様：** カーネルモジュール（teal_lsm）は、`teald` との通信途絶（UDS切断または応答タイムアウト）を検知した際、システムを **Fail-Safe モード** へ移行させる。本モード下の要求挙動は以下の通り定義する。実際の通信断検出・状態遷移が本仕様に一致することは、実装と障害試験で確認する（第12.1節参照）。
+SIGINT/SIGTERMはMPAによるSHUTDOWNではない。正常な終了処理を試み、構造化された警告・終了結果を残す。SIGKILL、電源喪失、カーネル侵害で同じ証跡を保証しない。サービス死亡の検出は独立監視を併用する。
 
-1. **Slow Path (新規承認要求) の即時遮断 (Default Deny)**
-   
-   * 承認待ちキュー（Pending Queue）に入っているリクエストは全て破棄し、呼び出し元プロセスへ `EACCES` (Permission Denied) を返す。
-   * 新規に発生した承認が必要な操作（`open`, `execve` 等）に対しても、`teald` への問い合わせを行わず、即座に `EACCES` を返す。
-   * これにより、攻撃者が「承認サーバをダウンさせてセキュリティを回避する」攻撃を無効化する。
-
-2. **Fast Path (キャッシュ) の取り扱い**
-   
-   * **有効期限内のチケット:** カーネルメモリ内に残存する有効なチケットによる操作は許可する（業務継続性のため）。ただし、セキュリティレベル設定（Strict Mode）によっては、これらも一括無効化するオプションを用意する。
-   * **期限切れ:** 更新（Refresh）ができないため、期限が切れた時点で即座に Deny となる。
-
-3. **ネットワーク封鎖 (Network Lockdown)**
-   
-   * TEAL-NET 機能により、ホワイトリスト（静的許可リスト）に定義された「管理用通信（例: 監視サーバへのHeartbeat、緊急用コンソール接続）」以外の **全ての Outbound 通信を遮断** する。
-   * これにより、データ搾取（Exfiltration）および C2 通信を物理的に近い状態で阻止する。
-
-4. **警告と復旧 (Alert & Recovery)**
-   
-   * **ログ出力:** カーネルリングバッファ (`dmesg`) に `[TEAL] CRITICAL: Daemon lost. Entering Fail-Safe Mode.` を出力する。
-   * **復旧手順:** 管理者が物理コンソール（またはBMC/iDRAC）経由でログインし、原因調査後に `teald` を再起動する。
-   * カーネルは `teald` の再接続を検知した時点で、自動的に **ENFORCE モード** へ復帰する。
-   * **Deadman Switch (Optional):** ハードウェアウォッチドッグ連携が有効な場合、`teald` からの Heartbeat 途絶が指定秒数（例: 10秒）継続した時点で、カーネルパニックまたはハードウェアリセットを誘発し、物理的にシステムを停止させる。
+保守・復旧は事前に外部のネットワーク制限と信頼済み管理経路を確保する。将来のTEAL-NETでは許可された管理用SSH接続元・ログインコンテキストに限定する仕組みを検討する。現在、自動ネットワーク封鎖、Deadman Switch、panic/haltは保証しない。
 
 ---
 
@@ -305,7 +291,7 @@ TEAL は性能と可用性のため、カーネル内に **「承認済みトー
 
 権限参照では現在のEpochと保存Epochを比較し、未同期（0）または不一致の旧権限を無効として扱う。元チケットのTTL・残回数はこの64bit状態には保存されないため、チケット期限切れが焼き付け済み権限の即時失効を意味するわけではない。対象操作・リソース・継承等の個別条件および強制保護境界を満たす場合に限りFast Pathを適用する。
 
-MODE_SWITCHは現状Epochを更新しない。旧Self-Baking権限の残存はソース上の懸念であり、実機での残存は未検証（第2.2節）。
+C3以降、実モード遷移ではEpoch更新により旧Self-Baking権限が無効となる。C5b5ではCONNECTの対象境界も修正した。
 
 #### 4.2.2 無名ファイルとJITコンパイラ等のメモリ内実行への対応
 
@@ -466,7 +452,7 @@ Tier 1 に含めてよい特殊デバイスは、以下の条件を全て満た�
 1. **Slow Path:** カーネルは `applet_name` (例: "ls") を `teald` へ送る。
 2. **Teald 判定:** ポリシーに基づき `applet_name` を検証し、ハッシュ化 (u64) して Ticket に含める。
 3. **Fast Path:** カーネルは実行時の `argv[0]` 等から簡易ハッシュを計算し、キャッシュ内の `origin_applet_hash` と照合する。
-   * *※Alphaフェーズではハッシュ計算を省略し、0固定とする（9章参照）。*
+   * appletの適用可否は実際のTicket発行・照合条件に従う。未取得の識別子を正規の照合成功と同一視しない。
 
 ### 4.7 事前承認チケットの遅延バインディング (Strict Context Lazy Binding、C2改訂)
 
@@ -478,7 +464,7 @@ Tier 1 に含めてよい特殊デバイスは、以下の条件を全て満た�
 |---|---|---|
 | 承認待ち `PreApprovalDraft` | `state.fast.drafts` | Rule ID、Draft ID、評価・作成Epoch、MPA状態 |
 | 承認済み未実体化 `ApprovedTicket` | `state.fast.approved` | 承認元Epochを保持する一回の承認選択元 |
-| 実体化済みの監査用 `ApprovedTicket` | `ACTIVE_TICKETS` | キュー投入されたTicketとの監査相関用メタデータ。カーネル認可の正本ではない |
+| Ticket監査レコード | `TICKET_AUDIT_RECORDS` | EpochとIDによる監査相関用メタデータ。カーネル認可の正本ではない |
 | カーネルTicket | カーネル内キャッシュ | カーネル側でEpoch等の登録・使用条件を検証する |
 
 #### (2) 作成・承認確定
@@ -492,15 +478,15 @@ Tier 1 に含めてよい特殊デバイスは、以下の条件を全て満た�
 - NeedApprovalの評価時に `FastState::take_approved_for_epoch()` をAppStateロック下で呼ぶ。評価Epochが非ゼロで現在snapshotのEpochに一致し、Rule IDと承認元Epochがともに一致する承認だけを取り出して消費する。古い承認は選択しない（この関数では不一致のエントリを消去しない）。古い評価によって新しい承認を消費しない。
 - 承認がなければ即DENYとし、そのREQを後から承認できる `pending_requests` として登録しない。事前承認を新たに取得して別REQを発生させる。
 - 正常な承認をREQの実コンテキストでHydrationする。payloadのEpochは承認元Epochのままとし、`reply_to_kernel()` でも認可元Epochを照合する。
-- 送信順序は **APPROVE → 任意のTICKET_ADD → 投入成功時のみ `ACTIVE_TICKETS` 登録**。キャッシュ失敗時も正当な一回の認可応答を維持し、追加DENYを誘発しない。MPA承認の自動復元は行わない。
+- 送信順序は **APPROVE → 任意のキャッシュ準備と監査メタデータ登録 → TICKET_ADDの公開**。キャッシュ失敗時も正当な一回の認可応答を維持し、追加DENYを誘発しない。MPA承認の自動復元は行わない。
 
 #### (4) 既存の個別REQ承認経路
 
-`finalize_entry_approval()` は `entry.policy_epoch`、管理承認Epoch、現在snapshotの一致、MPA成立・全署名Epochを検証する。キュー容量を予約後に権限を再検証し、元のEpochでAPPROVEを投入する。`PendingEntry::prepare_cache()` はRule ID・各Epoch・TTL・回数・ticketable条件等を検査し、任意のpayloadとメタデータを返す（グローバルマップを変更しない）。`queue_prepared_entry_cache()` はID・Epoch・Rule IDを照合し、元のREQのPAM認証情報による既存発行条件を適用する。投入成功時のみメタデータを登録する。AUDITでは認可応答やこのキャッシュを送らない。現在の通常NeedApproval経路を後承認方式へ変更するものではない。
+`finalize_entry_approval()` は `entry.policy_epoch`、管理承認Epoch、現在snapshotの一致、MPA成立・全署名Epochを検証する。キュー容量を予約後に権限を再検証し、元のEpochでAPPROVEを投入する。`PendingEntry::prepare_cache()` はRule ID・各Epoch・TTL・回数・ticketable条件等を検査し、任意のpayloadとメタデータを返す（グローバルマップを変更しない）。`queue_prepared_entry_cache()` はID・Epoch・Rule IDを照合し、元のREQのPAM認証情報による既存発行条件を適用する。TX公開前に相関メタデータを登録し、送信結果を追跡する。AUDITでは認可応答やこのキャッシュを送らない。現在の通常NeedApproval経路を後承認方式へ変更するものではない。
 
 #### (5) INFO・失効・回収
 
-消費・失効通知は `ACTIVE_TICKETS` の相関情報を使用する。発行前の承認済みDraftと混同しない。C2はキュー投入成功後に相関情報を登録するが、送信・登録・INFO受信は非同期であり、早着INFOや遅延INFO、カーネル側登録拒否、STOP/FLUSH時の相関情報消去との競合は未解決である。C4で登録・保持・回収と欠落の可視化を設計する（第7.12節）。
+消費・失効通知は `TICKET_AUDIT_RECORDS` を元のEpochとIDで照合する。発行前の承認済みDraftとは別であり、退役・欠落・回収は第7.12節に従う。
 
 ### 4.8 PAT (Post-Approval Ticketing)
 
@@ -513,11 +499,11 @@ Slow Path で同一操作が短時間に再発するケース（I/Oリトライ�
 
 #### 無効化・削除フロー
 
-チケットの削除は、単なるメモリ解放ではなく、**「監査イベントの完了」** と同期して行う。
+認可状態と監査メタデータは独立して回収する。INFOはbest effortであり、監査ファイルへの書き込み完了とカーネルキャッシュの削除は同期しない。
 
 1. **消費完了 (Consumption):** `uses_left == 0` になった瞬間、カーネルは `INFO:CONSUMED` イベントを生成する。
 2. **期限切れ (Expiration):** アクセス時に `expires_at` 切れを検知した場合、設定により `INFO:EXPIRED` を発行する。
-3. **メモリ解放:** `teald` へのメッセージ送信完了を以て、カーネル内の構造体を破棄する。
+3. **メモリ解放:** カーネルのキャッシュ回収と監査相関情報の保持は別管理とする（第7.12節）。
 
 ### 4.10 ポリシー世代管理 (Epoch) の運用モデル
 
@@ -531,7 +517,7 @@ Slow Path で同一操作が短時間に再発するケース（I/Oリトライ�
 2. **推奨ユースケース:**
    
    * **ポリシー更新時:** 設定リロード時に Epoch をインクリメントし、古いルールのチケットを一括無効化する。
-   * **緊急停止:** `teal-cli flush` 等で Epoch を更新し、全ての自動許可を停止する（Global Kill Switch）。
+   * **一時認可の失効:** `teal-cli flush` は管理認可後にEpochを更新し、旧キャッシュ・Draft・承認済み未実体化Ticket・未決承認を無効にする。modeは維持し、ネットワーク封鎖や既存FDの取消ではない。is_flushedは成功したFLUSHでtrue、実際のAUDIT→ENFORCE STARTでfalseとなる（同一modeのno-opでは更新しない）。
    * **定期再審査:** 1日1回などの定期更新で、権限の永続化（メモリリーク）を防ぐ。
 
 3. **C1の世代整合性（実装済み）:**
@@ -544,7 +530,7 @@ Slow Path で同一操作が短時間に再発するケース（I/Oリトライ�
    * MPAは承認元Epochを認可の根拠とし、ゼロ利用回数等で再利用キャッシュが不要でも、正当な承認に基づく一回の認可は可能とする。旧承認の利用拒否はキャッシュ条件とは独立する（第4.7節）。
    * AUDITのMatched経路は Allow/AuditOnly、非ゼロ `ticket_profile.flags`、正のTTL、正の `max_uses`、非ゼロ評価Epochをすべて満たす場合にpayloadを準備する。flags=0のAllow、NeedApproval等ではこのキャッシュを生成しない。AUDITの実操作は通常ポリシー評価によりブロックしない。NotManagedの予約ID `T-000000000` は従来の特殊な抑止キャッシュとして扱い、評価Epochを保持する。通常の相関メタデータを登録しない。
    * `TicketPayload::is_cacheable_for_epoch()` で非ゼロ・評価Epoch一致・正の回数を確認し、`send_ticket_add()` でもゼロEpochとゼロ回数を拒否する。既存の遷移gate、送信時snapshot照合、カーネルREADY/Epoch検査を維持する。キュー投入済みでも後段で登録されないことがある。
-   * 正式実装と試験専用バイナリによる検証結果は `C2-verification-report.md` を参照。START/STOP自体の世代更新はC3、INFO相関の寿命管理はC4。同一Epoch内のAPPROVE不成立とキャッシュ発行の関係は別途仕様判断を要する。
+   * 正式実装と試験専用バイナリによる検証結果は `C2-verification-report.md` を参照。START/STOPの世代更新はC3、INFO相関の寿命管理はC4で実装・検証済み。同一Epoch内のAPPROVE不成立とキャッシュ発行の関係は別途仕様判断を要する。
 
 ### 4.11 スクリプト実行主体のキャッシュ最適化 (Script Identity Optimization)**
 
@@ -560,57 +546,35 @@ Slow Path で同一操作が短時間に再発するケース（I/Oリトライ�
 
 ## 5. カーネルモジュール制御フックおよびアクション定義
 
-### 5.1 LSM制御フック一覧（セキュリティ・インジェクションポイント）
+### 5.1 現行LSMフック・操作の対応
 
-本システムは、LinuxカーネルのLSM（Linux Security Module）フレームワークを利用し、操作が実行される直前のVFS（Virtual File System）層またはソケット層で処理をインターセプトする。
-各ポリシーアクションを強制するためにカーネルモジュール（`teal_lsm`）が登録するLSMフックAPIの定義、および判定対象となるコンテキストは以下の通りである。
+| 操作文字列 | LSM hook | Event bit | Policy engine ActionのJSON表記 |
+|---|---|---:|---|
+| READ | file_open | 1 | READ |
+| WRITE | file_open | 2 | WRITE |
+| EXECUTE | bprm_check_security | 4 | EXECUTE |
+| DELETE | path_rmdir | 8 | FILE_DELETE |
+| UNLINK | path_unlink | 16 | FILE_UNLINK |
+| RENAME | path_rename | 32 | FILE_RENAME |
+| CHMOD | inode_setattr | 64 | FILE_CHMOD |
+| CHOWN | inode_setattr | 128 | FILE_CHOWN |
+| CONNECT | socket_connect | 256 | NET_CONNECT |
 
-| ポリシー表記 (Action.ops) | LSMフック名 (Kernel API)          | 引数と取得データ                                                      | 制御対象システムコール（例）                                                    | 備考                |
-| ------------------- | ----------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------- |
-| **`READ`**          | `file_permission`             | `struct file *` (パス、inode)                                    | `read(2)`, `pread(2)`                                             | 読み出し監査・遮断         |
-| **`WRITE`**         | `file_permission`             | `struct file *` (パス、inode)                                    | `write(2)`, `pwrite(2)`                                           | 書き込み監査・遮断         |
-| **`EXECUTE`**       | `bprm_check_security`         | `struct linux_binprm *` (バイナリパス)                              | `execve(2)`, `execveat(2)`                                        | プロセス起動制御          |
-| **`DELETE`**        | `path_unlink`<BR>`path_rmdir` | `const struct path *dir`                                      | `unlink(2)`, `rmdir(2)`, `unlinkat(2)`<BR>`struct dentry *dentry` | **ファイル/ディレクトリ削除** |
-| **`RENAME`**        | `path_rename`                 | `const struct path *old_dir`<BR>`struct dentry *old_dentry` 等 | `rename(2)`, `renameat(2)`                                        | ファイル/ディレクトリ移動     |
-| **`CONNECT`**       | `socket_connect`              | `struct socket *`, `struct sockaddr *`                        | `connect(2)`                                                      | アウトバウンド通信制御       |
-
-#### 5.1.1 削除操作（DELETE）における `path_` フック採用の技術的根拠
-
-削除操作のインターセプトには `inode_unlink` も存在するが、本システムでは **`path_unlink`** および **`path_rmdir`** を採用する。
-`inode_unlink` では、引数としてマウントツリー情報（`vfsmount`）を持たない `struct inode` しか渡されないため、コンテナ環境やマルチマウント環境において、ポリシー照合のキーとなる「正確な絶対パス」の復元（`d_path` の利用）が不可能になる。`path_` 系のフックを使用することで、`struct dentry` と親ディレクトリの `struct path` から一貫した絶対パスを動的に解決し、ユーザー空間（`teald`）へ高精度な客体（Object）情報を提供することを保証する。
+READ/WRITEはopen時の制御であり、個々のread/write syscall、既に開かれたFDの再認可を意味しない。task_alloc、bprm_committed_credsはタスク状態管理等に使用する。対象のパス・inodeの取得は万能なResource Identity Managementではない。
 
 ### 5.2 カーネル内部イベントとポリシーアクションのマッピング定義
 
-カーネル空間（C層・Rust層）のイベント定数、ユーザー空間へ通知されるバイナリマスク、およびポリシー上の文字列表記のマッピング仕様を以下に定義する。
+REQは実操作を `TEAL_ATTR_ACTION` の文字列で伝える。上表のbitはカーネルイベントおよび対応する操作マスクの識別に用い、`TEAL_ATTR_OP` はTicket登録の操作マスク、`TEAL_ATTR_GUARD_OP_MASK` はGuardの操作マスクとして区別する。C5b5でEVENT_UNLINKをUNLINKへ修正し、ディレクトリ削除のEVENT_DELETEはDELETEのままとした。
 
-#### 5.2.1 操作マスク（Ops Mask）およびイベントID定義
+C5c6のGuardコンパイルでは明示された複数操作の正確な和集合を使用する。例えばWRITEとUNLINKはREAD/EXECUTE等を追加しない。空・wildcard・未対応操作は保守的に処理する。RENAMEの旧・新対象は区別して照合する。Guard digest一致はコンパイル済み正規化Guardデータの照合であり、カーネルのエントリ直接dumpではない。
 
-カーネルモジュール内部および Generic Netlink の TLV 属性（`TEAL_ATTR_OP`）で利用される操作フラグ（ビットマスク）は以下の通りとする。
+### 5.3 CONNECTの認可境界（C5b5）
 
-```rust
-// カーネル内部イベント定数 (teal_rs / teald 共通定義)
-pub const EVENT_READ: i32    = 1;
-pub const EVENT_EXECUTE: i32 = 2;
-pub const EVENT_WRITE: i32   = 4;
-pub const EVENT_UNLINK: i32  = 8;  // path_unlink / path_rmdir からトリガー
-pub const EVENT_RENAME: i32  = 16;
-pub const EVENT_CONNECT: i32 = 32;
+名前付きAF_UNIXソケットの接続先指定ルールはSlow Pathで正確に評価する。MPA許可と利用回数は別の名前付きソケットへ伝播しない。汎用ファイルTicketによるCONNECTキャッシュを使用しない。
 
-// ポリシーエンジンで評価されるアクションビットマスク (Ops)
-pub const O_READ: u32    = 1 << 0; // 0x0001
-pub const O_EXECUTE: u32 = 1 << 1; // 0x0002
-pub const O_WRITE: u32   = 1 << 2; // 0x0004
-pub const O_DELETE: u32  = 1 << 3; // 0x0008
-pub const O_RENAME: u32  = 1 << 4; // 0x0010
-pub const O_CONNECT: u32 = 1 << 5; // 0x0020
-```
+抽象UNIXソケットの高速化は明示的な客体非依存の主体権限（SubjectOnly ALLOW、SILENT_IOまたはNAMELESS_IPC）と安全な適用条件に限定する。スクリプト・applet・ログインコンテキスト・時間等の制約を無視して高速化しない。カーネルでも抽象UNIXの場合に限定する。pathlessは意図された属性欠如であって、別のパスを復元しない。
 
-#### 5.2.2 相互変換マッピングルール
-
-* **カーネル空間（LSM -> Rustバインディング）**:
-  `path_unlink` または `path_rmdir` フックにより捕捉された操作は、コンテキスト抽出後、一括して内部イベント `EVENT_UNLINK` として `teal_decision_logic` へ集約される。
-* **ユーザー空間への伝播とポリシーパース**:
-  Netlink メッセージ生成時、`EVENT_UNLINK` は操作マスク `O_DELETE (0x0008)` に変換され、`TEAL_ATTR_OP` 属性に格納される。`teald` 内のポリシーエンジン（`teal_policy_engine`）は、このマスク値をパースし、ポリシーファイル上の `"DELETE"` アクション文字列と完全一致で照合を行う。
+IP接続、ポート、ネットワーク名前空間、名前付き・抽象UNIXソケットの統一エンドポイント識別はTEAL-NETの設計課題である。現行の名前付きUNIXソケット検証をIP通信制御や別名耐性の保証に拡張しない。
 
 ---
 
@@ -686,17 +650,18 @@ C1関連の属性番号（既存番号は変更しない）:
 | 属性 | 番号 | 型 | 用途 |
 |---|---:|---|---|
 | `TEAL_ATTR_EPOCH` | 26 | u32 | APPROVEの評価Epoch、EPOCH_MISMATCH INFOの評価Epoch |
-| `TEAL_ATTR_READY_VERSION` | 59 | u16 | REGISTER応答で要求するREADY protocol version=4 |
+| `TEAL_ATTR_READY_VERSION` | 59 | u16 | REGISTER応答で要求するREADY protocol version=8 |
 | `TEAL_ATTR_KERNEL_EPOCH` | 60 | u32 | EPOCH_MISMATCH確定時のKernel Epoch |
-| `TEAL_ATTR_EVENT_TIME_NS` | 61 | u64 | EPOCH_MISMATCH確定時のCLOCK_REALTIME ns |
+| `TEAL_ATTR_EVENT_TIME_NS` | 61 | u64 | Kernel INFOイベント時刻（CLOCK_REALTIME ns） |
+| `TEAL_ATTR_REQ_EPOCH` | 62 | u32 | REQ受理時のEpoch（必須、未READYの場合0） |
 
 新旧kernel/tealdの混在をサポートしない。REGISTER応答の版を厳密に検証し、不一致で通常稼働へ進まない。対応版を対で配備する。
 
 #### 6.2.1 破壊的変更（DELETEアクション）時における客体コンテキスト抽出仕様
 
-ファイルおよびディレクトリの削除操作（DELETE）は、操作完了後に「対象がVFS上から抹消される」という破壊的変更の特性を持つ。そのため、LSMフック（`path_unlink` / `path_rmdir`）が実行されるタイミング（削除の実行直前）において、カーネルモジュールは以下のルールに従って客体コンテキストを凍結の上、Netlink属性へパッキングしなければならない。
+ファイル削除（UNLINK）およびディレクトリ削除（DELETE）は、操作完了後に「対象がVFS上から抹消される」という破壊的変更の特性を持つ。そのため、LSMフック（`path_unlink` / `path_rmdir`）が実行されるタイミング（削除の実行直前）において、カーネルモジュールは以下のルールに従って客体コンテキストを凍結の上、Netlink属性へパッキングしなければならない。
 
-* **`TEAL_ATTR_OP` の設定**: 5.2.1項に定義される操作フラグビットマスクのうち、`O_DELETE (0x0008)` を強制セットする。
+* **`TEAL_ATTR_ACTION` の設定**: path_unlinkはUNLINK、path_rmdirはDELETEを通知する。
 * **`TEAL_ATTR_TARGET` の抽出**: 削除フックに渡された `const struct path *dir` と `struct dentry *dentry` から `struct path` を再構成し、カーネル内関数（`d_path` 等）を用いてヌル終端の絶対パス文字列（最大 `PATH_MAX`）を安全にバッファへ展開・格納する。
 * **`TEAL_ATTR_TARGET_DEV` の抽出**: 削除対象オブジェクトを保持するファイルシステムのスーパーブロックからデバイス番号を取得（`dentry->d_sb->s_dev`）し、`u32` 型のネットワークバイナリデータとして格納する。
 * **`TEAL_ATTR_TARGET_INO` の抽出**: 対象 `dentry` が有効な inode を保持していることを確認の上、`d_inode(dentry)->i_ino` から inode 番号を `u64` 型として抽出・格納する。
@@ -709,13 +674,13 @@ C1関連の属性番号（既存番号は変更しない）:
 
 カーネルがSlow Path時に送信する。従来文字列として結合していた25フィールドの情報を、個別のAttributeとしてNetlinkメッセージにパッキング（`nla_put`）して送信する。
 
-* **必須属性:** `TRANS_ID`, `PID`, `UID`, `PROG_DEV`, `PROG_INO`, `PROGRAM`, `ACTION`, `APPLET` 等、対象特定に必要な全てのメタデータ。
+* **必須属性:** `TRANS_ID`, `PID`, `UID`, `PROG_DEV`, `PROG_INO`, `PROGRAM`, `ACTION`, `APPLET` 等、対象特定に必要なメタデータ。受理時の `REQ_EPOCH` は必須で、現行Epochに読み替えない。
 
 #### 6.3.2. INFO（状態通知: `TEAL_CMD_INFO`）
 
 `INFO_EVT` によりpayloadを区別する。従来のTicket消費・失効は0/1。C1の実際のEpoch不一致拒否は2。識別子欠損・重複・不正種別は受信側で拒否する。
 
-- 0/1: 既存Ticket INFO（`TICKET_ID`, `UID`, `USES_LEFT`, `PROG_DEV`, `PROG_INO`, `TARGET_DEV`, `TARGET_INO` 等）。
+- 0/1: Ticket INFO（元の `EPOCH`、`EVENT_TIME_NS`、`TICKET_ID`, `UID`, `USES_LEFT`, `PROG_DEV`, `PROG_INO`, `TARGET_DEV`, `TARGET_INO` 等）。
 - 2: `TRANS_ID`, `EPOCH`, `KERNEL_EPOCH`, `EVENT_TIME_NS`、確定時に採取したUID/PID/PROGRAM/ACTION/TARGET/NEW_TARGETと対応するdevice/inode。Ticket INFOとして解釈しない。
 
 EPOCH_MISMATCHは正規送信元の未決REQが実際にEpoch不一致でDENYに確定した場合のみ通知する。既決・終了済みIDは対象外。送信は既存RX経路を使用するbest effortとし、通知失敗は確定結果を覆さない。カウンタとrate-limited診断を保持する。欠損/0・READYなしは別の運用診断とする。
@@ -1101,14 +1066,11 @@ TEALシステムの監査ログは、ストレージ効率と検証可能性を�
 
 `teal-cli` を用いたシステムの状態変更（モード遷移やポリシー更新）は、セキュリティ上の最重要イベントである。したがって、これらのコマンド実行はカーネル空間のファイルアクセスと同様に、必ず `teald` のポリシー評価（Slow Path）を経由し、監査ログとして記録されなければならない。
 
-#### 7.9.1. 監査対象コマンドとログ種別
+#### 7.9.1. 監査対象コマンド
 
-| 操作コマンド                | 動作内容           | 必須ログ種別                 | 備考                                             |
-| --------------------- | -------------- | ---------------------- | ---------------------------------------------- |
-| **`teal-cli start`**  | Enforceモードへの移行 | `INTERACTIVE_DECISION` | **【重要】** 通常は管理者の承認（MPA）を経て実行されるべき操作。           |
-| **`teal-cli stop`**   | Auditモードへの降格   | `INTERACTIVE_DECISION` | 防御機能の停止を意味するため、最も厳格な承認と記録が求められる。               |
-| **`teal-cli reload`** | 設定・ポリシーの再読み込み  | `ACCESS_ALLOWED`       | 自動化ツールによる実行が多いため、承認不要（Allow）設定となる場合が多いが、ログは必須。 |
-| **`teal-cli flush`**  | キャッシュ/Epochの破棄 | `ACCESS_ALLOWED`       | 緊急停止措置として記録する。                                 |
+管理操作には設定された署名・ロール・信頼済みログインコンテキスト・MPAを適用する。START、STOP、FLUSH、POLICY_UPDATE、SHUTDOWN、およびGUARD_VERIFYの結果を各操作の実装に従って記録する。STATUS等の参照操作とは区別する。ログ種別や項目の有無は実際のschema・処理結果を参照する。
+
+SHUTDOWNはAUDITでのみ非rootの所定管理者が要求でき、独立した非root承認者のMPAを要する。STOPから自動的にSHUTDOWNせず、SHUTDOWNから暗黙のSTOPを行わない。管理認可の成功は実際の終了完了を保証しない。
 
 #### 7.9.2. ログ記録仕様
 
@@ -1131,7 +1093,7 @@ TEALシステムの監査ログは、ストレージ効率と検証可能性を�
 ### 7.10 B05.4検証で判明した監査上の注意事項
 
 - 現行MPAの `TICKET_ISSUED` は事前承認の完了時にも出力される。カーネルキャッシュの実体化・登録成功を単独では証明しない。`TICKET_CONSUMED`、アクセス結果、発行抑止ログと照合する。
-- `ACTIVE_TICKETS` 消去後の遅延INFOはunknown ticket WARNとなり、相関情報が欠落する事象を実証した（第2.2節）。B04およびモード遷移課題にて是正する。WARNを単に抑制して完了とはしない。
+- `ACTIVE_TICKETS` 消去後の遅延INFOはunknown ticket WARNとなり、相関情報が欠落する事象を実証した（第2.2節）。これは当時の事象であり、C3/C4で認可寿命と監査相関寿命を分離した。欠落自体の計測はB18で継続する。
 - 通常運用では保護された監査ログを正規の `teal-logview` 経由で調査する。DENYは攻撃確定ではない。誤拒否・攻撃疑い・侵害を区別し、必要に応じて証拠保全、隔離、代替システムへの切替を組織のインシデント対応方針に従って実施する。調査のための安易なENFORCE解除は避ける。
 
 ### 7.11 C1のカーネル認可結果と評価証跡（2026-12-15）
@@ -1158,13 +1120,15 @@ TEALシステムの監査ログは、ストレージ効率と検証可能性を�
 
 ---
 
-### 7.12 C2の認可・キャッシュ・監査相関（2026-12-16）
+### 7.12 C4/C5の認可・監査相関
 
-- 通常Ticketの `ACTIVE_TICKETS` 登録は送信キュー投入成功後とする。通常Allow、Lazy Binding MPA、個別REQ MPA、AUDIT Matchedで適用する。キャッシュを準備しただけでは登録しない。NotManagedの予約IDは別扱いとする。
-- `ACCESS_ALLOWED` のTicket IDおよびcacheableはキュー投入結果に合わせる。APPROVE投入後のTICKET_ADD失敗時にも元の認可応答を維持する。TICKET_ADDのキュー投入成功はカーネル確定の証明ではない。
-- `TICKET_ISSUED` は未実体化の事前承認完了を含む。`TICKET_CONSUMED` はINFOと相関情報による記録であり、発行時コンテキストを実アクセス時の事実と混同しない。
-- C2検証でSTOP後のunknown ticket WARN、bashのTicket相関に試験対象パスが現れる事象、遷移中のAUDIT TICKET_ADD抑止、Guard RECOVERING時のUNPROTECTED許可を観測した。前二者の原因・INFO種別の確定と改善、遷移中抑止の詳細な相関、Guard障害経路の証跡はC4等の課題とする。WARNを消すだけで解決とはしない。
-- C2の試験範囲では通常の認可・MPA・キャッシュの整合性、故障注入での旧承認拒否およびキャッシュ失敗時の認可維持を確認した。非同期登録と早着INFOの競合、遅延・欠落INFO、同一Epoch内の登録拒否との相関は未保証。詳細は `C2-verification-report.md` を参照。
+- Ticketの監査メタデータはTX公開前に登録し、同一boot内のEpochとTicket IDを相関キーとする。認可状態の無効化と相関情報の回収を分離する。退役後の猶予期間は120秒、キュー滞留の回収境界は300秒、sweepは10秒間隔、上限65536件。任意の無期限保持ではない。
+- INFOが相関不能でも取得済みのKernel情報を残し、欠落を明示する。別Ticketのパスで補完しない。予約ID 0による抑止は通常の発行・消費相関とは異なる。
+- Slow PathのResolvedイベントは評価時Epoch、評価ルール属性、実操作、判定完了時刻、MPA要求と実承認証跡を保存する。監査時点の最新ルールを再検索して置き換えない。
+- ポリシー決定、応答キュー投入結果、fallback DENY、MPA世代拒否、カーネル確定拒否（EPOCH_MISMATCH）、Ticket発行・消費は異なる事実。ACCESS_ALLOWEDは必ずしもsyscallの完了を証明しない。
+- 応答異常を通常のポリシーDENYとして通知・AI分析・自動ルール生成へ転用しない。通常DENY通知は監査キュー投入後に行うが、それは監査ファイルへの同期完了やメール配送完了と同義ではない。
+- INFO時刻はカーネルイベント時点、Slow Path時刻は判定完了時点を保持する。再起動をまたぐIDの一意性や全イベント配送、任意クラッシュ時の証跡保持は保証しない。
+- C4、C5c4、C5c6での実証範囲と残課題はBacklogを参照。
 
 ---
 
@@ -1656,85 +1620,40 @@ B05.4の完了は当該範囲の検証結果に限定する。第11.8節の攻�
 
 ---
 
-## 12. 信頼性とリカバリ設計
+## 12. 信頼性とリカバリ設計（C5c5/C5c6）
 
-本章では、カーネル（`teal_lsm`）とデーモン（`teald`）間の通信が途絶した際の検知メカニズム、および安全なシステム復旧（自己修復）の手順を定義する。
+### 12.1 正常終了の管理と状態
 
-### 12.1 通信異常の検知と状態リセット
+Supervisorの終了状態は認可runtime modeと独立する。最初に確定した終了原因・MPA認可情報・共通monotonic deadline（30秒）を保持する。外部信号・Worker異常を正規MPA認可と混同しない。途中の失敗や期限超過を成功へ上書きしない。
 
-* **検知条件**: Netlink 送受信における致命的エラー（`EPIPE`, `ECONNRESET`, `ENOENT`）または受信チャネルの閉鎖（`None` の受信）を検知した場合、通信断とみなす。
-* **動的データのクリア**: 不整合防止のため、以下の管理データを直ちに破棄する。
-  * **動作モード（現行記述と目標仕様の区別）**: 従来の`is_enforce=false`（AUDIT）初期化では、通信断時に保護が緩む可能性があるため、**第3.3節のFail-Safe（新規Slow Path要求は拒否）を目標動作として優先**する。現行実装がどちらの挙動かはコード・VMテストで確認し、差異を解消するまで「fail-safe実装済み」としない。
-  * **世代管理**: `current_epoch` を `0` へ初期化し、カーネル側のリセットと同期させる。
-  * **Fast Path**: 仕掛中のリクエスト（`drafts`）、承認済みチケット（`approved`）、ログ用キャッシュ（`tickets`）を全削除する。
-  * **Slow Path**: 未完了の `pending_requests` および管理操作（`pending_start/stop`）を破棄する。
-* **静的データの保持**: ユーザーの公開鍵（`registered_keys`）は「静的な信頼」に基づくため、通信断に関わらず保持を継続する。
+### 12.2 Workerの終了順序
 
-### 12.2 スーパーバイザーによる自動復旧
+1. Admin/PAMの新規受付およびNetlink REQ受付を閉じ、受付済み処理をdrainする。
+2. DecisionとAudit REQ等の応答producerを完了させ、PAMセッション監視を必要な境界まで維持する。
+3. Netlink TXをdrainしてからRX INFO受付を閉じる。両方のWorkerをjoinするまでsocketを保持する。
+4. Audit INFO/InternalEventを含む全laneを完了させ、audit sweepを停止・joinする。
+5. Evidence受付を閉じ、書き込みと最終同期を確認する。AIの新規provider分析を停止し、未分析分を計上、取得済み結果の処理を完了する。
+6. Notificationの受付を閉じ、送信Workerと集約sweepを停止し、未送信・不確定配送状態を永続化する。
 
-* **監視役の責務**: `main.rs` のスーパーバイザー（メインタスク）が再接続を主導し、ワーカーを再起動する。
-* **再試行戦略**: `teal_lsm` との通信が復旧するまで、指数バックオフアルゴリズム（初期1s、最大60s、回数無制限）を用いて試行を継続する。
-* **再同期シーケンス**: 再接続成功時、`bundle.json` から最新の設定を再ロードし、カーネルへ `REGISTER` コマンドを発行してポリシーと世代（Epoch）の同期を完了させてから、各ワーカーを再生成する。
+受付、キュー投入、処理完了、永続化、配送結果を別の境界として記録する。前段の完了が確認されない場合は後段の正常完了を宣言しない。具体的な所有権と境界は [Supervisor設計](TEAL_開発ドキュメント/C5c5f2a-shutdown-supervisor-design.md) に従う。
 
-### 12.3 段階的セーフティネットとタイムアウト
+### 12.3 systemdによる復旧
 
-通信断が継続する場合、設定されたタイムアウト（`fatal_timeout_min`: デフォルト30分、変更可能）に基づき以下のフェーズへ移行する。
+参照unitはRestart=always、RestartSec=2、TimeoutStopSec=45s、SuccessExitStatus=42、RestartPreventExitStatus=42。MPA認可済みかつ全終了条件を満たしたSHUTDOWNのみ42で終了し、自動再起動しない。外部終了はこれと区別する。自動再起動はsystemdの制限や明示的stop等に従い、常に成功するとは限らない。
 
-* **Recovery (0〜5分)**: 指数バックオフによる自動復旧試行。
-* **Alerting (5〜25分)**: 管理者へのアラート（syslog/外部通知）の継続的な発報。
-* **Isolation (25〜30分)**: `AppState` を「Lockdown」へ移行。既存チケットを除き、新規の動的承認を制限する。
-* **Final Action (30分超)**: 設定に基づき、`panic`（カーネルパニック誘発）、`halt`（システム停止）、または `ignore`（リトライ継続）の最終手段を実行する。
+### 12.4 保守と障害対応
 
-### 12.4 監視とエスカレーション (Logging & Alert)
+通常の保守は外部ネットワーク制限、信頼済み管理ログイン、独立MPA、監査保全、再開前の認可・Guard確認を必須手順とする。daemon強制停止時にも最後のGuardが対象操作を選択的に保護するが、全通信遮断・全資源保護・全証跡保存の保証ではない。独立した死活監視が必要である。将来のTEAL-NETでは計画保守と異常復旧に共通のネットワーク・ログイン制限を検討する。
 
-リトライが継続している間、運用者が異常に気づけるよう以下のログレベル制御を行う。
-
-* **警告 (WARN):** リトライ回数が1回〜5回までの間。「一時的な瞬断」として記録。
-* **重大エラー (ERROR):** リトライが5回を超えた場合。LSMモジュールの致命的な不具合や不正なアンロードが疑われるため、システム管理者への通知（syslog/アラート）を発生させる。
-* **情報 (INFO):** 再接続に成功し、ポリシーの `REGISTER` およびワーカーの再起動が完了した際に記録。
+現行では旧構想の段階的panic/haltや無制限の内部再接続を保証しない。詳細は運用ガイドおよびC5c6報告を参照する。
 
 ---
 
 ## 13. 実装フェーズと暫定措置 (Alpha Scope)
 
-開発効率と機能検証を優先するため、機能実装を以下の2段階に分割する。
+Alpha/PoCの呼称はEpoch=0等を許容する意味ではない。C1〜C5でEpoch・操作マスク・承認利用回数・Ticket監査相関・READY v8を強制する。旧Alpha仕様の固定値例は現行仕様として使用しない。
 
-| フェーズ | 目的 | 実装方針 |
-| :--- | :--- | :--- |
-| **Alpha (現在)** | **疎通・基本動作** | 厳密な検証（Hash計算、世代管理）を省略し、該当フィールドを `0` や `Dummy` で埋めることを許容する。<br>ただし、**通信フォーマットはBeta版（最終形）に準拠**させ、将来的なカーネル改修コストを最小化する。 |
-| **Beta / Final** | **完全なセキュリティ** | 「Multi-call binaryハッシュ」「Epoch管理」「Audit ID」をロジックとして完全実装し、正規の値を流す。 |
-
-### Alpha版におけるパラメータ実装対照表
-
-`TICKET_ADD` コマンドにおいて、以下のフィールドは暫定的な扱いとする。
-
-| フィールド | Beta/Final (本来の仕様) | **Alpha (暫定実装)** |
-| :--- | :--- | :--- |
-| `applet_hash` | `argv[0]`ハッシュ値 | **`0` (固定)** (検証スキップ) |
-| `uses_left` | 残り回数 | **`0`** または **`1`** (onceフラグにより決定) |
-| `epoch` | Policy Epoch | **`0` (固定)** |
-| **`system_type`** | ポリシー記述の完全な動的評価、およびマージ時の相互排他バリデーションを厳格に強制。 | **`SystemType::Server` をデフォルト（固定）として扱う。**<br>ポリシーファイル内に記述がない場合は自動補完され、プロファイラ（自動学習モード）が生成するポリシードラフトも `server` を規定値として出力する。 |
-
-**User Space 実装指針:**
-Alpha版 `teald` は、コマンド生成時にこれらのフィールドに固定値 `0` を埋めて送信する。
-
-また、Alpha版 `teald` は内部リテラル、デフォルトポリシー、およびプロファイリング JSON 出力（`generate_profile_json`）において、最も制約の強い `SystemType::Server` を静的に埋め込む。これにより、開発フェーズにおける不要なパラメータの複雑化を回避しつつ、Fail-Safe な評価基盤を最小構成で確立する。workstation モードの動的な CLI 切り替えオプションは Beta 以降のロードマップとする。
-
-**Kernel Space 実装指針:**
-カーネルは全フィールドをパースするが、`applet_hash` が `0` の場合はハッシュ検証を行わない（常に一致とみなす）。これにより将来 `teald` が正規の値を送り始めた際、カーネル側の変更なしに機能が有効化される。
-
-### Alpha版におけるパス解決の実装
-
-* **Kernel:** `INFO` メッセージ生成時、パス文字列化のオーバーヘッドを省き、**`TEAL_ATTR_TARGET_INO` 等の属性（u64）に直接 Inode 番号をパッキング**する実装とする。
-* **User (`teald`):**
-  * 受信スレッドは `INFO` メッセージをパースし、構造体へマッピングする。
-  * ログ保存スレッドは `ticket_id` を用いて、メモリ上の `IssuedTicketMap` からパス情報を取得する。
-  * Alpha段階では、再起動等でマップが消失した場合の逆引き（Reverse Lookup）実装は省略し、パス不明（`UNKNOWN`）として記録することを許容する。
-
-### Beta / Final フェーズ実装項目
-
-* `teal_task_meta` への Inode キャッシュ機構の実装。
-* （Alphaフェーズでは、スクリプトパス判定は文字列比較または「スクリプト指定なし」のみをサポートする暫定実装でも可とする）
+実装済みと実証済みの範囲は対応する報告書に限定する。Workstationの総合試験、長期運用、負荷・性能、RIM、全信頼基盤の配備と異常終了時の完全な証跡は追加検証を要する。開発Backlogを正本とする。
 
 ---
 
