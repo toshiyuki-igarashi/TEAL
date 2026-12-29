@@ -122,6 +122,8 @@ enum Commands {
     },
     /// Verify kernel Guard epoch and digest against the active policy
     GuardVerify,
+    /// Display cached INFO event accounting (not a delivery verification)
+    InfoHealth,
     /// Verify policy rules
     Verify {
         /// Policy JSON file path
@@ -289,6 +291,9 @@ fn main() -> Result<()> {
         } => {
             cmd::status::run(*wait_settle, *timeout, *json)?;
         }
+        Commands::InfoHealth => {
+            run_info_health()?;
+        }
         Commands::GuardVerify => {
             run_guard_verify()?;
         }
@@ -301,6 +306,44 @@ fn main() -> Result<()> {
             run_verify(policy_file, goal.as_deref(), *visualize, *debug)?;
         }
     }
+    Ok(())
+}
+
+/// Report success is not proof that the samples are fresh or loss-free.
+fn run_info_health() -> Result<()> {
+    let response = send_command("INFO_HEALTH", false)?;
+    parse_info_health_response(&response)?;
+    print!("{response}");
+    Ok(())
+}
+
+fn parse_info_health_response(response: &str) -> Result<()> {
+    if response.trim_start().starts_with("ERR ") {
+        anyhow::bail!("teald INFO_HEALTH rejected: {}", response.trim());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(response).context("invalid INFO_HEALTH response: expected JSON")?;
+    let state = value.get("sampling_status").and_then(|v| v.as_str());
+    anyhow::ensure!(
+        value.get("status").and_then(|v| v.as_str()) == Some("ok")
+        && value.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+        && value.get("source").and_then(|v| v.as_str()) == Some("cached_supervisor_samples")
+        && matches!(state, Some("waiting" | "disabled" | "stopped" | "skipped_busy"
+            | "baseline" | "rebased" | "interval" | "unavailable"))
+        && value.get("fresh").and_then(|v| v.as_bool()).is_some()
+        && value.get("latest_valid").is_some()
+        && value.get("interval").is_some()
+        && value.get("since_baseline").is_some(),
+        "invalid INFO_HEALTH report schema"
+    );
+    if value.get("fresh").and_then(|v| v.as_bool()) == Some(true) {
+        anyhow::ensure!(
+            matches!(state, Some("baseline" | "rebased" | "interval"))
+            && value.get("latest_valid").is_some_and(|v| v.is_object()),
+            "inconsistent INFO_HEALTH freshness"
+        );
+    }
+    // Do not round or re-encode the original u64/u128/i128 JSON counters.
     Ok(())
 }
 
@@ -869,6 +912,31 @@ mod c5c5f1b_shutdown_cli_tests {
             assert!(build_signed_decision_payload(kind, "shutdown", None, None).is_err());
             assert!(build_signed_decision_payload(kind, "shutdown", Some("invalid"), None).is_err());
             assert!(build_signed_decision_payload(kind, "shutdown", Some(AUDIT), Some("hash")).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod info_health_cli_tests {
+    use super::*;
+
+    #[test]
+    fn info_health_command_is_read_only_and_argument_free() {
+        let cli = Cli::try_parse_from(["teal-cli", "info-health"]).unwrap();
+        assert!(matches!(cli.command, Commands::InfoHealth));
+        assert!(Cli::try_parse_from(["teal-cli", "info-health", "extra"]).is_err());
+    }
+
+    #[test]
+    fn info_health_unavailable_is_a_report_not_a_false_successful_sample() {
+        let valid = r#"{"status":"ok","schema_version":1,"source":"cached_supervisor_samples","sampling_status":"unavailable","fresh":false,"latest_valid":null,"interval":null,"since_baseline":null}"#;
+        assert!(parse_info_health_response(valid).is_ok());
+        assert!(parse_info_health_response(&valid.replace("\"fresh\":false", "\"fresh\":true")).is_err());
+        for invalid in [
+            "", "ERR INFO_HEALTH not permitted", "garbage", r#"{"status":"ok"}"#,
+            r#"{"status":"ok","schema_version":2}"#,
+        ] {
+            assert!(parse_info_health_response(invalid).is_err());
         }
     }
 }

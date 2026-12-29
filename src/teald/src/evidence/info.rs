@@ -11,7 +11,7 @@
 use super::schema::LogType;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InfoEvidenceCounts {
     pub admitted: u64,
     pub queued: u64,
@@ -22,7 +22,7 @@ pub struct InfoEvidenceCounts {
     pub abandoned_after_queue: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InfoEvidenceProgress {
     pub ticket_consumed: InfoEvidenceCounts,
     pub ticket_expired: InfoEvidenceCounts,

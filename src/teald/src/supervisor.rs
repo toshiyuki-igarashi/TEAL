@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::signal;
@@ -18,7 +19,7 @@ use teald::bundle::policy_snapshot;
 use teald::evidence::EvidenceManager;
 use teald::netlink::{ManagedNetlinkSession, NlWriter, TealNetlinkMessage};
 use teald::netlink::session::SessionProgress;
-use teald::netlink::info_health::{InfoHistory, InfoSampler};
+use teald::netlink::info_health::{InfoHealthView, InfoHistory, InfoSampler};
 use teald::notification::NotificationRuntime;
 use teald::pam_server::{PamIngressDrained, PamListener, PamSessionShutdownReport, PamWorkerControl, PamWorkerLifecycle};
 use teald::shutdown::{
@@ -132,6 +133,7 @@ struct Supervisor {
     startup: Option<JoinHandle<()>>,
     startup_stop: watch::Sender<bool>,
     notification: Option<NotificationRuntime>,
+    info_health: watch::Sender<Arc<InfoHealthView>>,
 }
 
 impl Supervisor {
@@ -158,6 +160,9 @@ impl Supervisor {
             Ok(sampler) => Some(sampler),
             Err(error) => {
                 eprintln!("{}[WARN] INFO_HEALTH_DISABLED reason={error:#}", ktime_prefix());
+                let _ = self.info_health.send_replace(Arc::new(InfoHealthView {
+                    disabled_reason: Some(format!("{error:#}")), ..Default::default()
+                }));
                 None
             }
         };
@@ -202,6 +207,9 @@ impl Supervisor {
                         let previous = history.status;
                         history.observe(sample);
                         info_sampling::log_change(&history, previous);
+                        let _ = self.info_health.send_replace(Arc::new(InfoHealthView {
+                            history: history.clone(), ..Default::default()
+                        }));
                     }
                 }
                 _ = info_interval.tick(), if sampler.is_some() => {
@@ -214,6 +222,9 @@ impl Supervisor {
                             let previous = history.status;
                             history.skip_busy();
                             info_sampling::log_change(&history, previous);
+                            let _ = self.info_health.send_replace(Arc::new(InfoHealthView {
+                                history: history.clone(), ..Default::default()
+                            }));
                         }
                     }
                 }
@@ -279,7 +290,9 @@ pub(super) async fn run_managed(
         .context("install SIGINT listener")?;
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
         .context("install SIGTERM listener")?;
-    let admin = AdminWorkerLifecycle::new(ADMIN_REPLY_TIMEOUT)?;
+    let (info_health, info_health_rx) = watch::channel(Arc::new(InfoHealthView::default()));
+    let admin = AdminWorkerLifecycle::new(ADMIN_REPLY_TIMEOUT)?
+        .with_info_health(info_health_rx);
     let admin_control = admin.control();
     let pam = PamWorkerLifecycle::new();
     let pam_control = pam.control();
@@ -322,7 +335,7 @@ pub(super) async fn run_managed(
         decision, decision_report: None, transport_report: None,
         downstream_reports: downstream::DownstreamReports::default(), audit, sweep,
         admin_control, pam_control, decision_monitor, audit_monitor, sweep_control,
-        startup: None, startup_stop, notification,
+        startup: None, startup_stop, notification, info_health,
     };
 
     let result: Result<ShutdownSelection> = async {
@@ -367,6 +380,9 @@ pub(super) async fn run_managed(
 
         supervisor.wait_for_exit(&mut interrupt, &mut terminate, &nl_tx).await
     }.await;
+    // Publish stopped before closing ingress; an already admitted diagnostic
+    // may still read the last report, but must not present it as current.
+    supervisor.info_health.send_modify(|view| Arc::make_mut(view).stopped = true);
     // The optional query and its borrow are gone. Release the additional
     // writer owner before entering the pre-existing shutdown sequence.
     drop(nl_tx);

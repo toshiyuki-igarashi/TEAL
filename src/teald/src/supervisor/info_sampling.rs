@@ -17,7 +17,7 @@ use teald::netlink::session::{SessionPhase, SessionProgress};
 use teald::netlink::NlWriter;
 use teal_policy_engine::util::ktime_prefix;
 
-pub(super) const INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const INTERVAL: Duration = teald::netlink::info_health::INFO_SAMPLE_INTERVAL;
 pub(super) type QueryResult = (Instant, Result<KernelInfoStatus, String>);
 pub(super) type Query<'a> = Pin<Box<dyn Future<Output = QueryResult> + Send + 'a>>;
 

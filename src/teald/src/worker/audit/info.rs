@@ -12,7 +12,7 @@ use super::AuditOutcome;
 use crate::netlink::{TealInfo, TealNetlinkMessage};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InfoAuditCounts {
     pub admitted: u64,
     pub correlation_matched: u64,
@@ -22,7 +22,7 @@ pub struct InfoAuditCounts {
     pub abandoned: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InfoAuditProgress {
     pub ticket_consumed: InfoAuditCounts,
     pub ticket_expired: InfoAuditCounts,

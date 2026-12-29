@@ -30,6 +30,7 @@ use crate::common::{find_rule, is_mgmt_id, DecisionKind, NetlinkStatus, QueueSta
 use crate::management::{commit_management, management, prepare_management};
 use crate::management_login_context::ManagementAuthorization;
 use crate::netlink::get_netlink_socket_metrics;
+use crate::netlink::info_health::InfoHealthReceiver;
 use crate::netlink::{
     compile_guard_manifest, GuardManifest, GuardMatchType, GuardObjectType, GuardStatus,
     ModeSwitchOutcome, ModeSwitchRequest, NlWriter,
@@ -86,6 +87,7 @@ pub async fn admin_socket_loop(
 pub struct AdminWorkerLifecycle {
     gate: WorkerGate,
     reply_timeout: Duration,
+    info_health: Option<InfoHealthReceiver>,
 }
 
 #[derive(Clone)]
@@ -128,7 +130,13 @@ impl AdminWorkerLifecycle {
         anyhow::ensure!(!reply_timeout.is_zero()
             && std::time::Instant::now().checked_add(reply_timeout).is_some(),
             "invalid Admin reply timeout");
-        Ok(Self { gate: WorkerGate::new(), reply_timeout })
+        Ok(Self { gate: WorkerGate::new(), reply_timeout, info_health: None })
+    }
+
+    /// Give the managed listener read-only access to published diagnostics.
+    pub fn with_info_health(mut self, receiver: InfoHealthReceiver) -> Self {
+        self.info_health = Some(receiver);
+        self
     }
 
     pub fn control(&self) -> AdminWorkerControl {
@@ -144,13 +152,15 @@ impl AdminWorkerLifecycle {
     ) -> AdminWorkerReport {
         let gate = self.gate.clone();
         let reply_timeout = self.reply_timeout;
+        let info_health = self.info_health;
         run_tracked_admin_listener(listener, &self.gate, move |stream| {
             let gate = gate.clone();
             let admin_tx = admin_tx.clone();
             let nl_tx = nl_tx.clone();
+            let info_health = info_health.clone();
             async move {
                 handle_tracked_admin_connection(
-                    stream, &gate, &admin_tx, &nl_tx, reply_timeout,
+                    stream, &gate, &admin_tx, &nl_tx, reply_timeout, info_health.as_ref(),
                 ).await;
             }
         }).await
@@ -258,13 +268,14 @@ async fn handle_tracked_admin_connection(
     admin_tx: &mpsc::Sender<InternalEvent>,
     nl_tx: &NlWriter,
     reply_timeout: Duration,
+    info_health: Option<&InfoHealthReceiver>,
 ) {
     let Some((uid, cmd, permit)) = admit_admin_command(&mut stream, gate).await else {
         return;
     };
     // Do NOT select on shutdown here: existing authorization,
     // lifecycle locks and commit/rollback must run to their own result.
-    let (response, event) = dispatch_admin_command(&stream, uid, &cmd, nl_tx).await;
+    let (response, event) = dispatch_admin_command(&stream, uid, &cmd, nl_tx, info_health).await;
     finish_tracked_admin_command(
         &mut stream, admin_tx, response, event, permit, reply_timeout,
     ).await;
@@ -345,7 +356,7 @@ async fn handle_admin_connection(
 
     let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
 
-    let (response, event) = dispatch_admin_command(&stream, uid, &cmd, nl_tx).await;
+    let (response, event) = dispatch_admin_command(&stream, uid, &cmd, nl_tx, None).await;
     let _ = stream.write_all(response.as_bytes()).await;
     event
 }
@@ -358,13 +369,14 @@ async fn dispatch_admin_command(
     uid: u32,
     cmd: &str,
     nl_tx: &NlWriter,
+    info_health: Option<&InfoHealthReceiver>,
 ) -> (String, Option<InternalEvent>) {
     let cmd_name = cmd.split_whitespace().next().unwrap_or("");
 
     // Also record diagnostic requests rejected before reaching their handler.
-    let guard_login_denied = |reason: &str| {
-        if cmd_name == "GUARD_VERIFY" {
-            eprintln!("{}[AUDIT] GUARD_VERIFY uid={} success=false reason={reason}",
+    let diagnostic_login_denied = |reason: &str| {
+        if matches!(cmd_name, "GUARD_VERIFY" | "INFO_HEALTH") {
+            eprintln!("{}[AUDIT] {cmd_name} uid={} success=false reason={reason}",
                 ktime_prefix(), uid);
         }
     };
@@ -372,7 +384,7 @@ async fn dispatch_admin_command(
         match PeerProcess::from_socket(stream) {
             Ok(peer) => Some(peer),
             Err(_) => {
-                guard_login_denied("peer_identity_unavailable");
+                diagnostic_login_denied("peer_identity_unavailable");
                 return ("ERR management peer identity unavailable\n".into(), None);
             }
         }
@@ -384,11 +396,11 @@ async fn dispatch_admin_command(
         match ManagementAuthorization::new(peer).await {
             Ok(auth) if auth.uid() == uid => Some(auth),
             Ok(_) => {
-                guard_login_denied("peer_uid_mismatch");
+                diagnostic_login_denied("peer_uid_mismatch");
                 return ("ERR management peer UID mismatch\n".into(), None);
             }
             Err(err) => {
-                guard_login_denied("login_context_rejected");
+                diagnostic_login_denied("login_context_rejected");
                 let response = format!("ERR management login context rejected: {:?}\n", err);
 
                 return (response, None);
@@ -401,7 +413,7 @@ async fn dispatch_admin_command(
     // Reject a policy change during initial authorization.
     if let Some(auth) = &management_auth {
         if policy_snapshot().epoch != auth.epoch() {
-            guard_login_denied("authorization_epoch_changed");
+            diagnostic_login_denied("authorization_epoch_changed");
             return ("ERR management authorization epoch changed\n".into(), None);
         }
     }
@@ -410,6 +422,10 @@ async fn dispatch_admin_command(
     match cmd_name {
         "STATUS" => handle_status().await,
         "NETLINK_STATUS" => (handle_netlink_status(), None),
+        "INFO_HEALTH" => match management_auth.as_ref() {
+            Some(auth) => handle_info_health(cmd, auth, info_health).await,
+            None => ("ERR management authorization required\n".into(), None),
+        },
         "GUARD_VERIFY" => match management_auth.as_ref() {
             Some(auth) => handle_guard_verify(cmd, auth, nl_tx).await,
             None => ("ERR management authorization required\n".into(), None),
@@ -1744,6 +1760,54 @@ fn authorize_guard_verify(
     Ok(())
 }
 
+/// INFO_HEALTH shares the existing explicit diagnostic role set, not the
+/// public STATUS permission. It never obtains a Netlink writer or invokes MPA.
+fn authorize_info_health(
+    control: Option<&CompiledMgmtControl>,
+    uid: u32,
+) -> Result<(), String> {
+    authorize_guard_verify(control, uid)
+        .map_err(|reason| format!("INFO_HEALTH requires GUARD_VERIFY diagnostic permission: {reason}"))
+}
+
+async fn handle_info_health(
+    cmd: &str,
+    auth: &ManagementAuthorization,
+    receiver: Option<&InfoHealthReceiver>,
+) -> (String, Option<InternalEvent>) {
+    let result = async {
+        if cmd != "INFO_HEALTH" {
+            return Err("usage: INFO_HEALTH".to_string());
+        }
+        // Same lifecycle lock and login revalidation as GUARD_VERIFY.
+        // No network query and no wait for the sampling producer.
+        let _lifecycle = tokio::time::timeout(Duration::from_secs(5), MGMT_EXEC_LOCK.lock())
+            .await.map_err(|_| "INFO_HEALTH lifecycle busy".to_string())?;
+        auth.revalidate().await.map_err(|e| format!("management authorization: {e:?}"))?;
+        let mgmt = management();
+        authorize_info_health(mgmt.controls.guard_verify.as_ref(), auth.uid())?;
+        let current_epoch = policy_snapshot().epoch;
+        if current_epoch == 0 || current_epoch != auth.epoch() {
+            return Err("INFO_HEALTH authorization epoch changed".into());
+        }
+        let receiver = receiver.ok_or("INFO_HEALTH sampling interface unavailable")?;
+        // Clone the Arc, not a watch borrow. Never retain the channel lock
+        // during JSON generation, authorization or client I/O.
+        let view = std::sync::Arc::clone(&*receiver.borrow());
+        view.render(Instant::now(), current_epoch)
+            .map(|json| format!("{json}\n"))
+            .map_err(|e| format!("INFO_HEALTH report encoding: {e}"))
+    }.await;
+    eprintln!(
+        "{}[AUDIT] INFO_HEALTH uid={} sid={} epoch={} success={}",
+        ktime_prefix(), auth.uid(), auth.identity().audit_session_id, auth.epoch(), result.is_ok()
+    );
+    match result {
+        Ok(json) => (json, None),
+        Err(reason) => (format!("ERR {reason}\n"), None),
+    }
+}
+
 async fn handle_guard_verify(
     cmd: &str,
     auth: &ManagementAuthorization,
@@ -1908,6 +1972,11 @@ mod guard_verify_status_tests {
             mpa: CompiledMgmtMpa::Disabled,
         };
         assert!(authorize_guard_verify(None, 1001).is_err());
+        assert!(authorize_info_health(None, 1001).is_err());
+        assert!(authorize_info_health(Some(&control), 0).is_err());
+        assert!(authorize_info_health(Some(&control), 1003).is_err());
+        assert!(authorize_info_health(Some(&control), 1001).is_ok());
+        assert!(authorize_info_health(Some(&control), 1002).is_ok());
         assert!(authorize_guard_verify(Some(&control), 0).is_err());
         assert!(authorize_guard_verify(Some(&control), 1003).is_err());
         assert!(authorize_guard_verify(Some(&control), 1001).is_ok());
@@ -1918,6 +1987,7 @@ mod guard_verify_status_tests {
             timeout_minutes: 30,
         });
         assert!(authorize_guard_verify(Some(&control), 1001).is_err());
+        assert!(authorize_info_health(Some(&control), 1001).is_err());
     }
 
     #[test]
@@ -4372,6 +4442,7 @@ mod management_login_gate_tests {
     fn management_commands_require_login() {
         for cmd in [
             "GUARD_VERIFY",
+            "INFO_HEALTH",
             "LIST",
             "STAGE_INIT",
             "REGISTER",

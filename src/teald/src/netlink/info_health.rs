@@ -18,8 +18,11 @@ use crate::worker::audit::{AuditWorkerMonitor, InfoAuditCounts, InfoAuditProgres
 use std::time::Instant;
 use uuid::Uuid;
 
+mod report;
+pub use report::{InfoHealthReceiver, InfoHealthView, INFO_SAMPLE_INTERVAL};
+
 /// Fresh identity for the lifetime of the sampler and the workers it observes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct InfoIdentity {
     pub boot_id: Uuid,
     pub daemon_instance: Uuid,
@@ -30,6 +33,8 @@ pub struct InfoSnapshot {
     pub identity: InfoIdentity,
     pub started_at: Instant,
     pub finished_at: Instant,
+    /// Wall-clock label only; comparisons and freshness use Instant.
+    pub finished_at_utc: chrono::DateTime<chrono::Utc>,
     /// Query errors are not converted to zero counters or stale success.
     pub kernel: Result<KernelInfoStatus, String>,
     pub rx: RxProgress,
@@ -83,6 +88,7 @@ impl InfoSampler {
         let evidence = evidence.info_progress().map_err(|e| e.to_string());
         InfoSnapshot {
             identity: self.identity, started_at, finished_at: Instant::now(),
+            finished_at_utc: chrono::Utc::now(),
             kernel, rx, audit, evidence,
         }
     }
@@ -113,7 +119,7 @@ pub enum ComparisonError {
 /// All fields of each stage are interval increments. In particular, failed,
 /// abandoned, and admission failures must not be summed across stages: an
 /// Evidence queue error can also be an Audit processing failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct InfoClassDelta {
     /// Local backlog at both endpoints, not necessarily the same event population.
     pub pending_before: InfoLocalPending,
@@ -142,7 +148,7 @@ pub struct InfoClassDelta {
 /// Signed to preserve arithmetic anomalies instead of clamping to zero.
 /// Each of these derives from the respective worker's own counter snapshot.
 /// No cross-worker timestamp equality or persistence guarantee is implied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct InfoLocalPending {
     pub rx: i128,
     pub audit: i128,
@@ -160,7 +166,7 @@ fn local_pending(rx: InfoRxCounts, audit: InfoAuditCounts, e: InfoEvidenceCounts
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct InfoInterval {
     pub identity: InfoIdentity,
     pub generation: u64,
@@ -337,6 +343,7 @@ pub struct InfoHistory {
     pub last_valid: Option<InfoSnapshot>,
     pub last_attempt: Option<InfoSnapshot>,
     pub interval: Option<InfoInterval>,
+    pub interval_start: Option<Instant>,
     pub since_baseline: Option<InfoInterval>,
     pub skipped_busy: u64,
 }
@@ -346,7 +353,7 @@ impl Default for InfoHistory {
         Self {
             status: SamplingStatus::Waiting,
             baseline: None, last_valid: None, last_attempt: None,
-            interval: None, since_baseline: None, skipped_busy: 0,
+            interval: None, interval_start: None, since_baseline: None, skipped_busy: 0,
         }
     }
 }
@@ -378,6 +385,7 @@ impl InfoHistory {
 
         match result {
             Ok((interval, total)) => {
+                self.interval_start = self.last_valid.as_ref().map(|s| s.finished_at);
                 self.interval = Some(interval);
                 self.since_baseline = Some(total);
                 self.last_valid = Some(sample);
@@ -401,6 +409,7 @@ impl InfoHistory {
         self.baseline = Some(sample.clone());
         self.last_valid = Some(sample);
         self.interval = None;
+        self.interval_start = None;
         self.since_baseline = None;
         self.status = status;
     }
@@ -423,6 +432,7 @@ mod tests {
         let first = InfoSnapshot {
             identity: InfoIdentity { boot_id: Uuid::new_v4(), daemon_instance: Uuid::new_v4() },
             started_at: now, finished_at: now + Duration::from_millis(1),
+            finished_at_utc: chrono::Utc::now(),
             kernel: Ok(KernelInfoStatus {
                 schema_version: 1, epoch: 3, daemon_ready: true, rx_portid: 50,
                 generation: 7, begin_ns: 10, end_ns: 11,
@@ -764,6 +774,158 @@ mod tests {
         assert_eq!(history.observe(b), SamplingStatus::Unavailable(ComparisonError::InvalidInterval));
         assert_eq!(history.baseline.as_ref().unwrap().started_at, a.started_at);
         assert!(history.interval.is_none());
+    }
+
+    fn health_json(view: &InfoHealthView, now: Instant, epoch: u32) -> serde_json::Value {
+        serde_json::from_str(&view.render(now, epoch).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn c5e4c2_waiting_disabled_and_first_baseline_do_not_fabricate_deltas() {
+        let (a, _) = pair();
+        let now = a.finished_at;
+        let mut view = InfoHealthView::default();
+        let waiting = health_json(&view, now, 3);
+        assert_eq!(waiting["sampling_status"], "waiting");
+        assert_eq!(waiting["fresh"], false);
+        assert!(waiting["latest_valid"].is_null());
+        assert!(waiting["interval"].is_null());
+        view.disabled_reason = Some("boot identity unavailable".into());
+        let disabled = health_json(&view, now, 3);
+        assert_eq!(disabled["sampling_status"], "disabled");
+        assert_eq!(disabled["sampling_reason"], "boot identity unavailable");
+        assert_eq!(disabled["fresh"], false);
+        view.disabled_reason = None;
+        view.history.observe(a);
+        let baseline = health_json(&view, now, 3);
+        assert_eq!(baseline["sampling_status"], "baseline");
+        assert_eq!(baseline["fresh"], true);
+        assert_eq!(baseline["latest_valid"]["kernel"]["ticket_consumed"]["sent_ok"], 800);
+        assert!(baseline["interval"].is_null());
+        assert!(baseline["since_baseline"].is_null());
+    }
+
+    #[test]
+    fn c5e4c2_interval_and_since_baseline_preserve_signed_differences() {
+        let (a, _) = pair();
+        let mut b = next_sample(&a, 803);
+        completed(&mut b, 4); // independent counters can be ahead of Kernel
+        b.kernel.as_mut().unwrap().epoch = 4;
+        let mut c = next_sample(&b, 805);
+        c.kernel.as_mut().unwrap().epoch = 5;
+        let now = c.finished_at;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        view.history.observe(b);
+        let first = health_json(&view, now, 4);
+        assert_eq!(first["interval"]["ticket_consumed"]["receive_unconfirmed"], -1);
+        view.history.observe(c);
+        let report = health_json(&view, now, 5);
+        assert_eq!(report["fresh"], true);
+        assert_eq!(report["interval"]["start_epoch"], 4);
+        assert_eq!(report["interval"]["end_epoch"], 5);
+        assert_eq!(report["interval"]["ticket_consumed"]["kernel"]["sent_ok"], 2);
+        assert_eq!(report["since_baseline"]["start_epoch"], 3);
+        assert_eq!(report["since_baseline"]["ticket_consumed"]["kernel"]["sent_ok"], 5);
+        assert_eq!(report["interval_endpoint_gap_ms"], 11);
+        assert_eq!(report["since_baseline_endpoint_gap_ms"], 22);
+    }
+
+    #[test]
+    fn c5e4c2_invalid_and_skipped_attempts_do_not_hide_retained_data() {
+        let (a, _) = pair();
+        let b = next_sample(&a, 805);
+        let mut failure = next_sample(&b, 805);
+        failure.kernel = Err("query timed out".into());
+        let now = failure.finished_at;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        view.history.observe(b);
+        view.history.observe(failure);
+        let report = health_json(&view, now, 3);
+        assert_eq!(report["sampling_status"], "unavailable");
+        assert_eq!(report["fresh"], false);
+        assert_eq!(report["latest_valid"]["kernel"]["ticket_consumed"]["sent_ok"], 805);
+        assert_eq!(report["last_attempt"]["kernel_error"], "query timed out");
+        assert!(report["last_attempt"]["kernel"].is_null());
+        assert_eq!(report["interval"]["ticket_consumed"]["kernel"]["sent_ok"], 5);
+        view.history.skip_busy();
+        let report = health_json(&view, now, 3);
+        assert_eq!(report["sampling_status"], "skipped_busy");
+        assert_eq!(report["fresh"], false);
+        assert_eq!(report["skipped_busy"], 1);
+        assert_eq!(report["last_attempt"]["kernel_error"], "query timed out");
+    }
+
+    #[test]
+    fn c5e4c2_freshness_uses_monotonic_age_epoch_and_shutdown_state() {
+        let (a, _) = pair();
+        let now = a.finished_at;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        assert_eq!(health_json(&view, now, 3)["fresh"], true);
+        let changed = health_json(&view, now, 4);
+        assert_eq!(changed["fresh"], false);
+        assert!(changed["freshness_reasons"].as_array().unwrap()
+            .contains(&serde_json::json!("sample_epoch_differs")));
+        let aged = health_json(&view, now + Duration::from_secs(21), 3);
+        assert_eq!(aged["fresh"], false);
+        assert_eq!(aged["latest_valid"]["age_ms"], 21000);
+        view.stopped = true;
+        let stopped = health_json(&view, now, 3);
+        assert_eq!(stopped["sampling_status"], "stopped");
+        assert_eq!(stopped["fresh"], false);
+    }
+
+    #[test]
+    fn c5e4c2_rebase_removes_comparison_to_previous_registration() {
+        let (a, _) = pair();
+        let b = next_sample(&a, 801);
+        let mut c = next_sample(&b, 802);
+        c.kernel.as_mut().unwrap().generation += 1;
+        let now = c.finished_at;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        view.history.observe(b);
+        view.history.observe(c);
+        let report = health_json(&view, now, 3);
+        assert_eq!(report["sampling_status"], "rebased");
+        assert_eq!(report["baseline"]["kernel"]["generation"], 8);
+        assert!(report["interval"].is_null());
+        assert!(report["interval_endpoint_gap_ms"].is_null());
+        assert!(report["since_baseline"].is_null());
+    }
+
+    #[test]
+    fn c5e4c2_large_wide_integer_differences_remain_exact_json_text() {
+        let (a, mut b) = pair();
+        let k = &mut b.kernel.as_mut().unwrap().ticket_consumed;
+        k.context_alloc_failed = u64::MAX - 1;
+        k.no_receiver = u64::MAX - 1;
+        let now = b.finished_at;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        view.history.observe(b);
+        let report = view.render(now, 3).unwrap();
+        let sum = 2 * u128::from(u64::MAX - 1);
+        assert!(report.contains(&format!("\"kernel_known_failed\": {sum}")));
+        assert!(report.contains(&format!("\"kernel_unresolved_change\": -{sum}")));
+    }
+
+    #[test]
+    fn c5e4c2_published_view_is_immutable_across_updates() {
+        let (a, _) = pair();
+        let now = a.finished_at;
+        let (tx, rx) = tokio::sync::watch::channel(std::sync::Arc::new(InfoHealthView::default()));
+        let old = std::sync::Arc::clone(&*rx.borrow());
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        let _ = tx.send_replace(std::sync::Arc::new(view));
+        let published = std::sync::Arc::clone(&*rx.borrow());
+        tx.send_modify(|v| std::sync::Arc::make_mut(v).stopped = true);
+        assert_eq!(health_json(&old, now, 3)["sampling_status"], "waiting");
+        assert_eq!(health_json(&published, now, 3)["sampling_status"], "baseline");
+        assert_eq!(health_json(&rx.borrow(), now, 3)["sampling_status"], "stopped");
     }
 
 }

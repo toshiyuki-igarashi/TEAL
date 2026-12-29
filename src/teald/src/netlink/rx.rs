@@ -40,7 +40,7 @@ pub(super) enum Received {
 /// INFO counts are local to one RX worker, never reset at an Epoch change.
 /// For valid INFO, completed/failed are queue handoff results; for malformed
 /// INFO, failed is a parse failure. They refine (do not add to) WorkerProgress.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InfoRxCounts {
     pub observed: u64,
     pub admitted: u64,
@@ -51,7 +51,7 @@ pub struct InfoRxCounts {
     pub admission_failed: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InfoRxProgress {
     pub ticket_consumed: InfoRxCounts,
     pub ticket_expired: InfoRxCounts,

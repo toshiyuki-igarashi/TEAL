@@ -152,6 +152,7 @@ C5b5 verified positive and negative MPA cases for disposable RENAME, UNLINK, dir
 | status | Daemon login-context gate not applied; CLI/DAC/LSM restrictions still apply | Inspect state and queue health |
 | list | Authorized management login and command access | Inspect pending requests |
 | guard-verify | Explicit guard_verify control; admin or security_officer; non-root; no MPA | Verify active Guard against the compiled policy |
+| info-health | Same explicit guard_verify control and registered management login; non-root; no MPA | Read cached INFO accounting; no new kernel query |
 | stage-init / diff | policy_update initiator for stage creation; local read access for diff | Prepare / review policy; neither applies it |
 | policy-update | admin; one security_officer approval | Apply reviewed policy in AUDIT |
 | flush | admin; one security_officer approval | Invalidate cached tickets and pending approvals; advance epoch, retain mode |
@@ -412,6 +413,23 @@ An Evidence queue handoff, successful buffered write and synchronization are dis
 Monitor Netlink drops, queue backlogs, ticket correlation misses, disk space, JSONL write/sync/rotation failures, daemon health and unexpected denials. Preserve audit JSONL, archived segments, kernel and service journals and policy generations for the site's retention period. Automatic boot-aware log separation is not implemented; keep boot/time provenance independently. Missing records, rate-limited kernel diagnostics, silent policy modes and daemon absence limit coverage. See sections 14–16 for incident handling; use monitoring beyond the affected host's administrative trust boundary.
 
 Configure and qualify log rotation as described in Build Guide Appendix B. Do not truncate an active log, force deletion of protected evidence or use STOP as a workaround for routine rotation failure. Check storage usage in both AUDIT and ENFORCE, particularly before upgrades or maintenance. Retain any evidence under investigation independently of routine expiration.
+
+#### INFO event accounting
+
+Run directly as an eligible, registered diagnostic user (not through sudo):
+
+```bash
+teal-cli info-health
+teal-cli info-health | jq '{sampling_status, sampling_reason, fresh, freshness_reasons, current_epoch, skipped_busy, latest_valid: .latest_valid.finished_at_utc}'
+teal-cli info-health | jq '.interval | .ticket_consumed'
+teal-cli info-health | jq '.since_baseline'
+```
+
+The version-1 INFO_HEALTH report uses periodic Supervisor snapshots (nominally every 10 seconds), not a synchronous kernel query. Read access uses the existing explicit guard_verify control; no new policy control or MPA is required. A command exit status of zero means a report was returned, not that the audit pipeline is healthy. Check sampling_status, fresh and freshness_reasons. Waiting, disabled, stopped, skipped_busy and unavailable are not healthy current samples. A last valid sample older than 20 seconds or from a different current Epoch is marked non-fresh. A valid baseline or rebase can be fresh without any comparable interval. Compare only validated data; null is not zero.
+
+The report contains baseline, latest_valid and last_attempt, a rolling interval and since_baseline difference. The UTC capture label is for operator correlation; age and interval endpoint gaps use monotonic time. Failed attempts do not overwrite the last valid data. Kernel counters are boot-lifetime, Userspace counters are worker-lifetime. The delta fields compare the same boot, daemon instance and registration; Epoch changes alone do not reset accounting. Daemon replacement or detected counter discontinuity requires a fresh baseline.
+
+Distinguish known kernel generation/send failures, local handoff/processing failures, correlation misses and signed unconfirmed delivery differences. These are not disjoint categories; do not sum failures across stages or infer per-event loss from a live non-atomic snapshot. Zero residuals do not prove completeness, and written does not prove fsync. Transport overrun observations may include non-INFO messages. Continue to inspect status, journal, raw evidence and orderly shutdown persistence reports independently. JSON counters are exact integers in the original response; avoid rounding large values in downstream tools.
 
 ### 11.1.3 Notification architecture and purpose
 
