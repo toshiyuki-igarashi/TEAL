@@ -126,9 +126,9 @@ async fn c5c5d4_audit_producer_and_late_info_drain_with_evidence_backpressure() 
                 fixture::observe_req(*req, &manager).await
             }
         },
-        move |message| {
+        move |message, correlation| {
             let (manager, store) = (info_manager.clone(), store.clone());
-            async move { fixture::observe_info(message, &store, &manager).await }
+            async move { fixture::observe_info(message, &store, &manager, correlation).await }
         },
         move |event| {
             let manager = internal_manager.clone();
@@ -207,6 +207,10 @@ async fn c5c5d4_audit_producer_and_late_info_drain_with_evidence_backpressure() 
         assert_eq!(lane.work.admitted, 1);
         assert_eq!(lane.outcomes.evidence_queued, 1);
     }
+    assert_eq!(result.info_counts.ticket_consumed.admitted, transport.rx.info_counts.ticket_consumed.completed);
+    assert_eq!(result.info_counts.ticket_consumed.correlation_missing, 1);
+    assert_eq!(result.info_counts.ticket_consumed.evidence_queued, 1);
+    assert_eq!(result.info_counts.ticket_consumed.failed, 0);
     assert!(queue.try_recv().is_err());
 
 }
@@ -234,9 +238,9 @@ async fn failed_handoffs(rx_fails: bool, tx_fails: bool) {
                 fixture::observe_req(*req, &r).await
             }
         },
-        move |message| {
+        move |message, correlation| {
             let (i, store) = (i.clone(), store.clone());
-            async move { fixture::observe_info(message, &store, &i).await }
+            async move { fixture::observe_info(message, &store, &i, correlation).await }
         },
         move |event| {
             let manager = manager.clone();
@@ -275,6 +279,10 @@ async fn failed_handoffs(rx_fails: bool, tx_fails: bool) {
     let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
         .await.unwrap().unwrap();
     assert!(result.all_drained());
+    assert_eq!(result.info_counts.ticket_consumed.admitted, transport.rx.info_counts.ticket_consumed.completed);
+    assert_eq!(result.info_counts.ticket_consumed.correlation_missing, 1);
+    assert_eq!(result.info_counts.ticket_consumed.failed, 1);
+    assert_eq!(result.info_counts.ticket_consumed.evidence_queued, 0);
     for lane in [result.requests, result.info, result.internal] {
         assert!(lane.is_drained());
         assert!(!lane.handlers_finished_without_known_failure());

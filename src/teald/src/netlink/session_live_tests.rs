@@ -105,9 +105,9 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
                 fixture::observe_req(*req, &r).await
             }
         },
-        move |msg| {
+        move |msg, correlation| {
             let (i, store) = (i.clone(), store.clone());
-            async move { fixture::observe_info(msg, &store, &i).await }
+            async move { fixture::observe_info(msg, &store, &i, correlation).await }
         },
         move |event| {
             let manager = manager.clone();

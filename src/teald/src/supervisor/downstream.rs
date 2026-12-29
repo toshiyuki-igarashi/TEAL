@@ -97,6 +97,7 @@ fn audit_clean(report: AuditWorkerProgress) -> bool {
     report.requests.handlers_finished_without_known_failure()
         && report.info.handlers_finished_without_known_failure()
         && report.internal.handlers_finished_without_known_failure()
+        && !report.info_counts.counter_exhausted
 }
 
 // A private interface allows deterministic tests of the actual sequencing
@@ -313,7 +314,7 @@ mod tests {
 
     fn reports() -> DownstreamReports {
         DownstreamReports {
-            audit: Some(AuditWorkerProgress { requests: lane(), info: lane(), internal: lane() }),
+            audit: Some(AuditWorkerProgress { requests: lane(), info: lane(), info_counts: Default::default(), internal: lane() }),
             ..Default::default()
         }
     }
@@ -548,6 +549,15 @@ mod tests {
         drain_persistence(&fake, &mut state, &mut reports, deadline).await.unwrap();
         assert_calls(&fake, deadline, &[]);
         assert!(has_issue(&state, ShutdownIssueKind::DeadlineExceeded));
+    }
+
+    #[test]
+    fn c5e3b_saturated_info_counts_are_not_a_clean_audit_report() {
+        let mut audit = reports().audit.unwrap();
+        assert!(audit_clean(audit));
+        audit.info_counts.counter_exhausted = true;
+        assert!(audit.all_drained());
+        assert!(!audit_clean(audit));
     }
 
     #[test]

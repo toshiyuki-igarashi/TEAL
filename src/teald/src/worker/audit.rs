@@ -5,6 +5,9 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 mod lifecycle;
+mod info;
+pub use info::{InfoAuditCounts, InfoAuditProgress};
+pub(crate) use info::InfoAuditCorrelation;
 mod sweep;
 pub use sweep::{ticket_audit_sweep_loop, TicketAuditSweepControl, TicketAuditSweepLifecycle, TicketAuditSweepProgress};
 pub use lifecycle::{AuditLaneProgress, AuditOutcomeCounts, AuditWorkerLifecycle, AuditWorkerMonitor, AuditWorkerProgress};
@@ -517,9 +520,13 @@ fn create_not_managed_ticket(req: &Request, epoch: u32) -> TicketPayload {
 
 /// INFO is evidence of a kernel event; dispatch by its typed payload.
 pub async fn handle_kernel_info(info: TealInfo) -> Result<()> {
+    handle_kernel_info_tracked(info, None).await
+}
+
+async fn handle_kernel_info_tracked(info: TealInfo, correlation: Option<InfoAuditCorrelation>) -> Result<()> {
     match info {
-        TealInfo::TicketConsumed(info) => handle_ticket_info(info, false).await,
-        TealInfo::TicketExpired(info) => handle_ticket_info(info, true).await,
+        TealInfo::TicketConsumed(info) => handle_ticket_info(info, false, correlation).await,
+        TealInfo::TicketExpired(info) => handle_ticket_info(info, true, correlation).await,
         TealInfo::EpochMismatch(event) => {
             // No policy re-evaluation, TICKET_AUDIT_RECORDS lookup or policy-DENY alert.
             EvidenceManager::log_epoch_mismatch_static(*event).await
@@ -546,7 +553,7 @@ fn ticket_info_metadata(
 }
 
 /// Fast Path ticket evidence (including delayed INFO for retired records).
-async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
+async fn handle_ticket_info(info: TicketInfo, expired: bool, correlation: Option<InfoAuditCorrelation>) -> Result<()> {
     // Hold only genuine, already-received kernel CONSUMED observations. The
     // normal lookup, retirement and evidence path runs after the lab hook.
     #[cfg(feature = "c4e-test-hold")]
@@ -554,14 +561,17 @@ async fn handle_ticket_info(info: TicketInfo, expired: bool) -> Result<()> {
         super::c4e_test_hook::hold_before_correlation(&info).await;
     }
     handle_ticket_info_with(info, expired, &TICKET_AUDIT_RECORDS,
-        EvidenceManager::checked_instance()).await
+        EvidenceManager::checked_instance(), correlation).await
 }
 
 async fn handle_ticket_info_with(
     info: TicketInfo, expired: bool, store: &TicketAuditStore,
-    manager: Result<&EvidenceManager>,
+    manager: Result<&EvidenceManager>, correlation: Option<InfoAuditCorrelation>,
 ) -> Result<()> {
     let ticket = ticket_info_metadata(store, &info, expired);
+    if let Some(observation) = correlation {
+        observation.record(ticket.is_some());
+    }
     if ticket.is_none() {
         crate::types::TICKET_INFO_METADATA_MISSING.fetch_add(1, Ordering::Relaxed);
     }
@@ -1383,7 +1393,7 @@ mod c5c5d3_tests {
             uid: 1001, uses_left: 1, prog_dev: 2, prog_ino: 3,
             target_dev: 4, target_ino: 5, ..Default::default()
         };
-        handle_ticket_info_with(info(), false, &store, Ok(&manager)).await.unwrap();
+        handle_ticket_info_with(info(), false, &store, Ok(&manager), None).await.unwrap();
         let record = rx.try_recv().unwrap();
         assert_eq!(record.epoch, 37);
         assert_eq!(record.log_type, LogType::TicketConsumed);
@@ -1391,7 +1401,7 @@ mod c5c5d3_tests {
         assert_eq!(value["ticket_context"]["correlation_status"], "metadata_missing");
         assert_eq!(value["syscall_context"]["object"]["inode"], 5);
         drop(rx);
-        assert!(handle_ticket_info_with(info(), true, &store, Ok(&manager)).await.is_err());
+        assert!(handle_ticket_info_with(info(), true, &store, Ok(&manager), None).await.is_err());
     }
 
     #[tokio::test]
@@ -1450,7 +1460,7 @@ pub(crate) mod shutdown_test_support {
     }
 
     pub(crate) async fn observe_info(msg: TealNetlinkMessage, store: &TicketAuditStore,
-        manager: &EvidenceManager) -> AuditOutcome {
+        manager: &EvidenceManager, correlation: Option<InfoAuditCorrelation>) -> AuditOutcome {
         let (info, expired) = match msg {
             TealNetlinkMessage::Info(TealInfo::TicketConsumed(info)) => (info, false),
             TealNetlinkMessage::Info(TealInfo::TicketExpired(info)) => (info, true),
@@ -1458,7 +1468,7 @@ pub(crate) mod shutdown_test_support {
             // fixture. Do not silently drop it as a successful observation.
             _ => return AuditOutcome::UnexpectedMessage,
         };
-        evidence_outcome(handle_ticket_info_with(info, expired, store, Ok(manager)).await,
+        evidence_outcome(handle_ticket_info_with(info, expired, store, Ok(manager), correlation).await,
             "Fixture INFO evidence handoff failed")
     }
 

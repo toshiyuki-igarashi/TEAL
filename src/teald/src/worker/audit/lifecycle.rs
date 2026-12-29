@@ -11,7 +11,9 @@
 //! handoff results and separates skips from queue admission and failures.
 //! This is not disk persistence or notification delivery.
 
-use super::{handle_audit_req, handle_internal_event, handle_kernel_info, suppress_drain_request, AuditOutcome};
+use super::{handle_audit_req, handle_internal_event, handle_kernel_info_tracked, suppress_drain_request, AuditOutcome};
+use super::info::InfoAuditTracker;
+use super::{InfoAuditCorrelation, InfoAuditProgress};
 use crate::netlink::{NlWriter, TealNetlinkMessage};
 use crate::shutdown::worker::{WorkerGate, WorkerProgress};
 use crate::types::{is_drain, InternalEvent, INFO_PROCESS_FAILED};
@@ -92,6 +94,9 @@ impl AuditLaneProgress {
 pub struct AuditWorkerProgress {
     pub requests: AuditLaneProgress,
     pub info: AuditLaneProgress,
+    /// Subtype refinement, coherent by itself; may lag the lane counters
+    /// while handlers are running. Compare after all children join.
+    pub info_counts: InfoAuditProgress,
     pub internal: AuditLaneProgress,
 }
 
@@ -144,6 +149,7 @@ impl Lane {
 struct Lanes {
     requests: Lane,
     info: Lane,
+    info_counts: InfoAuditTracker,
     internal: Lane,
 }
 
@@ -158,6 +164,7 @@ impl AuditWorkerMonitor {
         AuditWorkerProgress {
             requests: self.lanes.requests.snapshot(),
             info: self.lanes.info.snapshot(),
+            info_counts: self.lanes.info_counts.snapshot(),
             internal: self.lanes.internal.snapshot(),
         }
     }
@@ -206,10 +213,10 @@ impl AuditWorkerLifecycle {
                     }
                 }
             },
-            |message| async move {
+            |message, correlation| async move {
                 match message {
                     TealNetlinkMessage::Info(info) => {
-                        if let Err(error) = handle_kernel_info(info).await {
+                        if let Err(error) = handle_kernel_info_tracked(info, correlation).await {
                             INFO_PROCESS_FAILED.fetch_add(1, Ordering::Relaxed);
                             eprintln!("[ERROR] Info processing failed: {error}");
                             AuditOutcome::EvidenceFailed
@@ -235,12 +242,12 @@ impl AuditWorkerLifecycle {
         info: mpsc::Receiver<TealNetlinkMessage>,
         internal: mpsc::Receiver<InternalEvent>,
         request_handler: R,
-        info_handler: I,
+        mut info_handler: I,
         internal_handler: E,
     ) -> AuditWorkerProgress
     where
         R: FnMut(TealNetlinkMessage) -> RF,
-        I: FnMut(TealNetlinkMessage) -> IF,
+        I: FnMut(TealNetlinkMessage, Option<InfoAuditCorrelation>) -> IF,
         E: FnMut(InternalEvent) -> EF,
         RF: Future<Output = AuditOutcome> + Send + 'static,
         IF: Future<Output = AuditOutcome> + Send + 'static,
@@ -249,7 +256,18 @@ impl AuditWorkerLifecycle {
         let monitor = self.monitor();
         tokio::join!(
             drain_lane(&self.lanes.requests, requests, MAX_LANE_TASKS, request_handler),
-            drain_lane(&self.lanes.info, info, MAX_LANE_TASKS, info_handler),
+            drain_lane(&self.lanes.info, info, MAX_LANE_TASKS, |message| {
+                let mut work = self.lanes.info_counts.admit(&message);
+                let correlation = work.as_mut().and_then(|w| w.take_correlation());
+                let future = info_handler(message, correlation);
+                async move {
+                    let outcome = future.await;
+                    if let Some(work) = work {
+                        work.finish(outcome);
+                    }
+                    outcome
+                }
+            }),
             drain_lane(&self.lanes.internal, internal, MAX_LANE_TASKS, internal_handler),
         );
         monitor.snapshot()
@@ -413,10 +431,127 @@ mod tests {
         assert_eq!(report.requests.work.failed, 1);
         assert_eq!(report.info.work.failed, 1);
         assert_eq!(report.info.outcomes.unexpected_message, 1);
+        assert_eq!(report.info_counts.unexpected_message, 1);
+        assert_eq!(report.info_counts.ticket_consumed.admitted, 0);
         assert_eq!(report.requests.outcomes.unexpected_message, 1);
         assert!(!report.requests.handlers_finished_without_known_failure());
         assert!(!report.info.handlers_finished_without_known_failure());
         assert!(timeout(TIMEOUT, tx_output.recv()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn c5e3b_actual_ticket_correlation_and_evidence_backpressure() {
+        use crate::evidence::EvidenceManager;
+        use crate::types::{ticket_audit_key, TicketAuditMetadata, TicketAuditRecord, TicketAuditStore};
+        use crate::worker::audit::{shutdown_test_support as fixture, InfoAuditCounts};
+
+        let store = Arc::new(TicketAuditStore::new());
+        let id = "T-000000042";
+        store.insert(ticket_audit_key(15, id), TicketAuditRecord::new(TicketAuditMetadata {
+            epoch: 15, ticket_id: id.into(), object: "/epoch-15".into(), ..Default::default()
+        }));
+        let (manager, mut evidence) = EvidenceManager::isolated_test_manager(1);
+        let manager = Arc::new(manager);
+        let lifecycle = AuditWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (req_tx, req_rx) = mpsc::channel(1);
+        let (info_tx, info_rx) = mpsc::channel(1);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        drop((req_tx, internal_tx));
+        let task = tokio::spawn(lifecycle.run_with_handlers(
+            req_rx, info_rx, internal_rx,
+            |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+            move |message, correlation| {
+                let (store, manager) = (store.clone(), manager.clone());
+                async move { fixture::observe_info(message, &store, &manager, correlation).await }
+            },
+            |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+        ));
+        let ticket = |epoch| TicketInfo {
+            epoch, ticket_id: 42, uses_left: 1,
+            event_time_ns: 1_765_000_000_123_456_789, ..Default::default()
+        };
+        info_tx.send(TealNetlinkMessage::Info(TealInfo::TicketConsumed(ticket(15))))
+            .await.unwrap();
+        until(|| monitor.snapshot().info_counts.ticket_consumed.evidence_queued == 1).await;
+        // Same ID, different Epoch: missing metadata, NOT a failed handoff.
+        info_tx.send(TealNetlinkMessage::Info(TealInfo::TicketConsumed(ticket(16))))
+            .await.unwrap();
+        until(|| monitor.snapshot().info_counts.ticket_consumed.correlation_missing == 1).await;
+        let blocked = monitor.snapshot().info_counts.ticket_consumed;
+        assert_eq!(blocked.admitted, 2);
+        assert_eq!(blocked.correlation_matched, 1);
+        assert_eq!(blocked.evidence_queued, 1);
+        assert_eq!(blocked.failed, 0);
+
+        let first = timeout(TIMEOUT, evidence.recv()).await.unwrap().unwrap();
+        assert_eq!(first.epoch, 15);
+        assert_eq!(serde_json::to_value(first).unwrap()["ticket_context"]["correlation_status"], "matched");
+        let second = timeout(TIMEOUT, evidence.recv()).await.unwrap().unwrap();
+        assert_eq!(second.epoch, 16);
+        assert_eq!(serde_json::to_value(second).unwrap()["ticket_context"]["correlation_status"], "metadata_missing");
+        drop(evidence);
+        // Metadata match still counts when the downstream channel is closed.
+        info_tx.send(TealNetlinkMessage::Info(TealInfo::TicketExpired(ticket(15))))
+            .await.unwrap();
+        drop(info_tx);
+        let report = timeout(TIMEOUT, task).await.unwrap().unwrap();
+        assert!(report.all_drained());
+        assert_eq!(report.info.work.admitted, 3);
+        assert_eq!(report.info.work.completed, 2);
+        assert_eq!(report.info.work.failed, 1);
+        assert_eq!(report.info.outcomes.evidence_queued, 2);
+        assert_eq!(report.info_counts.ticket_consumed, InfoAuditCounts {
+            admitted: 2, correlation_matched: 1, correlation_missing: 1,
+            evidence_queued: 2, ..Default::default()
+        });
+        assert_eq!(report.info_counts.ticket_expired, InfoAuditCounts {
+            admitted: 1, correlation_matched: 1, failed: 1, ..Default::default()
+        });
+        assert_eq!(report.info_counts.epoch_mismatch, InfoAuditCounts::default());
+    }
+
+    #[tokio::test]
+    async fn c5e3b_handler_panic_and_parent_abort_keep_info_subtypes() {
+        let lifecycle = AuditWorkerLifecycle::new();
+        let monitor = lifecycle.monitor();
+        let (req_tx, req_rx) = mpsc::channel(1);
+        let (info_tx, info_rx) = mpsc::channel(2);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        drop((req_tx, internal_tx));
+        info_tx.send(TealNetlinkMessage::Info(TealInfo::TicketExpired(TicketInfo::default())))
+            .await.unwrap();
+        info_tx.send(TealNetlinkMessage::Info(TealInfo::TicketConsumed(TicketInfo::default())))
+            .await.unwrap();
+        drop(info_tx);
+        let task = tokio::spawn(lifecycle.run_with_handlers(
+            req_rx, info_rx, internal_rx, |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+            |message, correlation| async move {
+                match message {
+                    TealNetlinkMessage::Info(TealInfo::TicketExpired(_)) => panic!("injected INFO panic"),
+                    _ => {
+                        correlation.unwrap().record(true);
+                        std::future::pending::<AuditOutcome>().await
+                    }
+                }
+            },
+            |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+        ));
+        until(|| {
+            let p = monitor.snapshot();
+            p.info.child_join_failed && p.info_counts.ticket_consumed.correlation_matched == 1
+        }).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        until(|| {
+            let p = monitor.snapshot();
+            p.info.work.abandoned == 2 && p.info_counts.ticket_consumed.abandoned == 1
+        }).await;
+        let report = monitor.snapshot();
+        assert_eq!(report.info_counts.ticket_expired.abandoned, 1);
+        assert_eq!(report.info_counts.ticket_consumed.correlation_matched, 1);
+        assert_eq!(report.info_counts.ticket_consumed.evidence_queued, 0);
+        assert!(!report.info.children_joined);
     }
 
     #[tokio::test]
