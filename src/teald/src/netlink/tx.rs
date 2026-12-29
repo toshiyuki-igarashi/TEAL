@@ -26,6 +26,7 @@ pub(super) enum Outcome {
     Uncertain,
     FatalUncertain,
     OptionalSkipped,
+    DiagnosticFailed,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -40,6 +41,7 @@ pub struct TxProgress {
     pub not_sent: u64,
     pub uncertain: u64,
     pub optional_skipped: u64,
+    pub diagnostic_failed: u64,
     pub deadline_expired: bool,
     pub worker_failed: bool,
 }
@@ -131,10 +133,11 @@ impl TxControl {
             Outcome::NotSent => counts.not_sent += 1,
             Outcome::Uncertain | Outcome::FatalUncertain => counts.uncertain += 1,
             Outcome::OptionalSkipped => counts.optional_skipped += 1,
+            Outcome::DiagnosticFailed => counts.diagnostic_failed += 1,
         }
         // A rejected command was definitively answered, but it did not
         // succeed; its caller sees the original kernel rejection.
-        if matches!(outcome, Outcome::SentUnconfirmed | Outcome::Confirmed | Outcome::OptionalSkipped) {
+        if matches!(outcome, Outcome::SentUnconfirmed | Outcome::Confirmed | Outcome::OptionalSkipped | Outcome::DiagnosticFailed) {
             work.complete();
         } else {
             work.fail();
@@ -187,6 +190,26 @@ impl TxSender {
 
     pub(crate) async fn send(&self, request: NetlinkSendRequest) -> Result<()> {
         self.reserve().await?.send(request)
+    }
+
+    /// Diagnostics never wait for queue space; they still use the existing
+    /// tracked gate and publication boundary.
+    pub(super) fn try_send_diagnostic(&self, request: NetlinkSendRequest) -> Result<()> {
+        anyhow::ensure!(matches!(&request, NetlinkSendRequest::InfoStatus { .. }),
+            "not an optional diagnostic");
+        let permit = match &self.inner {
+            SenderKind::Legacy(sender) => TxPermit {
+                inner: Some(PermitKind::Legacy(sender.try_reserve()
+                    .map_err(|_| anyhow!("TX diagnostic unavailable"))?)),
+            },
+            SenderKind::Tracked(sender, control) => {
+                let permit = sender.try_reserve().map_err(|_| anyhow!("TX diagnostic unavailable"))?;
+                let work = control.gate.try_admit()
+                    .map_err(|e| anyhow!("TX diagnostic admission rejected: {e:?}"))?;
+                TxPermit { inner: Some(PermitKind::Tracked(permit, control.clone(), work)) }
+            }
+        };
+        permit.send(request)
     }
 
     /// Physical receiver state only. A previously admitted reservation
@@ -279,7 +302,7 @@ impl Drop for Envelope {
             return;
         }
         if let Some(request) = self.request.take() {
-            let optional = matches!(&request, NetlinkSendRequest::TicketAdd(_));
+            let optional = matches!(&request, NetlinkSendRequest::TicketAdd(_) | NetlinkSendRequest::InfoStatus { .. });
             reject_unsent(request);
             self.finish(if optional { Outcome::OptionalSkipped } else { Outcome::NotSent });
         } else {
@@ -309,6 +332,9 @@ fn reject_unsent(request: NetlinkSendRequest) {
         }
         NetlinkSendRequest::GuardStatus(ack) => {
             let _ = ack.send(Err(error()));
+        }
+        NetlinkSendRequest::InfoStatus { reply, .. } => {
+            let _ = reply.send(Err(error()));
         }
     }
 }
@@ -410,9 +436,9 @@ impl<S: Send + 'static> TxWorker<S> {
                     break;
                 }
                 if c.gate.snapshot().closed
-                    && matches!(&envelope.request, Some(NetlinkSendRequest::TicketAdd(_))) {
+                    && matches!(&envelope.request, Some(NetlinkSendRequest::TicketAdd(_) | NetlinkSendRequest::InfoStatus { .. })) {
                     // Optional caches are unnecessary during approved
-                    // AUDIT shutdown, including ID 0. No wire change.
+                    // AUDIT shutdown, including ID 0. Diagnostics are also optional.
                     drop(envelope);
                     continue;
                 }
@@ -461,6 +487,70 @@ mod tests {
     ) -> TxWorker<()> {
         TxWorker::spawn(Arc::new(Mutex::new(())), receiver, control,
             tokio::runtime::Handle::current(), dispatch).unwrap()
+    }
+
+    fn diagnostic() -> (NetlinkSendRequest, oneshot::Receiver<Result<super::super::info_status::KernelInfoStatus>>) {
+        let (reply, rx) = oneshot::channel();
+        (NetlinkSendRequest::InfoStatus {
+            expected_rx_portid: 42,
+            deadline: Instant::now() + Duration::from_secs(1),
+            reply,
+        }, rx)
+    }
+
+    #[tokio::test]
+    async fn c5e4a_diagnostic_does_not_wait_for_capacity_or_cross_closed_gate() {
+        let (sender, receiver, control) = TxSender::tracked(1);
+        let held = sender.reserve().await.unwrap();
+        let (request, _) = diagnostic();
+        assert!(sender.try_send_diagnostic(request).is_err());
+        assert_eq!(control.snapshot().work.admitted, 1);
+        drop(held);
+        control.close(Instant::now() + Duration::from_secs(5));
+        let (request, _) = diagnostic();
+        assert!(sender.try_send_diagnostic(request).is_err());
+        let worker = worker(receiver, control.clone(), |_, _, _| panic!("unexpected dispatch"));
+        let stopped = finish(worker).await;
+        assert!(stopped.progress.is_clean());
+        assert_eq!(stopped.progress.work.admitted, 1);
+    }
+
+    #[tokio::test]
+    async fn c5e4a_diagnostic_failure_does_not_fail_required_work_or_shutdown() {
+        let (sender, receiver, control) = TxSender::tracked(2);
+        let (request, reply) = diagnostic();
+        sender.try_send_diagnostic(request).unwrap();
+        let worker = worker(receiver, control.clone(), |request, _, _| {
+            match request {
+                NetlinkSendRequest::InfoStatus { reply, .. } => {
+                    reply.send(Err(super::super::info_status::InfoStatusError::Unsupported.into())).unwrap();
+                    Outcome::DiagnosticFailed
+                }
+                NetlinkSendRequest::Deny(7) => Outcome::SentUnconfirmed,
+                _ => panic!("unexpected request"),
+            }
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(5), reply).await.unwrap().unwrap().is_err());
+        sender.send(NetlinkSendRequest::Deny(7)).await.unwrap();
+        control.close(Instant::now() + Duration::from_secs(5));
+        let stopped = finish(worker).await;
+        assert!(stopped.progress.is_clean());
+        assert_eq!(stopped.progress.diagnostic_failed, 1);
+        assert_eq!(stopped.progress.sent_unconfirmed, 1);
+        assert_eq!(stopped.progress.work.completed, 2);
+    }
+
+    #[tokio::test]
+    async fn c5e4a_queued_diagnostic_is_skipped_on_shutdown() {
+        let (sender, receiver, control) = TxSender::tracked(1);
+        let (request, reply) = diagnostic();
+        sender.try_send_diagnostic(request).unwrap();
+        control.close(Instant::now() + Duration::from_secs(5));
+        let worker = worker(receiver, control.clone(), |_, _, _| panic!("unexpected diagnostic dispatch"));
+        let stopped = finish(worker).await;
+        assert!(reply.await.unwrap().is_err());
+        assert!(stopped.progress.is_clean());
+        assert_eq!(stopped.progress.optional_skipped, 1);
     }
 
     #[tokio::test]

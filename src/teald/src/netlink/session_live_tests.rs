@@ -68,7 +68,9 @@ async fn poll_until(
     }
 }
 
-async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u32> {
+async fn cycle(
+    manifest: &GuardManifest, expected_last: Option<u32>, check_info: bool,
+) -> Result<(u32, Option<info_status::KernelInfoStatus>)> {
     let (writer, mut decision, audit, info, mut session) = init_socket_tracked().await?;
     ensure_ready_supported()?;
     anyhow::ensure!(kernel_runtime_mode()? == 0, "REGISTER did not preserve AUDIT");
@@ -146,12 +148,29 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
             && expected_last.is_none_or(|last| last == before.last_epoch),
         "unexpected REGISTER recovery state: next={epoch}, status={before:?}"
     );
+    let initial_info = if check_info {
+        let status = writer.info_status().await?;
+        anyhow::ensure!(!status.daemon_ready && status.epoch == 0
+            && status.rx_portid == get_rx_portid(), "INFO_STATUS RECOVERING mismatch: {status:?}");
+        println!("C5e4a INFO_STATUS RECOVERING {status:?}");
+        Some(status)
+    } else { None };
     println!("C5c5c5 REGISTER_RECOVERING last={} next={epoch} mode=AUDIT", before.last_epoch);
     writer.sync_guard_manifest(manifest, before.last_epoch, epoch).await?;
     let ready = writer.daemon_ready_verified(epoch, manifest.sha256, 0).await?;
     anyhow::ensure!(ready.daemon_ready && ready.matches_generation(epoch, 0, manifest.sha256),
         "READY state mismatch: {ready:?}");
     println!("C5c5c5 READY epoch={epoch} digest={:x?}", manifest.sha256);
+
+    let ready_info = if let Some(initial) = initial_info {
+        let status = writer.info_status().await?;
+        anyhow::ensure!(status.daemon_ready && status.epoch == epoch
+            && status.generation == initial.generation && status.rx_portid == initial.rx_portid
+            && status.begin_ns >= initial.end_ns,
+            "INFO_STATUS READY mismatch: initial={initial:?}, ready={status:?}");
+        println!("C5e4a INFO_STATUS READY {status:?}");
+        Some(status)
+    } else { None };
 
     let pid = read_probe().await?;
     let req = tokio::time::timeout(STEP_TIMEOUT, async {
@@ -181,6 +200,15 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
         writer.guard_status()).await??;
     anyhow::ensure!(live.daemon_ready && live.matches_generation(epoch, 0, manifest.sha256),
         "TX not usable during REQ drain");
+    let final_info = if let Some(initial) = ready_info {
+        let status = writer.info_status().await?;
+        anyhow::ensure!(status.daemon_ready && status.epoch == epoch
+            && status.generation == initial.generation && status.rx_portid == initial.rx_portid
+            && status.begin_ns >= initial.end_ns,
+            "INFO_STATUS late query mismatch: initial={initial:?}, later={status:?}");
+        println!("C5e4a INFO_STATUS REQ_DRAIN {status:?}");
+        Some(status)
+    } else { None };
     // This read is intentionally after the local boundary. The test
     // requires observation of a discarded REQ, not kernel quiescence.
     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), read_probe()).await??;
@@ -270,7 +298,7 @@ async fn cycle(manifest: &GuardManifest, expected_last: Option<u32>) -> Result<u
     println!("C5c5c5 RELEASED epoch={epoch} clean=true req={reqs} info={infos}");
     println!("C5c5d4 AUDIT_JOINED epoch={epoch} req_evidence={req_evidence} info_evidence={info_evidence} fixture_skipped={} clean=true",
         audited.requests.outcomes.drain_skipped);
-    Ok(epoch)
+    Ok((epoch, final_info))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -279,9 +307,34 @@ async fn c5c5c5_live_registered_session_shutdown() -> Result<()> {
     lab_preconditions()?;
     let bundle = load_bundle_from_dir(DEFAULT_TEAL_DIR)?;
     let manifest = compile_guard_manifest(&bundle)?;
-    let first = cycle(&manifest, None).await?;
-    let second = cycle(&manifest, Some(first)).await?;
+    let (first, _) = cycle(&manifest, None, false).await?;
+    let (second, _) = cycle(&manifest, Some(first), false).await?;
     anyhow::ensure!(first.checked_add(1) == Some(second), "re-registration epoch mismatch");
     println!("C5c5d4 PASS first_epoch={first} second_epoch={second}; restart normal teald");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "exclusive isolated AUDIT VM; root; requires C5e2 kernel"]
+async fn c5e4a_live_kernel_info_status() -> Result<()> {
+    lab_preconditions()?;
+    let bundle = load_bundle_from_dir(DEFAULT_TEAL_DIR)?;
+    let manifest = compile_guard_manifest(&bundle)?;
+    let (first_epoch, first) = cycle(&manifest, None, true).await?;
+    let (second_epoch, second) = cycle(&manifest, Some(first_epoch), true).await?;
+    let first = first.context("missing first INFO_STATUS")?;
+    let second = second.context("missing second INFO_STATUS")?;
+    anyhow::ensure!(first_epoch.checked_add(1) == Some(second_epoch)
+        && second.generation > first.generation && second.begin_ns >= first.end_ns,
+        "INFO_STATUS registration lifetime mismatch: {first:?} -> {second:?}");
+    // These are kernel boot-lifetime counters, not registration counters.
+    for (a, b) in [(first.ticket_consumed, second.ticket_consumed),
+        (first.ticket_expired, second.ticket_expired), (first.epoch_mismatch, second.epoch_mismatch)] {
+        anyhow::ensure!(b.eligible >= a.eligible && b.sent_ok >= a.sent_ok
+            && b.context_alloc_failed >= a.context_alloc_failed && b.no_receiver >= a.no_receiver
+            && b.skb_alloc_failed >= a.skb_alloc_failed && b.encode_failed >= a.encode_failed
+            && b.unicast_failed >= a.unicast_failed, "kernel INFO counters regressed: {a:?} -> {b:?}");
+    }
+    println!("C5e4a PASS INFO_STATUS across consecutive registrations; restart normal teald");
     Ok(())
 }

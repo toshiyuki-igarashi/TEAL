@@ -31,6 +31,7 @@ use crate::types::{
 };
 use teal_policy_engine::util::ktime_prefix;
 
+pub mod info_status;
 pub mod rx;
 pub mod tx;
 pub mod session;
@@ -203,6 +204,7 @@ pub enum TealCmd {
     GuardAbort = 13,
     GuardStatus = 14,
     DaemonReady = 15,
+    InfoStatus = 16,
 }
 impl Cmd for TealCmd {}
 
@@ -275,6 +277,32 @@ pub enum TealAttr {
     KernelEpoch = 60,
     EventTimeNs = 61,
     ReqEpoch = 62,
+    InfoStatusVersion = 63,
+    InfoStatusRxPortid = 64,
+    InfoStatusGeneration = 65,
+    InfoStatusBeginNs = 66,
+    InfoStatusEndNs = 67,
+    InfoConsumedEligible = 68,
+    InfoConsumedSentOk = 69,
+    InfoConsumedContextAllocFailed = 70,
+    InfoConsumedNoReceiver = 71,
+    InfoConsumedSkbAllocFailed = 72,
+    InfoConsumedEncodeFailed = 73,
+    InfoConsumedUnicastFailed = 74,
+    InfoExpiredEligible = 75,
+    InfoExpiredSentOk = 76,
+    InfoExpiredContextAllocFailed = 77,
+    InfoExpiredNoReceiver = 78,
+    InfoExpiredSkbAllocFailed = 79,
+    InfoExpiredEncodeFailed = 80,
+    InfoExpiredUnicastFailed = 81,
+    InfoMismatchEligible = 82,
+    InfoMismatchSentOk = 83,
+    InfoMismatchContextAllocFailed = 84,
+    InfoMismatchNoReceiver = 85,
+    InfoMismatchSkbAllocFailed = 86,
+    InfoMismatchEncodeFailed = 87,
+    InfoMismatchUnicastFailed = 88,
 }
 impl NlAttrType for TealAttr {}
 
@@ -617,6 +645,11 @@ pub enum NetlinkSendRequest {
     },
     GuardAbort(u64, oneshot::Sender<Result<()>>),
     GuardStatus(oneshot::Sender<Result<GuardStatus>>),
+    InfoStatus {
+        expected_rx_portid: u32,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<info_status::KernelInfoStatus>>,
+    },
     DaemonReady {
         epoch: u32,
         sha256: [u8; 32],
@@ -923,6 +956,22 @@ impl NlWriter {
             .await
             .map_err(|_| anyhow::anyhow!("GUARD_STATUS timed out"))?
             .map_err(|_| anyhow::anyhow!("Guard worker exited"))?
+    }
+
+    /// Optional read-only query; never queue behind a full TX channel or
+    /// require INFO_STATUS support for READY v8.
+    pub async fn info_status(&self) -> Result<info_status::KernelInfoStatus> {
+        let expected_rx_portid = get_rx_portid();
+        anyhow::ensure!(expected_rx_portid != 0, "INFO_STATUS RX registration missing");
+        let deadline = Instant::now() + info_status::QUERY_BUDGET;
+        let (reply, rx) = oneshot::channel();
+        self.tx.try_send_diagnostic(NetlinkSendRequest::InfoStatus {
+            expected_rx_portid, deadline, reply,
+        })?;
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx)
+            .await
+            .context("INFO_STATUS query deadline expired")?
+            .context("INFO_STATUS worker exited")?
     }
 
     /// Complete RECOVERING only after policy and worker initialization.
@@ -2103,6 +2152,22 @@ fn dispatch_netlink_request(
             );
             finish_control(ack, result)
         }
+        NetlinkSendRequest::InfoStatus { expected_rx_portid, deadline, reply } => {
+            if reply.is_closed() || Instant::now() >= deadline {
+                let _ = reply.send(Err(anyhow::anyhow!("INFO_STATUS query expired before dispatch")));
+                return tx::Outcome::OptionalSkipped;
+            }
+            let result = info_status::query(sock_mutex, family_id, expected_rx_portid, deadline, control);
+            let outcome = if result.is_ok() {
+                tx::Outcome::Confirmed
+            } else {
+                // Optional diagnostics may fail independently of the
+                // required authorization/Guard command lifecycle.
+                tx::Outcome::DiagnosticFailed
+            };
+            let _ = reply.send(result);
+            outcome
+        }
         NetlinkSendRequest::GuardStatus(ack) => {
             let result = (|| -> Result<GuardStatus> {
                 let mut sock = sock_mutex.lock().unwrap();
@@ -2164,6 +2229,7 @@ fn dispatch_netlink_request(
                 | NetlinkSendRequest::GuardAdd { .. }
                 | NetlinkSendRequest::GuardAbort(..)
                 | NetlinkSendRequest::GuardStatus(..)
+                | NetlinkSendRequest::InfoStatus { .. }
                 | NetlinkSendRequest::ModeSwitch(..)
                 | NetlinkSendRequest::CommitGuard { .. }
                 | NetlinkSendRequest::ReuseGuard { .. }
@@ -2396,6 +2462,10 @@ fn build_guard_status_packet(family_id: u16) -> Result<GuardPacket> {
         GenlBuffer::new(),
         false
     ))
+}
+
+fn build_info_status_packet(family_id: u16) -> GuardPacket {
+    guard_packet!(family_id, TealCmd::InfoStatus, GenlBuffer::new(), false)
 }
 
 // Parse the typed Generic Netlink STATUS response on the TX socket.
