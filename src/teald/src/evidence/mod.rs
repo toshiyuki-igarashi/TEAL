@@ -10,6 +10,8 @@ mod lifecycle;
 mod info;
 pub use info::{InfoEvidenceCounts, InfoEvidenceProgress};
 pub use lifecycle::EvidenceShutdownReport;
+#[cfg(test)]
+pub(crate) use lifecycle::EvidenceStorage;
 pub mod schema;
 mod storage;
 #[cfg(test)]
@@ -193,6 +195,18 @@ impl EvidenceManager {
     pub(crate) fn isolated_test_manager(capacity: usize) -> (Self, mpsc::Receiver<AuditLogEntry>) {
         let (tx, rx) = mpsc::channel(capacity);
         (Self { backend: EvidenceBackend::Isolated(Mutex::new(Some(tx))), ai: None }, rx)
+    }
+
+    /// Test-only managed writer using caller-owned isolated storage, without
+    /// global initialization, signals, AI or production files.
+    #[cfg(test)]
+    pub(crate) fn managed_test_manager(
+        capacity: usize, store: Arc<dyn EvidenceStorage>,
+    ) -> io::Result<Self> {
+        let managed = lifecycle::ManagedEvidence::start(
+            capacity, store, None, std::time::Duration::from_secs(60), |_| {}, |_| {},
+        )?;
+        Ok(Self { backend: EvidenceBackend::Managed(managed), ai: None })
     }
 
     /// 便利関数: インスタンス取得すら隠蔽して直接ログを打てるようにする

@@ -306,3 +306,209 @@ async fn c5c5d4_rx_failure_and_eof_preserve_both_failure_domains() {
 async fn c5c5d4_tx_failure_and_eof_preserve_both_failure_domains() {
     failed_handoffs(false, true).await;
 }
+
+
+/// Exercise real tracked RX, Audit and managed Evidence workers together.
+/// Kernel counts and wire delivery are simulated; the first storage write
+/// blocks deterministically so backpressure propagates through every queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c5e5b_backpressure_propagates_then_accounting_converges() {
+    use super::info_health::{InfoHealthView, InfoIdentity, InfoSnapshot, SamplingStatus};
+    use super::info_status::{KernelInfoCounts, KernelInfoStatus, INFO_STATUS_SCHEMA_VERSION};
+    use crate::evidence::EvidenceStorage;
+    use crate::types::{ticket_audit_key, TicketAuditMetadata, TicketAuditRecord};
+    use std::io;
+
+    const LANE_LIMIT: u64 = 64; // current Audit MAX_LANE_TASKS
+    const COUNT: u64 = 80; // exceeds the bounded pipeline capacity
+    type FirstWriteGate = (oneshot::Sender<()>, std_mpsc::Receiver<()>);
+    struct BlockFirstWrite {
+        gate: Mutex<Option<FirstWriteGate>>,
+        records: Mutex<Vec<serde_json::Value>>,
+    }
+    impl EvidenceStorage for BlockFirstWrite {
+        fn write(&self, entry: &AuditLogEntry) -> io::Result<()> {
+            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                entered.send(()).map_err(|_| io::Error::other("fixture dropped"))?;
+                release.recv_timeout(BUDGET).map_err(io::Error::other)?;
+            }
+            self.records.lock().unwrap().push(serde_json::to_value(entry).map_err(io::Error::other)?);
+            Ok(())
+        }
+        fn sync(&self) -> io::Result<()> { Ok(()) }
+        fn rotate(&self) -> io::Result<()> { Ok(()) }
+    }
+
+    let (entered, wait) = oneshot::channel();
+    let (release, blocked) = std_mpsc::channel();
+    let storage = Arc::new(BlockFirstWrite {
+        gate: Mutex::new(Some((entered, blocked))),
+        records: Mutex::new(Vec::new()),
+    });
+    let manager = Arc::new(EvidenceManager::managed_test_manager(1, storage.clone()).unwrap());
+    let Transport { mut session, input, tx: _tx, mut decision, audit, info: info_rx } =
+        transport(|_, _, _| panic!("INFO-only fixture must not generate TX"));
+    let worker = AuditWorkerLifecycle::new();
+    let monitor = worker.monitor();
+    let (internal, internal_rx) = mpsc::channel(1);
+    drop(internal);
+    let store = Arc::new(TicketAuditStore::new());
+    for id in 1..=COUNT {
+        let ticket = format!("T-{id:09}");
+        store.insert(ticket_audit_key(6, &ticket), TicketAuditRecord::new(TicketAuditMetadata {
+            epoch: 6, ticket_id: ticket, object: "/fixture".into(), ..Default::default()
+        }));
+    }
+    let handler_manager = manager.clone();
+    let task = tokio::spawn(worker.run_with_handlers(
+        audit, info_rx, internal_rx,
+        |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+        move |message, correlation| {
+            let (manager, store) = (handler_manager.clone(), store.clone());
+            async move { fixture::observe_info(message, &store, &manager, correlation).await }
+        },
+        |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+    ));
+
+    let identity = InfoIdentity {
+        boot_id: uuid::Uuid::new_v4(), daemon_instance: uuid::Uuid::new_v4(),
+    };
+    let counts = |sent_ok| KernelInfoCounts {
+        eligible: sent_ok, sent_ok, context_alloc_failed: 0, no_receiver: 0,
+        skb_alloc_failed: 0, encode_failed: 0, unicast_failed: 0,
+    };
+    // Capture actual local worker progress; the wire fixture supplies only
+    // the synthetic Kernel endpoint. Endpoint order is explicit.
+    let capture = |session: &NetlinkSession<(), ()>, sent: u64, stamp: u64| {
+        let started_at = Instant::now();
+        let rx = session.progress().rx;
+        let audit = monitor.snapshot().info_counts;
+        let evidence = manager.info_progress().map_err(|e| e.to_string());
+        InfoSnapshot {
+            identity, started_at, finished_at: Instant::now(),
+            finished_at_utc: chrono::Utc::now(),
+            kernel: Ok(KernelInfoStatus {
+                schema_version: INFO_STATUS_SCHEMA_VERSION, epoch: 6, daemon_ready: true,
+                rx_portid: 50, generation: 1, begin_ns: stamp, end_ns: stamp + 1,
+                ticket_consumed: counts(sent), ticket_expired: counts(0),
+                epoch_mismatch: counts(0),
+            }),
+            rx, audit, evidence,
+        }
+    };
+    let mut view = InfoHealthView::default();
+    assert_eq!(view.history.observe(capture(&session, 0, 10)), SamplingStatus::Baseline);
+    for id in 1..=COUNT {
+        input.send(info(id)).unwrap();
+    }
+    tokio::time::timeout(BUDGET, wait).await.unwrap().unwrap();
+
+    let deadline = Instant::now() + BUDGET;
+    until(deadline, || {
+        let r = session.progress().rx.info_counts.ticket_consumed;
+        let a = monitor.snapshot().info_counts.ticket_consumed;
+        let e = manager.info_progress().unwrap().ticket_consumed;
+        // Wait for the fully saturated fixed point, not a transient send.
+        // One active storage write + one Evidence queue slot, 64 blocked
+        // Audit tasks, one INFO queue slot and one blocked RX handoff.
+        r.completed == a.admitted + 1 && r.admitted == r.completed + 1
+            && a.admitted == LANE_LIMIT + 2 && a.admitted == e.admitted
+            && a.evidence_queued == 2 && e.queued == 2 && e.written == 0
+    }).await;
+    let sample = capture(&session, COUNT, 20);
+    let now = sample.finished_at;
+    assert_eq!(view.history.observe(sample), SamplingStatus::Interval);
+    let stalled = view.history.interval.as_ref().unwrap().ticket_consumed;
+    assert!(stalled.receive_unconfirmed > 0);
+    assert!(stalled.pending_after.rx > 0);
+    assert!(stalled.pending_after.audit > 0);
+    assert!(stalled.pending_after.evidence_admission > 0);
+    assert_eq!(stalled.pending_after.evidence_write, 2);
+    assert_eq!(stalled.kernel_known_failed, 0);
+    assert_eq!(stalled.rx.failed, 0);
+    assert_eq!(stalled.rx.abandoned, 0);
+    assert_eq!(stalled.audit.failed, 0);
+    assert_eq!(stalled.audit.abandoned, 0);
+    assert_eq!(stalled.evidence.queue_failed, 0);
+    assert_eq!(stalled.evidence.write_failed, 0);
+    let json: serde_json::Value = serde_json::from_str(&view.render(now, 6).unwrap()).unwrap();
+    assert_eq!(json["fresh"], true);
+    assert_eq!(json["interval"]["ticket_consumed"]["pending_after"]["evidence_write"], 2);
+
+    // Release storage while the workers remain open. No new INFO is sent.
+    release.send(()).unwrap();
+    let deadline = Instant::now() + BUDGET;
+    until(deadline, || {
+        let r = session.progress().rx.info_counts.ticket_consumed;
+        let a = monitor.snapshot().info_counts.ticket_consumed;
+        let e = manager.info_progress().unwrap().ticket_consumed;
+        r.completed == COUNT && a.evidence_queued == COUNT && e.written == COUNT
+    }).await;
+    let sample = capture(&session, COUNT, 30);
+    let now = sample.finished_at;
+    assert_eq!(view.history.observe(sample), SamplingStatus::Interval);
+    let recovery = view.history.interval.as_ref().unwrap().ticket_consumed;
+    assert_eq!(recovery.kernel.sent_ok, 0);
+    assert_eq!(recovery.receive_unconfirmed, -stalled.receive_unconfirmed);
+    assert_eq!(recovery.pending_before, stalled.pending_after);
+    assert_eq!(recovery.rx_pending_change, -stalled.pending_after.rx);
+    assert_eq!(recovery.audit_pending_change, -stalled.pending_after.audit);
+    assert_eq!(recovery.evidence_admission_pending_change, -stalled.pending_after.evidence_admission);
+    assert_eq!(recovery.evidence_write_pending_change, -2);
+    assert_eq!(recovery.evidence.written, COUNT);
+    let total = view.history.since_baseline.as_ref().unwrap().ticket_consumed;
+    assert_eq!(total.kernel.sent_ok, COUNT);
+    assert_eq!(total.rx.observed, COUNT);
+    assert_eq!(total.rx.completed, COUNT);
+    assert_eq!(total.audit.admitted, COUNT);
+    assert_eq!(total.audit.correlation_matched, COUNT);
+    assert_eq!(total.evidence.written, COUNT);
+    for value in [total.kernel_unresolved_change, total.receive_unconfirmed,
+        total.rx_pending_change, total.audit_handoff_difference,
+        total.audit_pending_change, total.evidence_handoff_difference,
+        total.evidence_admission_pending_change, total.evidence_write_pending_change,
+        total.pending_after.rx, total.pending_after.audit,
+        total.pending_after.evidence_admission, total.pending_after.evidence_write] {
+        assert_eq!(value, 0);
+    }
+    let json: serde_json::Value = serde_json::from_str(&view.render(now, 6).unwrap()).unwrap();
+    assert_eq!(json["interval"]["ticket_consumed"]["receive_unconfirmed"],
+        -(stalled.receive_unconfirmed as i64));
+    assert_eq!(json["since_baseline"]["ticket_consumed"]["receive_unconfirmed"], 0);
+    assert_eq!(json["since_baseline"]["ticket_consumed"]["evidence"]["written"], COUNT);
+
+    // Finish in the normal ownership order, after the runtime recovery.
+    let deadline = Instant::now() + BUDGET;
+    session.begin_shutdown(deadline).unwrap();
+    until(deadline, || session.poll().rx.requests.is_drained()).await;
+    until(deadline, || monitor.snapshot().request_producer_drained()).await;
+    assert!(tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), decision.recv())
+        .await.unwrap().is_none());
+    session.close_tx_after_producers_drained().unwrap();
+    until(deadline, || session.poll().phase == SessionPhase::ReadyToRelease).await;
+    let transport = session.release().unwrap();
+    assert!(transport.is_clean());
+    assert_eq!(transport.rx.info_counts.ticket_consumed, total.rx);
+    let audit = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
+        .await.unwrap().unwrap();
+    assert!(audit.all_drained());
+    assert!(audit.info.handlers_finished_without_known_failure());
+    assert_eq!(audit.info_counts.ticket_consumed, total.audit);
+    manager.close_admission().unwrap();
+    let report = manager.shutdown_until(deadline).await.unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.info_counts.ticket_consumed, total.evidence);
+
+    // No duplicate or missing record in the isolated storage.
+    let records = storage.records.lock().unwrap();
+    assert_eq!(records.len(), COUNT as usize);
+    let mut ids = Vec::new();
+    for value in records.iter() {
+        assert_eq!(value["type"], "TICKET_CONSUMED");
+        assert_eq!(value["epoch"], 6);
+        assert_eq!(value["ticket_context"]["correlation_status"], "matched");
+        ids.push(value["ticket_context"]["ticket_id"].as_str().unwrap().to_owned());
+    }
+    ids.sort();
+    assert_eq!(ids, (1..=COUNT).map(|id| format!("T-{id:09}")).collect::<Vec<_>>());
+}
