@@ -6,7 +6,7 @@
 
 //! C5e4b: on-demand snapshots and interval comparison, not a delivery ACK.
 //! A sampler belongs to one managed daemon/session and is never reused after
-//! replacing its workers. No event-path changes, background task or polling.
+//! replacing its workers. No event-path changes or background task.
 //! Live counters are independently sampled; even zero residuals do not prove
 //! complete delivery. No signed residual is a confirmed loss count.
 
@@ -65,6 +65,19 @@ impl InfoSampler {
     ) -> InfoSnapshot {
         let started_at = Instant::now();
         let kernel = writer.info_status().await.map_err(|e| format!("{e:#}"));
+        self.finish_capture(started_at, kernel, session, audit, evidence)
+    }
+
+    /// Complete a capture whose query was polled separately by the Supervisor.
+    /// This avoids borrowing the session across the asynchronous TX query.
+    pub fn finish_capture(
+        &self,
+        started_at: Instant,
+        kernel: Result<KernelInfoStatus, String>,
+        session: &ManagedNetlinkSession,
+        audit: &AuditWorkerMonitor,
+        evidence: &EvidenceManager,
+    ) -> InfoSnapshot {
         let rx = session.progress().rx;
         let audit = audit.snapshot().info_counts;
         let evidence = evidence.info_progress().map_err(|e| e.to_string());
@@ -229,12 +242,23 @@ fn class_delta(
 /// This is aggregate flow accounting, not proof of per-event delivery.
 /// Persistence/sync outcomes are deliberately kept in EvidenceShutdownReport.
 pub fn compare(old: &InfoSnapshot, new: &InfoSnapshot) -> Result<InfoInterval, ComparisonError> {
+    compare_inner(old, new, true)
+}
+
+/// Validate an endpoint without interpreting any cross-snapshot difference.
+fn validate_snapshot(snapshot: &InfoSnapshot) -> Result<(), ComparisonError> {
+    compare_inner(snapshot, snapshot, false).map(|_| ())
+}
+
+fn compare_inner(
+    old: &InfoSnapshot, new: &InfoSnapshot, require_disjoint: bool,
+) -> Result<InfoInterval, ComparisonError> {
     use ComparisonError::*;
     if old.identity != new.identity {
         return Err(DifferentInstance);
     }
     if old.started_at > old.finished_at || new.started_at > new.finished_at
-        || old.finished_at > new.started_at
+        || (require_disjoint && old.finished_at > new.started_at)
     {
         return Err(InvalidInterval);
     }
@@ -250,7 +274,7 @@ pub fn compare(old: &InfoSnapshot, new: &InfoSnapshot) -> Result<InfoInterval, C
     {
         return Err(DifferentRegistration);
     }
-    if k0.begin_ns > k0.end_ns || k1.begin_ns > k1.end_ns || k0.end_ns > k1.begin_ns {
+    if k0.begin_ns > k0.end_ns || k1.begin_ns > k1.end_ns || (require_disjoint && k0.end_ns > k1.begin_ns) {
         return Err(InvalidInterval);
     }
     if !k0.daemon_ready || !k1.daemon_ready || k0.epoch == 0 || k1.epoch == 0 {
@@ -289,6 +313,97 @@ pub fn compare(old: &InfoSnapshot, new: &InfoSnapshot) -> Result<InfoInterval, C
         receive_failed: old.rx.receive_failed || new.rx.receive_failed,
         rx_deadline_expired: old.rx.deadline_expired || new.rx.deadline_expired,
     })
+}
+
+/// Result of the latest sampling opportunity; retained values are stale
+/// whenever the status is not Baseline, Rebased or Interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplingStatus {
+    Waiting,
+    SkippedBusy,
+    Baseline,
+    Rebased(ComparisonError),
+    Interval,
+    Unavailable(ComparisonError),
+}
+
+/// Fixed-size history: no event retention or unbounded samples. The first
+/// valid endpoint is the session baseline; the latest valid endpoint is
+/// also the rolling baseline. Failed attempts never replace either.
+#[derive(Debug, Clone)]
+pub struct InfoHistory {
+    pub status: SamplingStatus,
+    pub baseline: Option<InfoSnapshot>,
+    pub last_valid: Option<InfoSnapshot>,
+    pub last_attempt: Option<InfoSnapshot>,
+    pub interval: Option<InfoInterval>,
+    pub since_baseline: Option<InfoInterval>,
+    pub skipped_busy: u64,
+}
+
+impl Default for InfoHistory {
+    fn default() -> Self {
+        Self {
+            status: SamplingStatus::Waiting,
+            baseline: None, last_valid: None, last_attempt: None,
+            interval: None, since_baseline: None, skipped_busy: 0,
+        }
+    }
+}
+
+impl InfoHistory {
+    pub fn skip_busy(&mut self) -> SamplingStatus {
+        self.skipped_busy = self.skipped_busy.saturating_add(1);
+        self.status = SamplingStatus::SkippedBusy;
+        self.status
+    }
+
+    pub fn observe(&mut self, sample: InfoSnapshot) -> SamplingStatus {
+        self.last_attempt = Some(sample.clone());
+        if let Err(error) = validate_snapshot(&sample) {
+            self.status = SamplingStatus::Unavailable(error);
+            return self.status;
+        }
+
+        let result = match (&self.baseline, &self.last_valid) {
+            (Some(baseline), Some(previous)) => {
+                compare(previous, &sample)
+                    .and_then(|interval| compare(baseline, &sample).map(|total| (interval, total)))
+            }
+            _ => {
+                self.reset(sample, SamplingStatus::Baseline);
+                return self.status;
+            }
+        };
+
+        match result {
+            Ok((interval, total)) => {
+                self.interval = Some(interval);
+                self.since_baseline = Some(total);
+                self.last_valid = Some(sample);
+                self.status = SamplingStatus::Interval;
+            }
+            Err(error @ (ComparisonError::DifferentInstance
+                | ComparisonError::DifferentRegistration
+                | ComparisonError::CounterDecreased(_))) => {
+                // Discontinuity, not a zero interval or an unsigned wrap.
+                // The current independently validated sample starts a new scope.
+                self.reset(sample, SamplingStatus::Rebased(error));
+            }
+            Err(error) => {
+                self.status = SamplingStatus::Unavailable(error);
+            }
+        }
+        self.status
+    }
+
+    fn reset(&mut self, sample: InfoSnapshot, status: SamplingStatus) {
+        self.baseline = Some(sample.clone());
+        self.last_valid = Some(sample);
+        self.interval = None;
+        self.since_baseline = None;
+        self.status = status;
+    }
 }
 
 #[cfg(test)]
@@ -545,4 +660,110 @@ mod tests {
         assert_eq!(d.kernel_known_failed, 2 * u128::from(u64::MAX - 1));
         assert_eq!(d.kernel_unresolved_change, -2 * i128::from(u64::MAX - 1));
     }
+
+    fn next_sample(previous: &InfoSnapshot, sent_ok: u64) -> InfoSnapshot {
+        let mut next = previous.clone();
+        next.started_at = previous.finished_at + Duration::from_millis(10);
+        next.finished_at = next.started_at + Duration::from_millis(1);
+        let k = next.kernel.as_mut().unwrap();
+        k.begin_ns = k.end_ns + 10;
+        k.end_ns = k.begin_ns + 1;
+        k.ticket_consumed = kernel_counts(sent_ok);
+        next
+    }
+
+    #[test]
+    fn c5e4c1_first_sample_is_baseline_not_zero_interval() {
+        let (a, b) = pair();
+        let mut history = InfoHistory::default();
+        assert_eq!(history.status, SamplingStatus::Waiting);
+        assert_eq!(history.observe(a), SamplingStatus::Baseline);
+        assert!(history.interval.is_none());
+        assert!(history.since_baseline.is_none());
+        assert_eq!(history.observe(b), SamplingStatus::Interval);
+        assert_eq!(history.interval.unwrap().ticket_consumed.kernel.sent_ok, 0);
+    }
+
+    #[test]
+    fn c5e4c1_baseline_and_rolling_interval_survive_epoch_change() {
+        let (a, _) = pair();
+        let mut b = next_sample(&a, 805);
+        b.kernel.as_mut().unwrap().epoch = 4;
+        let mut c = next_sample(&b, 809);
+        c.kernel.as_mut().unwrap().epoch = 5;
+        let mut history = InfoHistory::default();
+        history.observe(a.clone());
+        history.observe(b);
+        assert_eq!(history.observe(c), SamplingStatus::Interval);
+        assert_eq!(history.baseline.as_ref().unwrap().started_at, a.started_at);
+        let rolling = history.interval.unwrap();
+        let total = history.since_baseline.unwrap();
+        assert_eq!((rolling.start_epoch, rolling.end_epoch), (4, 5));
+        assert_eq!(rolling.ticket_consumed.kernel.sent_ok, 4);
+        assert_eq!(total.ticket_consumed.kernel.sent_ok, 9);
+    }
+
+    #[test]
+    fn c5e4c1_unavailable_and_busy_preserve_valid_values() {
+        let (a, _) = pair();
+        let b = next_sample(&a, 805);
+        let c = next_sample(&b, 809);
+        let mut failure = next_sample(&b, 807);
+        failure.kernel = Err("timeout".into());
+        let mut history = InfoHistory::default();
+        history.observe(a);
+        history.observe(b.clone());
+        assert_eq!(history.observe(failure), SamplingStatus::Unavailable(ComparisonError::KernelUnavailable));
+        assert!(history.last_attempt.as_ref().unwrap().kernel.is_err());
+        assert_eq!(history.last_valid.as_ref().unwrap().started_at, b.started_at);
+        assert_eq!(history.interval.unwrap().ticket_consumed.kernel.sent_ok, 5);
+        assert_eq!(history.skip_busy(), SamplingStatus::SkippedBusy);
+        assert_eq!(history.skipped_busy, 1);
+        assert_eq!(history.observe(c), SamplingStatus::Interval);
+        assert_eq!(history.interval.unwrap().ticket_consumed.kernel.sent_ok, 4);
+        assert_eq!(history.since_baseline.unwrap().ticket_consumed.kernel.sent_ok, 9);
+    }
+
+    #[test]
+    fn c5e4c1_invalid_initial_sample_never_becomes_baseline() {
+        let (a, _) = pair();
+        let mut b = a.clone();
+        b.kernel.as_mut().unwrap().daemon_ready = false;
+        let mut history = InfoHistory::default();
+        assert_eq!(history.observe(b), SamplingStatus::Unavailable(ComparisonError::NotReady));
+        assert!(history.baseline.is_none());
+        let mut b = a.clone();
+        b.rx.counter_exhausted = true;
+        assert_eq!(history.observe(b), SamplingStatus::Unavailable(ComparisonError::CounterExhausted));
+        assert!(history.last_valid.is_none());
+        assert_eq!(history.observe(a), SamplingStatus::Baseline);
+    }
+
+    #[test]
+    fn c5e4c1_registration_change_and_counter_reset_rebase_without_delta() {
+        let (a, _) = pair();
+        let mut b = next_sample(&a, 805);
+        b.kernel.as_mut().unwrap().generation += 1;
+        let c = next_sample(&b, 3);
+        let mut history = InfoHistory::default();
+        history.observe(a);
+        assert_eq!(history.observe(b.clone()), SamplingStatus::Rebased(ComparisonError::DifferentRegistration));
+        assert!(history.interval.is_none());
+        assert_eq!(history.baseline.as_ref().unwrap().started_at, b.started_at);
+        assert_eq!(history.observe(c.clone()), SamplingStatus::Rebased(ComparisonError::CounterDecreased("KernelInfoCounts.eligible")));
+        assert!(history.since_baseline.is_none());
+        assert_eq!(history.baseline.as_ref().unwrap().started_at, c.started_at);
+    }
+
+    #[test]
+    fn c5e4c1_invalid_interval_preserves_previous_baseline() {
+        let (a, mut b) = pair();
+        b.started_at = a.started_at;
+        let mut history = InfoHistory::default();
+        history.observe(a.clone());
+        assert_eq!(history.observe(b), SamplingStatus::Unavailable(ComparisonError::InvalidInterval));
+        assert_eq!(history.baseline.as_ref().unwrap().started_at, a.started_at);
+        assert!(history.interval.is_none());
+    }
+
 }

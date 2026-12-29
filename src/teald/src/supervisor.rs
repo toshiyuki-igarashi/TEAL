@@ -18,6 +18,7 @@ use teald::bundle::policy_snapshot;
 use teald::evidence::EvidenceManager;
 use teald::netlink::{ManagedNetlinkSession, NlWriter, TealNetlinkMessage};
 use teald::netlink::session::SessionProgress;
+use teald::netlink::info_health::{InfoHistory, InfoSampler};
 use teald::notification::NotificationRuntime;
 use teald::pam_server::{PamIngressDrained, PamListener, PamSessionShutdownReport, PamWorkerControl, PamWorkerLifecycle};
 use teald::shutdown::{
@@ -37,6 +38,7 @@ use teal_policy_engine::util::ktime_prefix;
 mod drain;
 mod downstream;
 mod finalize;
+mod info_sampling;
 
 // Initial deployment values; validate under real workloads in C5c6.
 const ADMIN_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -149,11 +151,30 @@ impl Supervisor {
         &mut self,
         interrupt: &mut signal::unix::Signal,
         terminate: &mut signal::unix::Signal,
+        writer: &NlWriter,
     ) -> Result<ShutdownSelection> {
+        // Diagnostic initialization failure is not a daemon startup failure.
+        let sampler = match InfoSampler::new() {
+            Ok(sampler) => Some(sampler),
+            Err(error) => {
+                eprintln!("{}[WARN] INFO_HEALTH_DISABLED reason={error:#}", ktime_prefix());
+                None
+            }
+        };
+        let mut history = InfoHistory::default();
+        let mut query: Option<info_sampling::Query<'_>> = None;
+        let mut info_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + info_sampling::INTERVAL,
+            info_sampling::INTERVAL,
+        );
+        info_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut interval = tokio::time::interval(MONITOR_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                // Shutdown selection and worker health take precedence over
+                // optional diagnostics. The query is retained across ticks.
+                biased;
                 value = interrupt.recv() => {
                     value.context("SIGINT listener closed unexpectedly")?;
                     return observe_signal(ShutdownCause::Sigint).await;
@@ -172,8 +193,33 @@ impl Supervisor {
                     }
                     check_startup(&mut self.startup).await?;
                 }
+                (started, result) = info_sampling::poll_query(&mut query) => {
+                    // No session borrow was held while the TX reply was pending.
+                    drop(query.take());
+                    if let Some(sampler) = &sampler {
+                        let sample = sampler.finish_capture(started, result,
+                            &self.session, &self.audit_monitor, EvidenceManager::instance());
+                        let previous = history.status;
+                        history.observe(sample);
+                        info_sampling::log_change(&history, previous);
+                    }
+                }
+                _ = info_interval.tick(), if sampler.is_some() => {
+                    // Wait for startup preload and DRAIN settling. No catch-up
+                    // burst, duplicate query or blocking queue reservation.
+                    if self.startup.is_none() && query.is_none() {
+                        if info_sampling::can_sample(self.session.progress(), writer.ticket_transition_active()) {
+                            query = Some(info_sampling::query(writer));
+                        } else {
+                            let previous = history.status;
+                            history.skip_busy();
+                            info_sampling::log_change(&history, previous);
+                        }
+                    }
+                }
             }
         }
+        // Returning drops the pending query before drain_worker_prefix.
     }
 
     /// Start exactly one lifecycle. The selection time is the MPA publication
@@ -314,13 +360,16 @@ pub(super) async fn run_managed(
         supervisor.pam_released = true;
         sweep_release.send(()).map_err(|_| anyhow::anyhow!("Sweep READY gate closed"))?;
         supervisor.startup = Some(tokio::spawn(super::startup_followup(
-            nl_tx, inherited_kernel_mode, startup_stop_rx,
+            nl_tx.clone(), inherited_kernel_mode, startup_stop_rx,
         )));
         supervisor.ready_released = true;
         eprintln!("{}[INFO] C5C5F2_MANAGED_WORKERS_READY", ktime_prefix());
 
-        supervisor.wait_for_exit(&mut interrupt, &mut terminate).await
+        supervisor.wait_for_exit(&mut interrupt, &mut terminate, &nl_tx).await
     }.await;
+    // The optional query and its borrow are gone. Release the additional
+    // writer owner before entering the pre-existing shutdown sequence.
+    drop(nl_tx);
 
     let selected = match result {
         Ok(selected) => selected,
