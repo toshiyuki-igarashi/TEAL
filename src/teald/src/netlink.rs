@@ -32,6 +32,7 @@ use crate::types::{
 use teal_policy_engine::util::ktime_prefix;
 
 pub mod info_status;
+pub mod info_health;
 pub mod rx;
 pub mod tx;
 pub mod session;
