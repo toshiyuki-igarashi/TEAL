@@ -322,6 +322,7 @@ mod tests {
     fn good_evidence() -> EvidenceShutdownReport {
         EvidenceShutdownReport {
             records: WorkerProgress { closed: true, admitted: 2, completed: 2, ..Default::default() },
+            info_counts: Default::default(),
             writer_joined_ok: true, periodic_joined_ok: true, rotation_joined_ok: true,
             periodic_sync_failed: 0, rotation_failed: 0, final_sync_ok: true,
         }
@@ -558,6 +559,15 @@ mod tests {
         audit.info_counts.counter_exhausted = true;
         assert!(audit.all_drained());
         assert!(!audit_clean(audit));
+    }
+
+    #[test]
+    fn c5e3c_saturated_info_counts_are_not_a_clean_evidence_report() {
+        let mut evidence = good_evidence();
+        assert!(evidence.is_clean());
+        evidence.info_counts.counter_exhausted = true;
+        assert!(evidence.records.is_drained());
+        assert!(!evidence.is_clean());
     }
 
     #[test]

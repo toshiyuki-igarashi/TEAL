@@ -7,6 +7,8 @@
 
 mod context;
 mod lifecycle;
+mod info;
+pub use info::{InfoEvidenceCounts, InfoEvidenceProgress};
 pub use lifecycle::EvidenceShutdownReport;
 pub mod schema;
 mod storage;
@@ -728,6 +730,11 @@ impl EvidenceManager {
     /// Queue/write progress; completed records have not necessarily been synced.
     pub fn progress(&self) -> io::Result<crate::shutdown::worker::WorkerProgress> {
         Ok(self.managed()?.progress())
+    }
+
+    /// Snapshot of INFO queue and write outcomes for this daemon lifetime.
+    pub fn info_progress(&self) -> io::Result<InfoEvidenceProgress> {
+        Ok(self.managed()?.info_progress())
     }
 
     /// The future coordinator supplies its existing absolute deadline.
