@@ -928,4 +928,170 @@ mod tests {
         assert_eq!(health_json(&rx.borrow(), now, 3)["sampling_status"], "stopped");
     }
 
+
+    // Synthetic endpoints test aggregate accounting and the diagnostic JSON,
+    // not actual kernel fault injection. Keep the real worker tests separate.
+    #[test]
+    fn c5e5a_each_kernel_failure_is_reported_for_each_info_class() {
+        for class in ["ticket_consumed", "ticket_expired", "epoch_mismatch"] {
+            for cause in ["context_alloc_failed", "no_receiver", "skb_alloc_failed",
+                "encode_failed", "unicast_failed"] {
+                let (a, mut b) = pair();
+                let k = b.kernel.as_mut().unwrap();
+                let counts = match class {
+                    "ticket_consumed" => &mut k.ticket_consumed,
+                    "ticket_expired" => &mut k.ticket_expired,
+                    _ => &mut k.epoch_mismatch,
+                };
+                counts.eligible += 1;
+                match cause {
+                    "context_alloc_failed" => counts.context_alloc_failed += 1,
+                    "no_receiver" => counts.no_receiver += 1,
+                    "skb_alloc_failed" => counts.skb_alloc_failed += 1,
+                    "encode_failed" => counts.encode_failed += 1,
+                    "unicast_failed" => counts.unicast_failed += 1,
+                    _ => unreachable!(),
+                }
+                let now = b.finished_at;
+                let mut view = InfoHealthView::default();
+                view.history.observe(a);
+                assert_eq!(view.history.observe(b), SamplingStatus::Interval);
+                let report = health_json(&view, now, 3);
+                assert_eq!(report["fresh"], true); // Fresh data can report failures.
+                for other in ["ticket_consumed", "ticket_expired", "epoch_mismatch"] {
+                    let d = &report["since_baseline"][other];
+                    let expected = u64::from(class == other);
+                    assert_eq!(d["kernel"]["eligible"], expected);
+                    assert_eq!(d["kernel"][cause], expected);
+                    assert_eq!(d["kernel_known_failed"], expected);
+                    assert_eq!(d["kernel"]["sent_ok"], 0);
+                    assert_eq!(d["kernel_unresolved_change"], 0);
+                    assert_eq!(d["receive_unconfirmed"], 0);
+                    assert_eq!(d["rx"]["observed"], 0);
+                    assert_eq!(d["evidence"]["written"], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c5e5a_mixed_failures_remain_visible_with_zero_pending_and_residuals() {
+        let (a, mut b) = pair();
+        let k = &mut b.kernel.as_mut().unwrap().ticket_consumed;
+        k.eligible += 15;
+        k.sent_ok += 10;
+        k.context_alloc_failed = 1;
+        k.no_receiver = 1;
+        k.skb_alloc_failed = 1;
+        k.encode_failed = 1;
+        k.unicast_failed = 1;
+        // One unconfirmed delivery, one post-boundary observation,
+        // one failed RX handoff and one abandoned RX permit.
+        b.rx.info_counts.ticket_consumed = InfoRxCounts {
+            observed: 9, admitted: 8, completed: 6, failed: 1,
+            abandoned: 1, after_boundary: 1, ..Default::default()
+        };
+        // One failed audit handoff overlaps one Evidence admission failure.
+        b.audit.ticket_consumed = InfoAuditCounts {
+            admitted: 6, correlation_matched: 4, correlation_missing: 1,
+            evidence_queued: 4, failed: 1, abandoned: 1,
+        };
+        b.evidence.as_mut().unwrap().ticket_consumed = InfoEvidenceCounts {
+            admitted: 5, queued: 4, written: 2, queue_failed: 1,
+            write_failed: 1, abandoned_after_queue: 1, ..Default::default()
+        };
+        b.rx.overrun_events = 1;
+        let now = b.finished_at;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        view.history.observe(b);
+        let report = health_json(&view, now, 3);
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["fresh"], true);
+        for scope in ["interval", "since_baseline"] {
+            let d = &report[scope]["ticket_consumed"];
+            assert_eq!(d["kernel_known_failed"], 5);
+            assert_eq!(d["receive_unconfirmed"], 1);
+            assert_eq!(d["rx"]["failed"], 1);
+            assert_eq!(d["rx"]["abandoned"], 1);
+            assert_eq!(d["rx"]["after_boundary"], 1);
+            assert_eq!(d["audit"]["correlation_missing"], 1);
+            assert_eq!(d["audit"]["failed"], 1);
+            assert_eq!(d["audit"]["abandoned"], 1);
+            assert_eq!(d["evidence"]["queue_failed"], 1);
+            assert_eq!(d["evidence"]["write_failed"], 1);
+            assert_eq!(d["evidence"]["abandoned_after_queue"], 1);
+            assert_eq!(d["evidence"]["written"], 2);
+            for key in ["kernel_unresolved_change", "rx_pending_change",
+                "audit_handoff_difference", "audit_pending_change",
+                "evidence_handoff_difference", "evidence_admission_pending_change",
+                "evidence_write_pending_change"] {
+                assert_eq!(d[key], 0, "{scope}.{key}");
+            }
+            for key in ["rx", "audit", "evidence_admission", "evidence_write"] {
+                assert_eq!(d["pending_after"][key], 0);
+            }
+            assert_eq!(report[scope]["overrun_events"], 1);
+            assert_eq!(report[scope]["ticket_expired"]["kernel_known_failed"], 0);
+            assert_eq!(report[scope]["epoch_mismatch"]["kernel_known_failed"], 0);
+        }
+    }
+
+    #[test]
+    fn c5e5a_unavailable_samples_keep_known_failure_history_until_recovery() {
+        let (a, _) = pair();
+        let mut b = next_sample(&a, 801);
+        completed(&mut b, 1);
+        let k = &mut b.kernel.as_mut().unwrap().ticket_consumed;
+        k.eligible += 1;
+        k.unicast_failed = 1;
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        view.history.observe(b.clone());
+
+        let mut no_kernel = next_sample(&b, 802);
+        no_kernel.kernel = Err("injected timeout".into());
+        let now = no_kernel.finished_at;
+        assert_eq!(view.history.observe(no_kernel),
+            SamplingStatus::Unavailable(ComparisonError::KernelUnavailable));
+        let r = health_json(&view, now, 3);
+        assert_eq!(r["fresh"], false);
+        assert!(r["last_attempt"]["kernel"].is_null());
+        assert_eq!(r["last_attempt"]["kernel_error"], "injected timeout");
+        assert_eq!(r["since_baseline"]["ticket_consumed"]["kernel_known_failed"], 1);
+
+        let mut no_evidence = next_sample(&b, 802);
+        no_evidence.evidence = Err("injected unavailable writer".into());
+        let now = no_evidence.finished_at;
+        assert_eq!(view.history.observe(no_evidence),
+            SamplingStatus::Unavailable(ComparisonError::EvidenceUnavailable));
+        let r = health_json(&view, now, 3);
+        assert_eq!(r["fresh"], false);
+        assert!(r["last_attempt"]["evidence"].is_null());
+        assert_eq!(r["last_attempt"]["evidence_error"], "injected unavailable writer");
+        assert_eq!(r["latest_valid"]["evidence"]["ticket_consumed"]["written"], 1);
+        assert_eq!(r["interval"]["ticket_consumed"]["kernel_known_failed"], 1);
+
+        let mut recovered = next_sample(&b, 803);
+        completed(&mut recovered, 3);
+        let k = &mut recovered.kernel.as_mut().unwrap().ticket_consumed;
+        k.eligible += 2;
+        k.unicast_failed = 1;
+        k.encode_failed = 1;
+        // Keep the recovered endpoint later than the failed attempts.
+        recovered.started_at += Duration::from_millis(20);
+        recovered.finished_at += Duration::from_millis(20);
+        recovered.kernel.as_mut().unwrap().begin_ns += 20;
+        recovered.kernel.as_mut().unwrap().end_ns += 20;
+        let now = recovered.finished_at;
+        assert_eq!(view.history.observe(recovered), SamplingStatus::Interval);
+        let r = health_json(&view, now, 3);
+        assert_eq!(r["fresh"], true);
+        assert_eq!(r["interval"]["ticket_consumed"]["kernel"]["sent_ok"], 2);
+        assert_eq!(r["interval"]["ticket_consumed"]["kernel_known_failed"], 1);
+        assert_eq!(r["since_baseline"]["ticket_consumed"]["kernel_known_failed"], 2);
+        assert_eq!(r["since_baseline"]["ticket_consumed"]["evidence"]["written"], 3);
+        assert_eq!(r["since_baseline"]["ticket_consumed"]["receive_unconfirmed"], 0);
+    }
+
 }

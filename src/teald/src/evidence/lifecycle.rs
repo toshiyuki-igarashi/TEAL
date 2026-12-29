@@ -680,6 +680,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn c5e5a_write_failure_isolated_by_info_type_and_final_sync() {
+        struct FailType {
+            kind: LogType,
+            writes: Mutex<Vec<LogType>>,
+        }
+        impl EvidenceStorage for FailType {
+            fn write(&self, entry: &AuditLogEntry) -> io::Result<()> {
+                if entry.log_type == self.kind {
+                    return Err(io::Error::other("injected INFO write failure"));
+                }
+                self.writes.lock().unwrap().push(entry.log_type.clone());
+                Ok(())
+            }
+            fn sync(&self) -> io::Result<()> { Ok(()) }
+            fn rotate(&self) -> io::Result<()> { Ok(()) }
+        }
+        let wire = KernelEventLog {
+            epoch: 5, ticket_id: 42, event_time_ns: 1_765_000_000_123_456_789,
+            uid: 1001, uses_left: 7, prog_dev: 4, prog_ino: 123,
+            obj_dev: 10, obj_ino: 456, new_obj_dev: None, new_obj_ino: None,
+        };
+        let kinds = [LogType::TicketConsumed, LogType::TicketExpired, LogType::EpochMismatch];
+        for kind in &kinds {
+            let store = Arc::new(FailType { kind: kind.clone(), writes: Mutex::new(Vec::new()) });
+            let manager = start(store.clone());
+            // Real managed writer accepts all three records, with a single
+            // test-local storage error. No production files are touched.
+            for sent in &kinds {
+                let record = if *sent == LogType::EpochMismatch {
+                    entry(1)
+                } else {
+                    EvidenceManager::fast_path_entry(sent.clone(), &wire, None).unwrap()
+                };
+                manager.send(record).await.unwrap();
+            }
+            let report = finish(&manager).await;
+            assert!(report.records.is_drained());
+            assert_eq!(report.records.admitted, 3);
+            assert_eq!(report.records.completed, 2);
+            assert_eq!(report.records.failed, 1);
+            assert!(report.final_sync_ok);
+            assert!(!report.is_clean());
+            assert_eq!(manager.info_progress(), report.info_counts);
+            for (current, counts) in [
+                (&LogType::TicketConsumed, report.info_counts.ticket_consumed),
+                (&LogType::TicketExpired, report.info_counts.ticket_expired),
+                (&LogType::EpochMismatch, report.info_counts.epoch_mismatch),
+            ] {
+                let failed = u64::from(current == kind);
+                assert_eq!(counts, InfoEvidenceCounts {
+                    admitted: 1, queued: 1, written: 1 - failed,
+                    write_failed: failed, ..Default::default()
+                });
+            }
+            let expected: Vec<_> = kinds.iter().filter(|k| *k != kind).cloned().collect();
+            assert_eq!(*store.writes.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn c5e3c_non_info_and_post_close_records_are_not_admitted_as_info() {
         let manager = start(Arc::new(FakeStorage::default()));
         // FakeStorage uses only transaction_id; no synthetic record is
