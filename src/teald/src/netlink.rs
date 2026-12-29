@@ -1363,7 +1363,7 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
         // If RX creation fails, dropping the writer closes the TX input;
         // no receiver thread was launched and no READY was published.
         let rx_worker = rx::RxWorker::spawn(
-            rx_sock, tx_decision, tx_audit, tx_info, receive_tracked_rx,
+            rx_sock, tx_decision, tx_audit, tx_info, move |sock| receive_tracked_rx(sock, family_id),
         ).context("spawn tracked Netlink RX")?;
         return Ok((nl_tx, rx_decision, rx_audit, rx_info, Some(rx_worker), tx_worker));
     }
@@ -1491,37 +1491,67 @@ fn classify_tracked_receive_error(error: &anyhow::Error) -> rx::Received {
     }
 }
 
-fn receive_tracked_rx(sock: &mut NlSocketHandle) -> rx::Received {
-    use rx::{Received, RxKind};
+// The production RX socket is connected to kernel port 0 before REGISTER
+// and has no multicast memberships. Do not use nlmsg_pid as sender identity.
+// neli's typed recv does not expose the recvmsg peer or MSG_TRUNC; failures
+// before a message is decoded are transport failures, not counted INFO.
+fn receive_tracked_rx(sock: &mut NlSocketHandle, family_id: u16) -> rx::Received {
+    use rx::Received;
     match sock.recv::<u16, Genlmsghdr<TealCmd, TealAttr>>() {
-        Ok(Some(msg)) => {
-            if msg.nl_type == libc::NLMSG_OVERRUN as u16 {
-                return Received::Overrun("NLMSG_OVERRUN".into());
-            }
-            match msg.nl_payload {
-                NlPayload::Payload(genl) => match genl.cmd {
-                    TealCmd::Req => match parse_req_msg(&genl) {
-                        Ok(req) => Received::Request(Box::new(req)),
-                        Err(e) => Received::Malformed(RxKind::Request, format!("{e:#}")),
-                    },
-                    TealCmd::Info => match parse_info_msg(&genl) {
-                        Ok(info) => Received::Info(info),
-                        Err(e) => Received::Malformed(RxKind::Info, format!("{e:#}")),
-                    },
-                    _ => Received::Ignore,
-                },
-                NlPayload::Err(e) => Received::Fatal(format!("RX Netlink error: {e:?}")),
-                _ => Received::Ignore,
-            }
-        }
+        Ok(Some(msg)) => classify_tracked_message(msg, family_id),
         Ok(None) => Received::Idle,
         Err(e) => classify_tracked_receive_error(&anyhow::Error::new(e)),
+    }
+}
+
+fn classify_tracked_message(
+    msg: Nlmsghdr<u16, Genlmsghdr<TealCmd, TealAttr>>, family_id: u16,
+) -> rx::Received {
+    use rx::{Received, RxKind};
+    if msg.nl_type == libc::NLMSG_OVERRUN as u16 {
+        return Received::Overrun("NLMSG_OVERRUN".into());
+    }
+    // 0x10 is NLMSG_MIN_TYPE; leave ACK/error/control handling unchanged.
+    // A matching command number alone is not a TEAL message.
+    if msg.nl_type >= 0x10 && msg.nl_type != family_id {
+        return Received::UnexpectedFamily;
+    }
+    match msg.nl_payload {
+        NlPayload::Payload(genl) if msg.nl_type == family_id => match genl.cmd {
+            TealCmd::Req => match parse_req_msg(&genl) {
+                Ok(req) => Received::Request(Box::new(req)),
+                Err(e) => Received::Malformed(RxKind::Request, format!("{e:#}")),
+            },
+            TealCmd::Info => match parse_info_msg(&genl) {
+                Ok(info) => Received::Info(info),
+                Err(e) => Received::Malformed(RxKind::Info, format!("{e:#}")),
+            },
+            _ => Received::Ignore,
+        },
+        NlPayload::Err(e) => Received::Fatal(format!("RX Netlink error: {e:?}")),
+        _ => Received::Ignore,
     }
 }
 
 #[cfg(test)]
 mod tracked_rx_transport_tests {
     use super::*;
+
+    #[test]
+    fn c5e3a_only_matching_family_info_is_classified() {
+        use rx::{Received, RxKind};
+        let family = 32u16;
+        let message = |id| Nlmsghdr::new(
+            None, id, NlmFFlags::new(&[]), None, None,
+            NlPayload::Payload(Genlmsghdr::new(TealCmd::Info, 1, GenlBuffer::new())),
+        );
+        // Same command number but different family: not INFO, even if
+        // the payload would otherwise parse as malformed TEAL INFO.
+        assert!(matches!(classify_tracked_message(message(family + 1), family),
+            Received::UnexpectedFamily));
+        assert!(matches!(classify_tracked_message(message(family), family),
+            Received::Malformed(RxKind::Info, _)));
+    }
 
     #[test]
     fn c5c5c2_classify_socket_receive_errors() {
@@ -1551,7 +1581,7 @@ mod tracked_rx_transport_tests {
             let mut sock = NlSocketHandle::connect(NlFamily::Generic, None, &[]).unwrap();
             configure_tracked_rx_timeout(&sock).unwrap();
             let before = Instant::now();
-            let received = receive_tracked_rx(&mut sock);
+            let received = receive_tracked_rx(&mut sock, 0x10);
             done.send((received, before.elapsed())).unwrap();
         });
         let (received, elapsed) = result.recv_timeout(Duration::from_secs(5)).unwrap();

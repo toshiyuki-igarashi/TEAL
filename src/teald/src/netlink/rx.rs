@@ -32,14 +32,72 @@ pub(super) enum Received {
     Malformed(RxKind, String),
     Idle,
     Ignore,
+    UnexpectedFamily,
     Overrun(String),
     Fatal(String),
+}
+
+/// INFO counts are local to one RX worker, never reset at an Epoch change.
+/// For valid INFO, completed/failed are queue handoff results; for malformed
+/// INFO, failed is a parse failure. They refine (do not add to) WorkerProgress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InfoRxCounts {
+    pub observed: u64,
+    pub admitted: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub abandoned: u64,
+    pub after_boundary: u64,
+    pub admission_failed: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InfoRxProgress {
+    pub ticket_consumed: InfoRxCounts,
+    pub ticket_expired: InfoRxCounts,
+    pub epoch_mismatch: InfoRxCounts,
+    /// Kernel/TEAL-family INFO with a failed payload parse. No subtype
+    /// is attributed until the complete payload is validated.
+    pub malformed: InfoRxCounts,
+    /// Decoded non-control messages belonging to another Netlink family.
+    /// Not part of the INFO population.
+    pub unexpected_family: u64,
+}
+
+#[derive(Clone, Copy)]
+enum InfoClass {
+    Consumed,
+    Expired,
+    EpochMismatch,
+    Malformed,
+}
+
+impl InfoClass {
+    fn of(info: &TealInfo) -> Self {
+        match info {
+            TealInfo::TicketConsumed(_) => Self::Consumed,
+            TealInfo::TicketExpired(_) => Self::Expired,
+            TealInfo::EpochMismatch(_) => Self::EpochMismatch,
+        }
+    }
+}
+
+impl InfoRxProgress {
+    fn counts_mut(&mut self, class: InfoClass) -> &mut InfoRxCounts {
+        match class {
+            InfoClass::Consumed => &mut self.ticket_consumed,
+            InfoClass::Expired => &mut self.ticket_expired,
+            InfoClass::EpochMismatch => &mut self.epoch_mismatch,
+            InfoClass::Malformed => &mut self.malformed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RxProgress {
     pub requests: WorkerProgress,
     pub info: WorkerProgress,
+    pub info_counts: InfoRxProgress,
     pub requests_after_boundary: u64,
     pub info_after_boundary: u64,
     pub overrun_events: u64,
@@ -64,12 +122,26 @@ impl RxProgress {
 #[derive(Default)]
 struct ControlState {
     deadline: Option<Instant>,
+    info_counts: InfoRxProgress,
     requests_after_boundary: u64,
     info_after_boundary: u64,
     overrun_events: u64,
     receive_failed: bool,
     deadline_expired: bool,
     counter_exhausted: bool,
+}
+
+impl ControlState {
+    fn count_info(&mut self, class: InfoClass, field: fn(&mut InfoRxCounts) -> &mut u64) {
+        let count = field(self.info_counts.counts_mut(class));
+        if let Some(next) = count.checked_add(1) {
+            *count = next;
+        } else {
+            // Retain the saturated value and invalidate comparisons.
+            // Statistics must not affect the ordinary handoff decision.
+            self.counter_exhausted = true;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -92,6 +164,7 @@ impl RxControl {
         RxProgress {
             requests: self.shared.requests.snapshot(),
             info: self.shared.info.snapshot(),
+            info_counts: state.info_counts,
             requests_after_boundary: state.requests_after_boundary,
             info_after_boundary: state.info_after_boundary,
             overrun_events: state.overrun_events,
@@ -139,8 +212,14 @@ impl RxControl {
         }
     }
 
-    fn admit(&self, kind: RxKind) -> Option<WorkPermit> {
+    fn admit(&self, kind: RxKind, class: Option<InfoClass>) -> Option<RxPermit<'_>> {
+        debug_assert_eq!(kind == RxKind::Info, class.is_some());
         let mut state = self.shared.state.lock().unwrap();
+        // Observe the event before evaluating the admission boundary.
+        // Keep these increments and the aggregate gate coherent in snapshots.
+        if let Some(class) = class {
+            state.count_info(class, |c| &mut c.observed);
+        }
         if state.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             state.deadline_expired = true;
             self.shared.requests.close();
@@ -151,7 +230,12 @@ impl RxControl {
             RxKind::Info => &self.shared.info,
         };
         match gate.try_admit() {
-            Ok(permit) => Some(permit),
+            Ok(permit) => {
+                if let Some(class) = class {
+                    state.count_info(class, |c| &mut c.admitted);
+                }
+                Some(RxPermit { permit: Some(permit), info: class.map(|class| (self, class)) })
+            }
             Err(AdmissionError::Closed) => {
                 let count = match kind {
                     RxKind::Request => &mut state.requests_after_boundary,
@@ -162,12 +246,27 @@ impl RxControl {
                 } else {
                     state.counter_exhausted = true;
                 }
+                if let Some(class) = class {
+                    state.count_info(class, |c| &mut c.after_boundary);
+                }
                 None
             }
             Err(AdmissionError::CounterExhausted) => {
+                if let Some(class) = class {
+                    state.count_info(class, |c| &mut c.admission_failed);
+                }
                 state.counter_exhausted = true;
                 None
             }
+        }
+    }
+
+    fn unexpected_family(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        if let Some(next) = state.info_counts.unexpected_family.checked_add(1) {
+            state.info_counts.unexpected_family = next;
+        } else {
+            state.counter_exhausted = true;
         }
     }
 
@@ -187,6 +286,60 @@ impl RxControl {
         state.receive_failed |= failed;
         self.shared.requests.close();
         self.shared.info.close();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RxOutcome {
+    Completed,
+    Failed,
+    Abandoned,
+}
+
+/// Refine the existing permit by INFO class without another gate, queue
+/// entry or allocation. A panic/cancellation still accounts abandonment.
+struct RxPermit<'a> {
+    permit: Option<WorkPermit>,
+    info: Option<(&'a RxControl, InfoClass)>,
+}
+
+impl RxPermit<'_> {
+    fn complete(mut self) {
+        self.finish(RxOutcome::Completed);
+    }
+
+    fn fail(mut self) {
+        self.finish(RxOutcome::Failed);
+    }
+
+    fn finish(&mut self, outcome: RxOutcome) {
+        let Some(permit) = self.permit.take() else { return };
+        if let Some((control, class)) = self.info {
+            // Same lock order as admission and snapshot. Never held across I/O.
+            let mut state = control.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            match outcome {
+                RxOutcome::Completed => state.count_info(class, |c| &mut c.completed),
+                RxOutcome::Failed => state.count_info(class, |c| &mut c.failed),
+                RxOutcome::Abandoned => state.count_info(class, |c| &mut c.abandoned),
+            }
+            Self::finish_gate(permit, outcome);
+        } else {
+            Self::finish_gate(permit, outcome);
+        }
+    }
+
+    fn finish_gate(permit: WorkPermit, outcome: RxOutcome) {
+        match outcome {
+            RxOutcome::Completed => permit.complete(),
+            RxOutcome::Failed => permit.fail(),
+            RxOutcome::Abandoned => drop(permit),
+        }
+    }
+}
+
+impl Drop for RxPermit<'_> {
+    fn drop(&mut self) {
+        self.finish(RxOutcome::Abandoned);
     }
 }
 
@@ -322,7 +475,8 @@ fn run_rx(
             Received::Request(req) => (RxKind::Request, TealNetlinkMessage::Req(req)),
             Received::Info(info) => (RxKind::Info, TealNetlinkMessage::Info(info)),
             Received::Malformed(kind, error) => {
-                if let Some(permit) = control.admit(kind) {
+                let class = (kind == RxKind::Info).then_some(InfoClass::Malformed);
+                if let Some(permit) = control.admit(kind, class) {
                     if kind == RxKind::Info {
                         crate::types::INFO_PARSE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -349,8 +503,16 @@ fn run_rx(
                 continue;
             }
             Received::Ignore => continue,
+            Received::UnexpectedFamily => {
+                control.unexpected_family();
+                continue;
+            }
         };
-        let Some(permit) = control.admit(kind) else { continue };
+        let class = match &msg {
+            TealNetlinkMessage::Info(info) => Some(InfoClass::of(info)),
+            _ => None,
+        };
+        let Some(permit) = control.admit(kind, class) else { continue };
         let sender = match &msg {
             TealNetlinkMessage::Req(req) if (req.flags & 1) == 0 => {
                 decision.as_ref().expect("admitted REQ retains Decision sender")
@@ -473,6 +635,157 @@ mod tests {
             }
             _ => panic!("expected REQ"),
         }
+    }
+
+    fn assert_info_accounting(progress: RxProgress) {
+        assert!(!progress.counter_exhausted);
+        let counts = progress.info_counts;
+        let classes = [counts.ticket_consumed, counts.ticket_expired,
+            counts.epoch_mismatch, counts.malformed];
+        for class in classes {
+            assert_eq!(class.observed, class.admitted + class.after_boundary + class.admission_failed);
+            assert!(class.admitted >= class.completed + class.failed + class.abandoned);
+        }
+        assert_eq!(classes.iter().map(|c| c.admitted).sum::<u64>(), progress.info.admitted);
+        assert_eq!(classes.iter().map(|c| c.completed).sum::<u64>(), progress.info.completed);
+        assert_eq!(classes.iter().map(|c| c.failed).sum::<u64>(), progress.info.failed);
+        assert_eq!(classes.iter().map(|c| c.abandoned).sum::<u64>(), progress.info.abandoned);
+        assert_eq!(classes.iter().map(|c| c.after_boundary).sum::<u64>(), progress.info_after_boundary);
+    }
+
+    #[test]
+    fn c5e3a_info_subtypes_malformed_and_foreign_family_are_distinct() {
+        let mut f = fixture(4);
+        let c = f.worker.control();
+        f.input.send(Received::UnexpectedFamily).unwrap();
+        f.input.send(Received::Malformed(RxKind::Info, "bad INFO".into())).unwrap();
+        f.input.send(info(1)).unwrap();
+        f.input.send(Received::Info(TealInfo::TicketExpired(TicketInfo {
+            ticket_id: 2, epoch: 6, ..Default::default()
+        }))).unwrap();
+        f.input.send(Received::Info(TealInfo::EpochMismatch(Box::new(
+            crate::netlink::EpochMismatchEvent {
+                req: TealReq::default(), decision_epoch: 6, kernel_epoch: 7, event_time_ns: 1,
+            },
+        )))).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(recv(&mut f.audit), TealNetlinkMessage::Info(_)));
+        }
+        until(|| c.snapshot().info.completed == 3);
+        c.close_requests(Instant::now() + TEST_TIMEOUT);
+        c.close_info();
+        let progress = finish(f.worker).progress;
+        assert_info_accounting(progress);
+        let counts = progress.info_counts;
+        let success = InfoRxCounts { observed: 1, admitted: 1, completed: 1, ..Default::default() };
+        assert_eq!(counts.ticket_consumed, success);
+        assert_eq!(counts.ticket_expired, success);
+        assert_eq!(counts.epoch_mismatch, success);
+        assert_eq!(counts.malformed, InfoRxCounts {
+            observed: 1, admitted: 1, failed: 1, ..Default::default()
+        });
+        assert_eq!(counts.unexpected_family, 1);
+        assert_eq!(progress.requests.admitted, 0);
+    }
+
+    #[test]
+    fn c5e3a_info_queue_failure_counts_only_the_admitted_event() {
+        let mut f = fixture(1);
+        let c = f.worker.control();
+        f.audit.close();
+        f.input.send(info(1)).unwrap();
+        until(|| c.snapshot().info.failed == 1);
+        c.close_requests(Instant::now() + TEST_TIMEOUT);
+        c.close_info();
+        let progress = finish(f.worker).progress;
+        assert_info_accounting(progress);
+        assert_eq!(progress.info_counts.ticket_consumed, InfoRxCounts {
+            observed: 1, admitted: 1, failed: 1, ..Default::default()
+        });
+        assert!(!progress.is_clean());
+    }
+
+    #[test]
+    fn c5e3a_info_backpressure_deadline_is_counted_as_failed_handoff() {
+        let f = fixture(1);
+        let c = f.worker.control();
+        f.input.send(info(1)).unwrap();
+        f.input.send(info(2)).unwrap();
+        until(|| c.snapshot().info.in_flight() == 1 && c.snapshot().info.completed == 1);
+        let in_flight = c.snapshot();
+        assert_info_accounting(in_flight);
+        assert_eq!(in_flight.info_counts.ticket_consumed, InfoRxCounts {
+            observed: 2, admitted: 2, completed: 1, ..Default::default()
+        });
+        c.close_requests(Instant::now() + Duration::from_millis(30));
+        let progress = finish(f.worker).progress;
+        assert_info_accounting(progress);
+        assert!(progress.deadline_expired);
+        assert_eq!(progress.info_counts.ticket_consumed, InfoRxCounts {
+            observed: 2, admitted: 2, completed: 1, failed: 1, ..Default::default()
+        });
+        assert!(!progress.is_clean());
+    }
+
+    #[test]
+    fn c5e3a_info_observed_after_boundary_is_not_admitted() {
+        // Deterministically return a receive already in progress at closure.
+        for malformed in [false, true] {
+            let (decision, _d) = mpsc::channel(1);
+            let (audit, mut a) = mpsc::channel(1);
+            let (entered_tx, entered) = std_mpsc::channel();
+            let (release, release_rx) = std_mpsc::channel();
+            let worker = RxWorker::spawn((), decision, audit, None, move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+                if malformed {
+                    Received::Malformed(RxKind::Info, "bad INFO".into())
+                } else {
+                    info(12)
+                }
+            }).unwrap();
+            entered.recv_timeout(TEST_TIMEOUT).unwrap();
+            let c = worker.control();
+            c.close_requests(Instant::now() + TEST_TIMEOUT);
+            c.close_info();
+            release.send(()).unwrap();
+            until(|| worker.is_finished());
+            let progress = worker.join().progress;
+            assert_info_accounting(progress);
+            let class = if malformed { progress.info_counts.malformed }
+                else { progress.info_counts.ticket_consumed };
+            assert_eq!(class, InfoRxCounts {
+                observed: 1, after_boundary: 1, ..Default::default()
+            });
+            assert_eq!(progress.info.admitted, 0);
+            assert!(matches!(a.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+        }
+    }
+
+    #[test]
+    fn c5e3a_info_permit_abandonment_matches_aggregate_gate() {
+        let c = RxControl::default();
+        let permit = c.admit(RxKind::Info, Some(InfoClass::Expired)).unwrap();
+        assert_info_accounting(c.snapshot());
+        assert_eq!(c.snapshot().info.in_flight(), 1);
+        drop(permit);
+        let progress = c.snapshot();
+        assert_info_accounting(progress);
+        assert_eq!(progress.info_counts.ticket_expired, InfoRxCounts {
+            observed: 1, admitted: 1, abandoned: 1, ..Default::default()
+        });
+    }
+
+    #[test]
+    fn c5e3a_counter_exhaustion_does_not_wrap_or_block_handoff() {
+        let c = RxControl::default();
+        c.shared.state.lock().unwrap().info_counts.ticket_consumed.observed = u64::MAX;
+        c.admit(RxKind::Info, Some(InfoClass::Consumed)).unwrap().complete();
+        let progress = c.snapshot();
+        assert!(progress.counter_exhausted);
+        assert_eq!(progress.info_counts.ticket_consumed.observed, u64::MAX);
+        assert_eq!(progress.info_counts.ticket_consumed.completed, 1);
+        assert_eq!(progress.info.completed, 1);
     }
 
     #[test]
@@ -672,6 +985,10 @@ mod tests {
         assert!(matches!(recv(&mut f.audit), TealNetlinkMessage::Info(_)));
         let stopped = finish(f.worker);
         assert_eq!(stopped.progress.info.completed, 2);
+        assert_info_accounting(stopped.progress);
+        assert_eq!(stopped.progress.info_counts.ticket_consumed, InfoRxCounts {
+            observed: 2, admitted: 2, completed: 2, ..Default::default()
+        });
         assert!(stopped.progress.is_clean());
     }
 
