@@ -277,3 +277,12 @@ C5aの予定項目を完了とし、C5bへ移行する。
 | C5d2 | 中核開発仕様・Backlogの整合更新（VM適用確認は別） |
 
 未完了のINFO欠落測定、負荷・性能、代表運用、残存セキュリティ課題は [Development Backlog](development-backlog.md) に集約する。続く工程番号と優先度はレビュー後に決定する。本書の旧計画をかってに完了扱いにしない。
+
+## C5e5d追補（2026-12-30）
+
+C5d2以降、INFO欠落計測をC5e1〜C5e5dとして実施した。当初のC5d/e番号と現在の工程は一致しない。C5eの実装・検証対象範囲は合格し、文書適用確認をもって総括を閉じる。
+
+- Kernel INFO生成・送信結果、RX/Audit/Evidenceの計数を実装。INFO_STATUS v1、Supervisor定期取得、管理CLI info-healthを追加（READY v8維持）。
+- 失敗分類、取得不能、決定的backpressureと収束、実機並行READ、60,000件のA/B負荷、正常終了・最新構成復元を検証。
+- 最終Workspaceは798 passed、0 failed、31 ignored。実kernelの障害注入、KUnit実行、長時間の実飽和・代表業務等は未完了。
+- 詳細は [C5e総合検証報告書](C5e-verification-report.md)、残件は [Development Backlog](development-backlog.md) を参照。当初計画の未実施項目を包括的に完了とはしない。

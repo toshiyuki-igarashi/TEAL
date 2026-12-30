@@ -488,6 +488,14 @@ teal-cli list
 
 The wait-settle command checks Netlink buffer usage; it is a supplementary check, not a replacement for READY, mode, Epoch, Guard and journal checks. Apply all readiness checks in Operational Guide section 8. For a fresh boot expect AUDIT, matching epochs, verified Guard and no unexplained failure. In the isolated validation environment, perform START only after the AUDIT checks in Operational Guide section 10 pass, and then conduct the ENFORCE tests there. On production, issue START only after that separate qualification and the deployment checks pass. For an AUDIT maintenance restart, confirm the same mode; for a daemon-only reconnect to an ENFORCE kernel, expect ENFORCE and verification of the previous committed Guard before the new epoch becomes operational. A Guard mismatch can prevent recovery; investigate without weakening protection. Epoch values can repeat across OS boots, so retain the boot identity with the logs.
 
+For the C5e diagnostic build, run the following as an authorized registered management user after READY (and again after the tested mode transition):
+
+```bash
+teal-cli info-health | jq '{status, schema_version, fresh, sampling_status, sampling_reason, freshness_reasons, current_epoch, skipped_busy}'
+```
+
+The Supervisor normally samples every 10 seconds. Allow time for a baseline and a subsequent valid sample; check fresh and the actual sampling status rather than assuming command success proves audit health. INFO_STATUS is an optional schema-v1 diagnostic on READY v8; an older kernel may report unavailable without a protocol mismatch. For a deployment requiring INFO accounting, investigate unavailable/stale results before accepting that diagnostic feature. Use the Operational Guide's INFO event accounting section to interpret counters, pending work and write/synchronization results. C5e KUnit execution requires a separate KUnit-enabled test configuration; a successful normal kernel build with CONFIG_KUNIT unset does not execute those tests.
+
 After qualifying the configuration, enable startup on boot if that is the approved service policy:
 
 ```bash

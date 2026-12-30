@@ -1,8 +1,8 @@
 # TEAL システム実装構成仕様書
 
-**2026-12-28 C5d2改訂（C5c6・C5d1までの反映）**
+**2026-12-30 C5e5d改訂（C5eのINFO欠落計測までの反映）**
 
-現行実装の参照基準はブランチ `fix/mode-transition-ticket-lifecycle` の `fcc7fbe`。本書は実装仕様と将来設計を区別する。旧版の検証記録・設計例は歴史的資料として保持し、矛盾する場合は本追補、第2.2、3.3、4.10、5、6、7.12、12章の現行仕様を優先する。
+現行実装の参照基準はブランチ `fix/mode-transition-ticket-lifecycle` の `e8b1ffe`。本書は実装仕様と将来設計を区別する。旧版の検証記録・設計例は歴史的資料として保持し、矛盾する場合は本追補、第2.2、3.3、4.10、5、6、7.12、12章の現行仕様を優先する。
 
 - C1〜C3: 認可のEpoch束縛、認可とキャッシュの分離、実モード切替に伴う旧承認・チケット・Self-Bakingの無効化。ENFORCE中のポリシー置換は禁止のまま。
 - C4: Ticket監査メタデータを認可状態と独立して保持し、遅延INFOを元のEpochとIDで相関する。
@@ -10,10 +10,11 @@
 - C5c: Slow Path監査情報を元の評価結果・時刻から生成し、Supervisorによる順序付き終了、MPA認可SHUTDOWN、外部終了と復旧を実装・検証。
 - C5c6: daemon不在時の選択的Kernel Guard、ENFORCE復旧、明示的なGuard操作マスクの和集合を検証。
 - C5d1: [導入ガイド](../build-teal-system.md) と [運用ガイド](../operational-guide-poc.md) を更新済み。
+- C5e: Kernel INFOの生成・送信結果およびRX/Audit/Evidenceを計数し、INFO_STATUS v1と管理CLI info-healthにより統合統計を取得する。詳細は第6.3.2b、第7.13節と [C5e検証報告](TEAL_開発ドキュメント/C5e-verification-report.md) を参照。
 
 検証範囲は [開発Backlog](TEAL_開発ドキュメント/development-backlog.md)、[C3報告](TEAL_開発ドキュメント/C3-verification-report.md)、[C4報告](TEAL_開発ドキュメント/C4-verification-report.md)、[C5b5報告](TEAL_開発ドキュメント/C5b5-verification-report.md)、[C5c4報告](TEAL_開発ドキュメント/C5c4-verification-report.md)、[C5c6報告](TEAL_開発ドキュメント/C5c6-verification-report.md)、[C5d1報告](TEAL_開発ドキュメント/C5d1-verification-report.md) を参照する。
 
-本改訂は新規機能の追加でも全攻撃に対する防御保証でもない。RIM、既存FD等の対象外経路、INFO欠落計測、長期負荷・比較性能、TEAL-NET、実配備の信頼基盤は未完了または追加検証を要する。
+本改訂は新規機能の追加でも全攻撃に対する防御保証でもない。RIM、既存FD等の対象外経路、INFOの実kernel障害注入とKUnit実行、長期負荷・広範な比較性能、TEAL-NET、実配備の信頼基盤は未完了または追加検証を要する。INFO欠落計測は対象範囲内で実装・検証済みであり、全件配送の保証ではない。
 
 ---
 
@@ -601,6 +602,7 @@ IP接続、ポート、ネットワーク名前空間、名前付き・抽象UNI
 |:--------------------- |:------------- |:---------------------- |:---------------- |
 | `TEAL_CMD_REQ`        | Kernel → User | Slow Path における承認要求     | `REQ:...`        |
 | `TEAL_CMD_INFO`       | Kernel → User | Fast Path の消費/失効・Epoch不一致拒否通知 | `INFO:...`       |
+| `TEAL_CMD_INFO_STATUS` (16) | User ↔ Kernel（登録済みTX） | 任意read-only統計、schema v1 | — |
 | `TEAL_CMD_APPROVE`    | User → Kernel | 評価Epoch付き許可要求・カーネル側確定       | `APPROVE <id>`   |
 | `TEAL_CMD_DENY`       | User → Kernel | 判定結果（拒否）とWake up       | `DENY <id>`      |
 | `TEAL_CMD_TICKET_ADD` | User → Kernel | Fast Path キャッシュの登録     | `TICKET_ADD ...` |
@@ -690,6 +692,12 @@ EPOCH_MISMATCHは正規送信元の未決REQが実際にEpoch不一致でDENYに
 - APPROVE: `TRANS_ID` (u64) + `EPOCH` (u32、非ゼロの評価Epoch)。
 - DENY: `TRANS_ID` (u64)。Epoch照合は追加しない。
 - 判定・errno・ロック順序は第3.1.1節を参照。tealdは通常応答の同期ACK待機を追加しない。
+
+#### 6.3.2b INFO_STATUS（C5e）
+
+登録済みTXを通じてKernel INFO統計を取得する任意のread-only診断である。コマンド番号16、独立schema version 1、属性63〜88（version、RX port、registration generation、取得開始/終了の単調時刻ns、3種別×7個のu64カウンタ）および既存のEpoch/READY属性を使用する。wire順序・型の正本はカーネルの属性定義とtealdのinfo_status.rs。INFO自体のwireやREADY protocol v8は変更しない。
+
+送信元、family、sequence、command、schema、属性の長さ・重複・必須項目、登録情報、取得時刻範囲を検証し、期限内に正規応答を取得できない場合は統計取得不能と扱う。旧カーネルに対する未対応診断は認可プロトコルの不一致とは区別し、0の統計を返したものとみなさない。統計応答をINFO laneへ投入しない。
 
 #### 6.3.3. TICKET_ISSUE (許可応答とキャッシュ発行: `TEAL_CMD_TICKET_ADD`）
 
@@ -1093,7 +1101,7 @@ SHUTDOWNはAUDITでのみ非rootの所定管理者が要求でき、独立した
 ### 7.10 B05.4検証で判明した監査上の注意事項
 
 - 現行MPAの `TICKET_ISSUED` は事前承認の完了時にも出力される。カーネルキャッシュの実体化・登録成功を単独では証明しない。`TICKET_CONSUMED`、アクセス結果、発行抑止ログと照合する。
-- `ACTIVE_TICKETS` 消去後の遅延INFOはunknown ticket WARNとなり、相関情報が欠落する事象を実証した（第2.2節）。これは当時の事象であり、C3/C4で認可寿命と監査相関寿命を分離した。欠落自体の計測はB18で継続する。
+- `ACTIVE_TICKETS` 消去後の遅延INFOはunknown ticket WARNとなり、相関情報が欠落する事象を実証した（第2.2節）。これは当時の事象であり、C3/C4で認可寿命と監査相関寿命を分離した。欠落自体の計測はC5e（B18対象範囲完了）で追加した。
 - 通常運用では保護された監査ログを正規の `teal-logview` 経由で調査する。DENYは攻撃確定ではない。誤拒否・攻撃疑い・侵害を区別し、必要に応じて証拠保全、隔離、代替システムへの切替を組織のインシデント対応方針に従って実施する。調査のための安易なENFORCE解除は避ける。
 
 ### 7.11 C1のカーネル認可結果と評価証跡（2026-12-15）
@@ -1116,7 +1124,7 @@ SHUTDOWNはAUDITでのみ非rootの所定管理者が要求でき、独立した
 検証で確認した継続課題:
 - STOP/FLUSH後のunknown ticket INFOと監査相関情報の欠落、Ticket発行時コンテキストと実アクセスの区別（C2〜C4）。
 - Guardフォールバック認可は通常のポリシー評価ログを経由しない場合がある。RECOVERING中の20件の監査件数差はGuard ALLOWとの整合性を確認したが個別追跡は未証明。認可をブロックしない証跡取得・欠落計数をC4関連で検討する。
-- 実INFO通知欠落・遅延の故障注入試験は未実施。C1の試験範囲・性能評価・残存条件は `C1-verification-report.md` を参照。
+- C5eで合成統計・userspace障害・決定的backpressureを検証した。実kernelでのINFO送信障害注入は未実施。C1の試験範囲・性能評価・残存条件は `C1-verification-report.md` を参照。
 
 ---
 
@@ -1128,7 +1136,24 @@ SHUTDOWNはAUDITでのみ非rootの所定管理者が要求でき、独立した
 - ポリシー決定、応答キュー投入結果、fallback DENY、MPA世代拒否、カーネル確定拒否（EPOCH_MISMATCH）、Ticket発行・消費は異なる事実。ACCESS_ALLOWEDは必ずしもsyscallの完了を証明しない。
 - 応答異常を通常のポリシーDENYとして通知・AI分析・自動ルール生成へ転用しない。通常DENY通知は監査キュー投入後に行うが、それは監査ファイルへの同期完了やメール配送完了と同義ではない。
 - INFO時刻はカーネルイベント時点、Slow Path時刻は判定完了時点を保持する。再起動をまたぐIDの一意性や全イベント配送、任意クラッシュ時の証跡保持は保証しない。
-- C4、C5c4、C5c6での実証範囲と残課題はBacklogを参照。
+- C4、C5c4、C5c6、C5eでの実証範囲と残課題はBacklogを参照。
+
+### 7.13 C5e INFO欠落計測・監査健全性
+
+TICKET_CONSUMED、TICKET_EXPIRED、EPOCH_MISMATCHの生成対象のみを母集団とする。SILENT、予約ID 0、STANDARDの非終端消費、Epoch失効による非生成その他意図的抑止は欠落としない。REQ/Resolved/PAM/管理操作は別集計。Kernel INFOは認可点の観測でありsyscall完了の証明ではない。
+
+| 段階 | 観測内容 |
+|---|---|
+| Kernel | eligible、sent_ok、context_alloc_failed、no_receiver、skb_alloc_failed、encode_failed、unicast_failed |
+| RX | 種別識別、受付、引渡し、失敗、abandoned、受付境界後の観測。malformed/overrun等は別集計 |
+| Audit | 受付、相関成功/不能、Evidence queue引渡し、処理失敗/abandoned |
+| Evidence | 受付、queue公開、write成功/失敗、abandoned。同期・永続化は既存の独立した結果 |
+
+Kernelのカウンタはboot中累積、ユーザー空間はWorker lifetime。比較は有効な同一boot/daemon/registrationの端点で行う。Epoch変更だけではリセットしない。静止条件のKernel保存則は eligible = sent_ok + 5分類の既知失敗合計。ライブsnapshotは同時固定ではなく、符号付きの送受信差・handoff差・pendingをそのまま欠落確定数にしない。段階間の失敗を合算しない。overrunやDropsはINFO個数ではなく、metadata相関不能は書き込み失敗とは異なる。
+
+Supervisorは10秒周期で任意診断を既存TXに投入する（混雑・遷移・終了時は抑止、期限付き）。統計のbaseline、latest_valid、last_attempt、interval、since_baselineを保持し、取得失敗時は最新の有効値を保存しつつ状態を明示する。管理CLI `info-health` は明示的なguard_verify権限と非rootの登録済み管理ログインを要求するread-only操作であり、MPAなし、問い合わせに伴う新規Kernel取得なし。freshは有効状態・20秒以内・現行Epochとの一致を必要とする。baselineがfreshでも区間値がない場合がある。
+
+Fast Pathに追加の待機・ACK・再送・動的確保を導入しない。計測は認可の成否を変更しない。完全配送、個別イベントとsyscallの一意対応、任意の異常時の永続化や全期間のログ一意性を保証しない。writtenはfsync完了ではない。専用の監査健全性通知は未実装であり、既存診断・運用監視と併用する。詳細・検証の限界はC5e総合検証報告書を参照する。
 
 ---
 
