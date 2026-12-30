@@ -57,6 +57,7 @@
 #include <kunit/test.h>
 #endif
 
+#include <net/af_unix.h>
 #include <net/genetlink.h>
 #include <net/net_namespace.h>
 #include <net/netlink.h>
@@ -2206,6 +2207,131 @@ static bool teal_is_abstract_unix_connect(const struct sockaddr *address,
     return sun->sun_path[0] == '\0';
 }
 
+/* C6a3a: classify the fixed management endpoint names. A role describes
+ * a name, not permission, process authenticity or an authorized connection.
+ */
+enum teal_rim_role {
+    TEAL_RIM_UNKNOWN = -1,
+    TEAL_RIM_NONE = 0,
+    TEAL_RIM_ADMIN,
+    TEAL_RIM_PAM,
+    TEAL_RIM_NOTIFY,
+};
+
+/* Listener names and connect addresses have different length contracts.
+ * unix_mkname_bsd may append a NUL to a full-length pathname. In that case
+ * the listener's stored length includes one byte beyond sockaddr_un.
+ * Never inspect beyond sun_path itself. All management names are shorter.
+ */
+static enum teal_rim_role
+teal_rim_classify_address(const struct sockaddr *address, int addrlen,
+                          bool listener)
+{
+    const struct sockaddr_un *sun;
+    const size_t offset = offsetof(struct sockaddr_un, sun_path);
+    size_t len;
+
+    if (!address || addrlen <= (int)offset ||
+        addrlen > (int)sizeof(struct sockaddr_un) + (listener ? 1 : 0))
+        return TEAL_RIM_UNKNOWN;
+    if (address->sa_family != AF_UNIX)
+        return TEAL_RIM_NONE;
+
+    sun = (const struct sockaddr_un *)address;
+    len = (size_t)addrlen - offset;
+    if (len > sizeof(sun->sun_path))
+        len = sizeof(sun->sun_path);
+    if (sun->sun_path[0] != '/')
+        return TEAL_RIM_NONE;
+
+    len = strnlen(sun->sun_path, len);
+    if (len == sizeof("/run/teal/teald.sock") - 1 &&
+        !memcmp(sun->sun_path, "/run/teal/teald.sock", len))
+        return TEAL_RIM_ADMIN;
+    if (len == sizeof("/run/teal/teal_pam.sock") - 1 &&
+        !memcmp(sun->sun_path, "/run/teal/teal_pam.sock", len))
+        return TEAL_RIM_PAM;
+    if (len == sizeof("/run/teal/teal-notify.sock") - 1 &&
+        !memcmp(sun->sun_path, "/run/teal/teal-notify.sock", len))
+        return TEAL_RIM_NOTIFY;
+    return TEAL_RIM_NONE;
+}
+
+static inline bool teal_rim_is_management(enum teal_rim_role role)
+{
+    return role == TEAL_RIM_ADMIN || role == TEAL_RIM_PAM ||
+           role == TEAL_RIM_NOTIFY;
+}
+
+/* Preserve the existing early-hook name recognition exactly. This is not
+ * a new authorization boundary and still does not resolve the target.
+ */
+static bool teal_is_management_unix_connect(const struct sockaddr *address,
+                                            int addrlen)
+{
+    return teal_rim_is_management(
+        teal_rim_classify_address(address, addrlen, false));
+}
+
+struct teal_rim_peer {
+    enum teal_rim_role role;
+    const struct inode *inode;
+};
+
+/* Future late-hook helper. Caller must hold the live listener reference
+ * and its state lock. It borrows the path's inode; the returned pointer
+ * must not escape that lifetime without a separate reference.
+ *
+ * No allocation, blocking, new VFS lookup or permission decision here.
+ * A recognized management role with a missing/invalid inode is kept
+ * distinct from an ordinary peer.
+ *
+ * C6a3a does NOT register the late hook: this helper is exercised by KUnit
+ * only until the request binding and explicit approval are integrated.
+ */
+static inline struct teal_rim_peer
+teal_rim_peer_identity(const struct sock *other)
+{
+    struct teal_rim_peer peer = { .role = TEAL_RIM_UNKNOWN };
+    const struct unix_sock *u;
+    const struct unix_address *addr;
+    const struct inode *inode;
+
+    if (!other)
+        return peer;
+    if (other->sk_family != AF_UNIX || other->sk_type != SOCK_STREAM) {
+        peer.role = TEAL_RIM_NONE;
+        return peer;
+    }
+
+    u = unix_sk(other);
+    addr = u->addr;
+    if (!addr)
+        return peer;
+    peer.role = teal_rim_classify_address(
+        (const struct sockaddr *)addr->name, addr->len, true);
+    if (!teal_rim_is_management(peer.role) || !u->path.dentry ||
+        !u->path.mnt)
+        return peer;
+
+    inode = d_backing_inode(u->path.dentry);
+    if (inode && S_ISSOCK(inode->i_mode))
+        peer.inode = inode;
+    return peer;
+}
+
+/* Identity comparison only. Both inode references must be live at the
+ * point of comparison. This cannot establish freshness or prove that
+ * a request was authorized; those are separate C6a3b/c requirements.
+ */
+static inline bool teal_rim_identity_matches(enum teal_rim_role expected,
+                                             const struct inode *inode,
+                                             struct teal_rim_peer peer)
+{
+    return teal_rim_is_management(expected) && peer.role == expected &&
+           inode && peer.inode == inode;
+}
+
 #if IS_ENABLED(CONFIG_KUNIT)
 static void teal_approve_epoch_status_kunit(struct kunit *test)
 {
@@ -2592,7 +2718,145 @@ static void teal_info_wire_kunit(struct kunit *test)
     kfree_skb(skb);
 }
 
+static void teal_c6a3a_role_kunit(struct kunit *test)
+{
+    const size_t offset = offsetof(struct sockaddr_un, sun_path);
+    static const struct {
+        const char *name;
+        enum teal_rim_role role;
+    } cases[] = {
+        { "/run/teal/teald.sock", TEAL_RIM_ADMIN },
+        { "/run/teal/teal_pam.sock", TEAL_RIM_PAM },
+        { "/run/teal/teal-notify.sock", TEAL_RIM_NOTIFY },
+        { "/run/teal/./teald.sock", TEAL_RIM_NONE },
+        { "/run/teal/../teal/teald.sock", TEAL_RIM_NONE },
+        { "/run//teal/teald.sock", TEAL_RIM_NONE },
+        { "/run/teal/teald.sock.bak", TEAL_RIM_NONE },
+        { "/run/teal/teald.soc", TEAL_RIM_NONE },
+        { "/tmp/teald.sock", TEAL_RIM_NONE },
+        { "teald.sock", TEAL_RIM_NONE },
+    };
+    struct sockaddr_un sun = { .sun_family = AF_UNIX };
+    struct sockaddr *addr = (struct sockaddr *)&sun;
+    size_t i;
+    int len;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        memset(sun.sun_path, 'x', sizeof(sun.sun_path));
+        len = strlen(cases[i].name);
+        memcpy(sun.sun_path, cases[i].name, len);
+        /* No NUL and a bounded length: the original early semantics. */
+        KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+            addr, offset + len, false), cases[i].role);
+        sun.sun_path[len] = '\0';
+        KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+            addr, offset + len + 1, true), cases[i].role);
+        KUNIT_EXPECT_EQ(test, teal_is_management_unix_connect(
+            addr, sizeof(sun)), teal_rim_is_management(cases[i].role));
+    }
+
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(NULL, 0, false),
+                    TEAL_RIM_UNKNOWN);
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(addr, -1, false),
+                    TEAL_RIM_UNKNOWN);
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(addr, offset, false),
+                    TEAL_RIM_UNKNOWN);
+    memset(sun.sun_path, 'x', sizeof(sun.sun_path));
+    sun.sun_path[0] = '/';
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+        addr, sizeof(sun) + 1, false), TEAL_RIM_UNKNOWN);
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+        addr, sizeof(sun) + 1, true), TEAL_RIM_NONE);
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+        addr, sizeof(sun) + 2, true), TEAL_RIM_UNKNOWN);
+    sun.sun_path[0] = '\0';
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+        addr, sizeof(sun), false), TEAL_RIM_NONE);
+    sun.sun_family = AF_INET;
+    KUNIT_EXPECT_EQ(test, teal_rim_classify_address(
+        addr, sizeof(sun), false), TEAL_RIM_NONE);
+}
+
+static void teal_c6a3a_peer_kunit(struct kunit *test)
+{
+    struct unix_sock *u;
+    struct unix_address *addr;
+    struct dentry *dentry;
+    struct inode *inode, *replacement;
+    struct vfsmount *mnt;
+    struct teal_rim_peer peer;
+    const char name[] = "/run/teal/teald.sock";
+
+    /* Private synthetic objects: no concurrent socket or VFS operations.
+     * Do not publish these objects or call VFS/refcount lifecycle helpers.
+     */
+    u = kunit_kzalloc(test, sizeof(*u), GFP_KERNEL);
+    addr = kunit_kzalloc(test, sizeof(*addr) + sizeof(struct sockaddr_un),
+                         GFP_KERNEL);
+    dentry = kunit_kzalloc(test, sizeof(*dentry), GFP_KERNEL);
+    inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+    replacement = kunit_kzalloc(test, sizeof(*replacement), GFP_KERNEL);
+    mnt = kunit_kzalloc(test, sizeof(*mnt), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, u);
+    KUNIT_ASSERT_NOT_NULL(test, addr);
+    KUNIT_ASSERT_NOT_NULL(test, dentry);
+    KUNIT_ASSERT_NOT_NULL(test, inode);
+    KUNIT_ASSERT_NOT_NULL(test, replacement);
+    KUNIT_ASSERT_NOT_NULL(test, mnt);
+
+    u->sk.sk_family = AF_UNIX;
+    u->sk.sk_type = SOCK_STREAM;
+    KUNIT_EXPECT_EQ(test, teal_rim_peer_identity(&u->sk).role,
+                    TEAL_RIM_UNKNOWN);
+    addr->len = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
+    addr->name->sun_family = AF_UNIX;
+    memcpy(addr->name->sun_path, name, sizeof(name));
+    u->addr = addr;
+    peer = teal_rim_peer_identity(&u->sk);
+    KUNIT_EXPECT_EQ(test, peer.role, TEAL_RIM_ADMIN);
+    KUNIT_EXPECT_PTR_EQ(test, peer.inode, NULL);
+    KUNIT_EXPECT_FALSE(test, teal_rim_identity_matches(
+        TEAL_RIM_ADMIN, inode, peer));
+
+    u->path.dentry = dentry;
+    u->path.mnt = mnt;
+    dentry->d_inode = inode;
+    inode->i_mode = S_IFREG;
+    KUNIT_EXPECT_PTR_EQ(test, teal_rim_peer_identity(&u->sk).inode, NULL);
+    inode->i_mode = S_IFSOCK;
+    peer = teal_rim_peer_identity(&u->sk);
+    KUNIT_EXPECT_PTR_EQ(test, peer.inode, inode);
+    KUNIT_EXPECT_TRUE(test, teal_rim_identity_matches(
+        TEAL_RIM_ADMIN, inode, peer));
+    KUNIT_EXPECT_FALSE(test, teal_rim_identity_matches(
+        TEAL_RIM_PAM, inode, peer));
+    KUNIT_EXPECT_FALSE(test, teal_rim_identity_matches(
+        TEAL_RIM_ADMIN, NULL, peer));
+
+    /* Same numeric inode does not imply the same live object. */
+    inode->i_ino = replacement->i_ino = 123;
+    replacement->i_mode = S_IFSOCK;
+    dentry->d_inode = replacement;
+    peer = teal_rim_peer_identity(&u->sk);
+    KUNIT_EXPECT_FALSE(test, teal_rim_identity_matches(
+        TEAL_RIM_ADMIN, inode, peer));
+    KUNIT_EXPECT_TRUE(test, teal_rim_identity_matches(
+        TEAL_RIM_ADMIN, replacement, peer));
+
+    addr->name->sun_path[0] = '\0';
+    peer = teal_rim_peer_identity(&u->sk);
+    KUNIT_EXPECT_EQ(test, peer.role, TEAL_RIM_NONE);
+    KUNIT_EXPECT_PTR_EQ(test, peer.inode, NULL);
+    KUNIT_EXPECT_FALSE(test, teal_rim_identity_matches(
+        TEAL_RIM_NONE, replacement, peer));
+    u->sk.sk_type = SOCK_DGRAM;
+    KUNIT_EXPECT_EQ(test, teal_rim_peer_identity(&u->sk).role,
+                    TEAL_RIM_NONE);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3a_role_kunit),
+    KUNIT_CASE(teal_c6a3a_peer_kunit),
     KUNIT_CASE(teal_info_accounting_kunit),
     KUNIT_CASE(teal_info_wire_kunit),
     KUNIT_CASE(teal_c5b5c_abstract_scope_kunit),
@@ -4990,38 +5254,6 @@ static bool teal_check_socket_ticket_match(struct socket *sock, struct sockaddr 
     return match;
 }
 
-/*
- * TEAL management AF_UNIX pathname sockets must always reach the policy
- * decision maker, independent of self-baked IPC flags or CONNECT tickets.
- * Match the bounded sockaddr bytes, not a truncated/placeholder string.
- * The daemon's existing self-bypass remains in effect.
- */
-static bool teal_is_management_unix_connect(const struct sockaddr *address,
-                                            int addrlen)
-{
-    const struct sockaddr_un *sun;
-    const size_t offset = offsetof(struct sockaddr_un, sun_path);
-    size_t len;
-
-    if (!address || addrlen <= (int)offset ||
-        addrlen > (int)sizeof(struct sockaddr_un) ||
-        address->sa_family != AF_UNIX)
-        return false;
-
-    sun = (const struct sockaddr_un *)address;
-    len = (size_t)addrlen - offset;
-    if (!len || sun->sun_path[0] != '/')
-        return false;
-
-    /* A pathname may be NUL-terminated or occupy the full sockaddr. */
-    len = strnlen(sun->sun_path, len);
-    return (len == sizeof("/run/teal/teald.sock") - 1 &&
-            !memcmp(sun->sun_path, "/run/teal/teald.sock", len)) ||
-           (len == sizeof("/run/teal/teal_pam.sock") - 1 &&
-            !memcmp(sun->sun_path, "/run/teal/teal_pam.sock", len)) ||
-           (len == sizeof("/run/teal/teal-notify.sock") - 1 &&
-            !memcmp(sun->sun_path, "/run/teal/teal-notify.sock", len));
-}
 
 static int teal_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)
 {
