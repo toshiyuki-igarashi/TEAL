@@ -166,10 +166,15 @@ pub(super) fn build_approve(
 }
 
 #[cfg(test)]
+pub(crate) fn test_rim_request(role: RimRole) -> RimRequest {
+    decode_marked_request(&tests::message(&tests::fields(role))).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fields(role: RimRole) -> Vec<(TealAttr, Vec<u8>)> {
+    pub(super) fn fields(role: RimRole) -> Vec<(TealAttr, Vec<u8>)> {
         REQUIRED.iter().map(|&(ty, width)| {
             let bytes = match ty {
                 TealAttr::TransId => 101u64.to_ne_bytes().to_vec(),
@@ -185,7 +190,7 @@ mod tests {
         }).collect()
     }
 
-    fn message(fields: &[(TealAttr, Vec<u8>)]) -> Genlmsghdr<TealCmd, TealAttr> {
+    pub(super) fn message(fields: &[(TealAttr, Vec<u8>)]) -> Genlmsghdr<TealCmd, TealAttr> {
         let mut attrs = GenlBuffer::new();
         for (ty, bytes) in fields {
             attrs.push(Nlattr::new(false, false, *ty, bytes.as_slice()).unwrap());

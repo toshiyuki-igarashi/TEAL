@@ -29,8 +29,7 @@ use crate::types::{
 };
 
 use teal_policy_engine::eval::evaluate;
-use teal_policy_engine::ir::PathMatcher;
-use teal_policy_engine::ir::{CompiledRule, Decision};
+use teal_policy_engine::ir::{AccessContext, CompiledRule, Decision, PathMatcher};
 use teal_policy_engine::raw::{TEAL_TICKET_FLG_PARENT_MATCH, TEAL_TICKET_FLG_SILENT_IO};
 
 // NAMELESS_IPC and SILENT_IO are intentionally session-independent.
@@ -38,6 +37,8 @@ const TEAL_TICKET_FLG_NAMELESS_IPC: u32 = 1 << 2;
 use teal_policy_engine::types::Action;
 use teal_policy_engine::types::AuditLevel;
 use teal_policy_engine::util::ktime_prefix;
+
+pub mod rim;
 
 // =========================================================================
 // ワーカーのメインループ
@@ -260,19 +261,21 @@ async fn process_policy_decision(
     if !req.matches_request_epoch(current_epoch) {
         return None;
     }
-    let compiled = &current.bundle;
+    let ctx = verified_request_context(req, current).await;
+    let decision = evaluate(&current.bundle, &ctx);
+    Some(apply_evaluated_decision(decision, req, current_epoch).await)
+}
 
+/// Both ordinary and RIM policy evaluation use the same verified login
+/// context and the same immutable policy snapshot.
+async fn verified_request_context(req: &mut Request, current: &PolicySnapshot) -> AccessContext {
     let session_info = {
         let state = app_state().lock().await;
         state.check_registered_session(req.audit_session_id, req.loginuid)
     };
 
     req.pam_session_verified = Some(session_info.is_some());
-
-    let ctx = request_to_ctx(req, &compiled.roles, session_info);
-
-    let decision = evaluate(&compiled, &ctx);
-    Some(apply_evaluated_decision(decision, req, current_epoch).await)
+    request_to_ctx(req, &current.bundle.roles, session_info)
 }
 
 /// Freeze the audit fields directly from the matched rule, not from a

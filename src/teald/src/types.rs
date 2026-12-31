@@ -401,6 +401,18 @@ impl FastState {
         evaluation_epoch: u32,
         snapshot_epoch: u32,
     ) -> Option<ApprovedTicket> {
+        self.take_approved_for_epoch_matching(rule_id, evaluation_epoch, snapshot_epoch, |_| true)
+    }
+
+    /// Additional scope checks must precede removal: an unrelated approval
+    /// must remain available to its legitimate request.
+    pub(crate) fn take_approved_for_epoch_matching(
+        &mut self,
+        rule_id: &str,
+        evaluation_epoch: u32,
+        snapshot_epoch: u32,
+        matches_scope: impl Fn(&ApprovedTicket) -> bool,
+    ) -> Option<ApprovedTicket> {
         if evaluation_epoch == 0 || evaluation_epoch != snapshot_epoch {
             return None;
         }
@@ -408,7 +420,9 @@ impl FastState {
         let id = self
             .approved
             .iter()
-            .find(|(_, ticket)| ticket.rule_id == rule_id && ticket.epoch == evaluation_epoch)
+            .find(|(_, ticket)| ticket.rule_id == rule_id
+                && ticket.epoch == evaluation_epoch
+                && matches_scope(ticket))
             .map(|(id, _)| id.clone())?;
         self.approved.remove(&id)
     }
