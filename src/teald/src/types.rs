@@ -1908,6 +1908,14 @@ pub struct ResolvedResponse {
 }
 
 impl ResolvedResponse {
+    /// A successful DENY publication replacing an evaluated authorization.
+    /// Distinct from failed queue admission and an actual policy denial.
+    pub fn authorization_rejected(&self) -> bool {
+        matches!(self.policy_decision, ResolvedDecisionKind::Allow | ResolvedDecisionKind::Approved)
+            && self.primary == ResponseQueueOutcome::DenyQueued
+            && self.fallback_deny.is_none()
+    }
+
     pub fn is_policy_denial_queued(&self) -> bool {
         self.policy_decision.is_policy_denial()
             && self.primary == ResponseQueueOutcome::DenyQueued

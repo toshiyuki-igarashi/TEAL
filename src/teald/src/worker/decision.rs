@@ -173,6 +173,9 @@ async fn process_decision_message(
 ) -> DecisionWorkOutcome {
     let nl_req = match msg {
         TealNetlinkMessage::Req(r) => *r,
+        TealNetlinkMessage::RimReq(r) => {
+            return rim::process_rim_message(*r, internal_tx, nl_tx).await;
+        }
         _ => return DecisionWorkOutcome::UnexpectedMessage,
     };
 

@@ -542,6 +542,7 @@ impl GuardBegin {
 #[derive(Debug)]
 pub enum TealNetlinkMessage {
     Req(Box<TealReq>),
+    RimReq(Box<rim::RimRequest>),
     Info(TealInfo),
 }
 
@@ -750,15 +751,26 @@ impl NlWriter {
             .map_err(|_| anyhow::anyhow!("Failed to queue APPROVE"))
     }
 
-    /// Queue an explicit RIM response only after a dedicated policy/MPA
-    /// caller has authorized the decoded request. No production caller
-    /// is connected until C6a3b2. Ok(true) is queue publication, not ACK
-    /// or proof of kernel authorization.
+    /// Ok(true) means explicit response publication, not Kernel ACK.
+    /// Revalidate mode and epoch after waiting for required TX capacity.
     pub async fn send_rim_approve(&self, stamp: rim::RimRequestStamp) -> Result<bool> {
+        self.send_rim_approve_with_mode(stamp, crate::types::is_enforce).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn send_test_rim_approve(&self, stamp: rim::RimRequestStamp) -> Result<bool> {
+        self.send_rim_approve_with_mode(stamp, || true).await
+    }
+
+    async fn send_rim_approve_with_mode(
+        &self, stamp: rim::RimRequestStamp, enforce: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut permit = Some(self.tx.reserve().await
             .map_err(|_| anyhow::anyhow!("Failed to queue RIM_APPROVE"))?);
-        if let Some(result) = self.with_current_ticket_epoch(stamp.epoch(), || {
-            permit.take().expect("reserved permit").send(NetlinkSendRequest::RimApprove(stamp))
+        if let Some(Some(result)) = self.with_current_ticket_epoch(stamp.epoch(), || {
+            enforce().then(|| {
+                permit.take().expect("reserved permit").send(NetlinkSendRequest::RimApprove(stamp))
+            })
         }) {
             result?;
             return Ok(true);
@@ -1239,6 +1251,7 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
     }
 
     let family_id = rx_sock.resolve_genl_family("teal_ctrl")?;
+    verify_kernel_rx_peer(fd)?;
     eprintln!(
         "{}[INFO] Resolved teal_ctrl family ID: {}",
         ktime_prefix(),
@@ -1563,6 +1576,24 @@ fn classify_tracked_receive_error(error: &anyhow::Error) -> rx::Received {
     }
 }
 
+/// Verify the connected peer after family discovery, before REGISTER.
+/// The socket is privately owned by the RX worker and has no multicast
+/// subscriptions. Linux netlink unicast filters by the actual sender port.
+fn verify_kernel_rx_peer(fd: std::os::fd::RawFd) -> Result<()> {
+    let mut peer: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
+    if unsafe { libc::getpeername(fd, (&mut peer as *mut libc::sockaddr_nl).cast(), &mut len) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("verify RX kernel peer");
+    }
+    anyhow::ensure!(
+        len as usize == std::mem::size_of_val(&peer)
+            && peer.nl_family == libc::AF_NETLINK as libc::sa_family_t
+            && peer.nl_pid == 0 && peer.nl_groups == 0,
+        "RX peer is not kernel unicast port 0"
+    );
+    Ok(())
+}
+
 // The production RX socket is connected to kernel port 0 before REGISTER
 // and has no multicast memberships. Do not use nlmsg_pid as sender identity.
 // neli's typed recv does not expose the recvmsg peer or MSG_TRUNC; failures
@@ -1590,6 +1621,14 @@ fn classify_tracked_message(
     }
     match msg.nl_payload {
         NlPayload::Payload(genl) if msg.nl_type == family_id => match genl.cmd {
+            TealCmd::Req if rim::has_rim_attributes(&genl) => {
+                // Only the tracked, kernel-connected RX path can admit a
+                // marked request. A partial marker never enters ordinary REQ.
+                match rim::decode_marked_request(&genl) {
+                    Ok(req) => Received::RimRequest(Box::new(req)),
+                    Err(e) => Received::Malformed(RxKind::Request, format!("{e:#}")),
+                }
+            }
             TealCmd::Req => match parse_req_msg(&genl) {
                 Ok(req) => Received::Request(Box::new(req)),
                 Err(e) => Received::Malformed(RxKind::Request, format!("{e:#}")),
@@ -1669,11 +1708,10 @@ mod tracked_rx_transport_tests {
 
 fn parse_req_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
     if rim::has_rim_attributes(genl_msg) {
-        // READY v8 still active: never let a marked request enter ordinary
-        // policy/MPA/Ticket processing, even when it decodes successfully.
-        // The kernel's marked-request timeout is fail-closed.
+        // Legacy RX and ordinary REQ parsing must never admit marked traffic.
+        // Only classify_tracked_message can select the dedicated RIM lane.
         let _ = rim::decode_marked_request(genl_msg)?;
-        anyhow::bail!("RIM REQ received before dedicated authorization activation");
+        anyhow::bail!("RIM REQ requires dedicated tracked RX");
     }
     parse_req_context(genl_msg)
 }

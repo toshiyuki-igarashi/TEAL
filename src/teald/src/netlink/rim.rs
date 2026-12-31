@@ -4,9 +4,9 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C6a3b1b: management CONNECT wire format only. A decoded request stamp
-//! is NOT an approval. The dedicated policy/MPA caller is added later.
-//! Until activation, marked REQs are rejected by the ordinary RX parser.
+//! Management CONNECT wire format. A decoded request stamp is NOT an
+//! approval. Only tracked RX may route it to the dedicated policy worker;
+//! ordinary and legacy REQ parsing always reject marked requests.
 
 use super::{GenlBuffer, Genlmsghdr, Nlattr, NlmF, NlmFFlags, Nlmsghdr, NlPayload,
     TealAttr, TealCmd, TealReq};
@@ -242,13 +242,18 @@ mod tests {
     }
 
     #[test]
-    fn c6a3b1b_rim_production_rx_classification_is_fail_closed() {
+    fn c6a3b2b_rim_production_rx_classification_is_fail_closed() {
         use super::super::{classify_tracked_message, rx::{Received, RxKind}};
         let wrap = |genl| Nlmsghdr::new(None, 32u16, NlmFFlags::new(&[]),
             None, None, NlPayload::Payload(genl));
         let mut values = fields(RimRole::Admin);
-        assert!(matches!(classify_tracked_message(wrap(message(&values)), 32),
-            Received::Malformed(RxKind::Request, _)));
+        let Received::RimRequest(req) = classify_tracked_message(wrap(message(&values)), 32)
+            else { panic!("valid marked REQ not routed") };
+        let (context, stamp) = req.into_parts();
+        assert_eq!(context.target, RimRole::Admin.canonical_path());
+        assert_eq!((stamp.trans_id(), stamp.epoch(), stamp.generation()), (101, 9, 7));
+        assert!(matches!(classify_tracked_message(wrap(message(&values)), 33),
+            Received::UnexpectedFamily));
         values.retain(|(ty, _)| *ty != TealAttr::RimGeneration);
         assert!(matches!(classify_tracked_message(wrap(message(&values)), 32),
             Received::Malformed(RxKind::Request, _)));
@@ -297,20 +302,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn c6a3b2b_rim_rechecks_mode_after_waiting_for_tx_capacity() {
+        use super::super::{ticket_transition_test_writer, NetlinkSendRequest};
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+        let (_, stamp) = test_rim_request(RimRole::Admin).into_parts();
+        let (writer, mut rx) = ticket_transition_test_writer(9);
+        // The fixture has eight slots. Fill them with unrelated responses.
+        for id in 1..=8 {
+            writer.send_deny(id).await.unwrap();
+        }
+        let enforce = AtomicBool::new(true);
+        let pending = writer.send_rim_approve_with_mode(stamp, || enforce.load(Ordering::Acquire));
+        tokio::pin!(pending);
+        // Poll once while capacity is unavailable, before changing mode.
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        enforce.store(false, Ordering::Release);
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(1)));
+        assert!(!pending.await.unwrap());
+        for id in 2..=8 {
+            assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(actual) if actual == id));
+        }
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn c6a3b1b_rim_tx_uses_dedicated_required_lane_and_epoch_gate() {
         use super::super::{ticket_transition_test_writer, NetlinkSendRequest};
         let (_, stamp) = decode_marked_request(&message(&fields(RimRole::Admin)))
             .unwrap().into_parts();
         let (writer, mut rx) = ticket_transition_test_writer(9);
-        assert!(writer.send_rim_approve(stamp).await.unwrap());
+        assert!(writer.send_rim_approve_with_mode(stamp, || true).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(),
             NetlinkSendRequest::RimApprove(s) if s == stamp));
+        assert!(!writer.send_rim_approve_with_mode(stamp, || false).await.unwrap());
+        assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
         let guard = writer.begin_ticket_transition().unwrap();
-        assert!(!writer.send_rim_approve(stamp).await.unwrap());
+        assert!(!writer.send_rim_approve_with_mode(stamp, || true).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
         drop(guard);
         let (writer, mut rx) = ticket_transition_test_writer(10);
-        assert!(!writer.send_rim_approve(stamp).await.unwrap());
+        assert!(!writer.send_rim_approve_with_mode(stamp, || true).await.unwrap());
         assert!(matches!(rx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
     }
 }

@@ -28,6 +28,7 @@ pub(super) enum RxKind {
 #[derive(Debug)]
 pub(super) enum Received {
     Request(Box<TealReq>),
+    RimRequest(Box<super::rim::RimRequest>),
     Info(TealInfo),
     Malformed(RxKind, String),
     Idle,
@@ -473,6 +474,7 @@ fn run_rx(
 
         let (kind, msg) = match receive() {
             Received::Request(req) => (RxKind::Request, TealNetlinkMessage::Req(req)),
+            Received::RimRequest(req) => (RxKind::Request, TealNetlinkMessage::RimReq(req)),
             Received::Info(info) => (RxKind::Info, TealNetlinkMessage::Info(info)),
             Received::Malformed(kind, error) => {
                 let class = (kind == RxKind::Info).then_some(InfoClass::Malformed);
@@ -514,6 +516,9 @@ fn run_rx(
         };
         let Some(permit) = control.admit(kind, class) else { continue };
         let sender = match &msg {
+            TealNetlinkMessage::RimReq(_) => {
+                decision.as_ref().expect("admitted RIM REQ retains Decision sender")
+            }
             TealNetlinkMessage::Req(req) if (req.flags & 1) == 0 => {
                 decision.as_ref().expect("admitted REQ retains Decision sender")
             }
@@ -651,6 +656,32 @@ mod tests {
         assert_eq!(classes.iter().map(|c| c.failed).sum::<u64>(), progress.info.failed);
         assert_eq!(classes.iter().map(|c| c.abandoned).sum::<u64>(), progress.info.abandoned);
         assert_eq!(classes.iter().map(|c| c.after_boundary).sum::<u64>(), progress.info_after_boundary);
+    }
+
+    #[test]
+    fn c6a3b2b_rx_routes_rim_only_to_decision_and_preserves_req_accounting() {
+        use crate::netlink::rim::{test_rim_request, RimRole};
+        let mut f = fixture(4);
+        let control = f.worker.control();
+        f.input.send(Received::RimRequest(Box::new(test_rim_request(RimRole::Admin)))).unwrap();
+        f.input.send(req(12, true)).unwrap();
+        f.input.send(req(13, false)).unwrap();
+        let TealNetlinkMessage::RimReq(rim) = recv(&mut f.decision)
+            else { panic!("RIM must enter Decision lane") };
+        let (_, stamp) = rim.into_parts();
+        assert_eq!((stamp.trans_id(), stamp.epoch(), stamp.role(), stamp.generation()),
+            (101, 9, RimRole::Admin, 7));
+        assert_req(recv(&mut f.decision), 13);
+        assert_req(recv(&mut f.audit), 12);
+        until(|| control.snapshot().requests.completed == 3);
+        assert!(f.audit.try_recv().is_err());
+        assert!(f.decision.try_recv().is_err());
+        control.close_requests(Instant::now() + TEST_TIMEOUT);
+        control.close_info();
+        let progress = finish(f.worker).progress;
+        assert_eq!(progress.requests.admitted, 3);
+        assert_eq!(progress.requests.completed, 3);
+        assert_eq!(progress.info.admitted, 0);
     }
 
     #[test]

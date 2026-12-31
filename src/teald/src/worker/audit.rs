@@ -69,6 +69,9 @@ pub async fn audit_worker_loop(
                             handle_audit_req(*nl_req, tx_clone).await;
                         });
                     }
+                    TealNetlinkMessage::RimReq(_) => {
+                        eprintln!("[ERROR] RIM REQ on legacy Audit lane");
+                    }
                     TealNetlinkMessage::Info(nl_info) => {
                         // カーネルで確定した事実の通知（INFO）
                         tokio::spawn(async move {
@@ -612,6 +615,11 @@ fn prepare_resolved_audit(
         LogType::ResponseError
     } else if response.mpa_epoch_rejected {
         LogType::MpaEpochRejected
+    } else if response.authorization_rejected() {
+        // An explicit ALLOW was evaluated, but the RIM publication gate
+        // queued DENY instead. Preserve decision vs response, no new log
+        // schema and no ordinary policy-denial notification.
+        LogType::ResponseError
     } else if response.is_policy_denial_queued() {
         LogType::AccessDenied
     } else {
@@ -1223,6 +1231,24 @@ mod c4d4_ticket_info_worker_tests {
 mod c5c3_response_audit_tests {
     use super::*;
     use crate::types::{CacheQueueOutcome, QueueAdmission, ResolvedDecisionKind, ResponseQueueOutcome};
+
+    #[test]
+    fn c6a3b2b_rim_publication_rejection_is_not_allow_or_policy_deny() {
+        let (context, _) = crate::netlink::rim::test_rim_request(
+            crate::netlink::rim::RimRole::Admin).into_parts();
+        let req = Request::from_enforce_teal_req(context);
+        let policy = ResolvedAuditPolicy::capture(9, None, chrono::Utc::now());
+        let response = ResolvedResponse {
+            policy_decision: ResolvedDecisionKind::Allow, approval_ticket_id: None,
+            primary: ResponseQueueOutcome::DenyQueued, mpa_epoch_rejected: false,
+            fallback_deny: None, cache: CacheQueueOutcome::NotRequested,
+        };
+        let (_, effect, kind) = prepare_resolved_audit(&req, &response, policy);
+        assert_eq!(kind, LogType::ResponseError);
+        assert_eq!(effect, Effect::Allow);
+        assert!(response.authorization_rejected());
+        assert!(!should_notify_resolved_deny(false, &response, true));
+    }
 
     #[test]
     fn c5c3_classify_response_not_just_original_policy() {

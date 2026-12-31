@@ -4,12 +4,15 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C6a3b2a: dedicated RIM policy evaluation only.
-//! A successfully decoded RIM request is not itself authorization.
-//! RX routing, trusted sender validation, response and audit publication
-//! are intentionally deferred; this module cannot publish a kernel reply.
+//! Dedicated RIM policy evaluation and response publication.
+//! A decoded request is not authorization. Only an explicit policy or
+//! MPA outcome may enqueue RIM_APPROVE; no reusable ticket is produced.
 
-use super::{verified_request_context, CONNECT_MASK};
+use super::{verified_request_context, CONNECT_MASK, DecisionWorkOutcome, queue_stale_deny};
+use crate::types::{CacheQueueOutcome, InternalEvent, QueueAdmission, ResolvedResponse,
+    ResponseQueueOutcome};
+use tokio::sync::mpsc;
+use teal_policy_engine::util::ktime_prefix;
 use crate::bundle::policy_snapshot;
 use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
 use crate::netlink::{rim::{RimRequest, RimRequestStamp}, NlWriter};
@@ -163,7 +166,7 @@ fn with_rim_evaluation_gate<T>(
     }).ok_or(RimAdmissionReason::EpochOrTransition)?
 }
 
-/// Evaluate an owned, decoded RIM request, only after the future RX caller
+/// Evaluate an owned, decoded RIM request, only after the tracked RX caller
 /// has authenticated its source and selected the dedicated ENFORCE lane.
 /// This does not grant Kernel authorization or send any message. The
 /// eventual RIM_APPROVE publication must independently recheck the gate,
@@ -182,12 +185,13 @@ pub async fn evaluate_rim_request(
     if !is_enforce() {
         return Err(rejected(RimAdmissionReason::NotEnforce));
     }
+    // Reject stale/transitioning requests before obtaining policy context.
+    with_rim_evaluation_gate(writer, stamp.epoch(), is_enforce, || ()).map_err(rejected)?;
     let current = policy_snapshot();
     let epoch = current.epoch;
     if epoch != stamp.epoch() {
         return Err(rejected(RimAdmissionReason::EpochOrTransition));
     }
-    with_rim_evaluation_gate(writer, epoch, is_enforce, || ()).map_err(rejected)?;
 
     invalidate_hash_cache_for_request(&req);
     let ctx = verified_request_context(&mut req, &current).await;
@@ -222,6 +226,98 @@ pub async fn evaluate_rim_request(
     Ok(RimEvaluatedRequest { stamp, request: req, outcome, audit_policy })
 }
 
+/// Dedicated production dispatch. An admission rejection is not a policy
+/// decision, just as for the ordinary stale REQ path.
+pub(super) async fn process_rim_message(
+    request: RimRequest,
+    internal_tx: &mpsc::Sender<InternalEvent>,
+    writer: &NlWriter,
+) -> DecisionWorkOutcome {
+    let evaluated = match evaluate_rim_request(request, writer).await {
+        Ok(evaluated) => evaluated,
+        Err(rejected) => {
+            eprintln!("{}[WARN] RIM_ADMISSION_REJECTED stamp={:?} reason={:?}",
+                ktime_prefix(), rejected.stamp, rejected.reason);
+            return queue_stale_deny(writer, rejected.stamp.trans_id()).await;
+        }
+    };
+    finish_rim_message(evaluated, internal_tx, writer).await
+}
+
+async fn finish_rim_message(
+    evaluated: RimEvaluatedRequest,
+    internal_tx: &mpsc::Sender<InternalEvent>,
+    writer: &NlWriter,
+) -> DecisionWorkOutcome {
+    let (stamp, req, outcome, audit_policy) = evaluated.into_parts();
+    let response = respond_to_rim(writer, stamp, &outcome).await;
+    let response_failed = response.primary.failed() || response.fallback_deny.is_some();
+    let event = InternalEvent::Resolved {
+        req_line: format!("RIM_REQ stamp={stamp:?} outcome={outcome:?}"),
+        parsed_req: req,
+        response,
+        audit_policy,
+        ticket_id: None,
+    };
+    if let Err(error) = internal_tx.send(event).await {
+        eprintln!("{}[ERROR] RIM audit handoff failed: {error}", ktime_prefix());
+        return DecisionWorkOutcome::Failed;
+    }
+    if response_failed { DecisionWorkOutcome::Failed } else { DecisionWorkOutcome::Completed }
+}
+
+/// The ordinary reply function is deliberately not used: no generic
+/// APPROVE, no TICKET_ADD, no hydration. Preserve the policy decision when
+/// the publication gate replaces an explicit approval with DENY.
+async fn respond_to_rim(
+    writer: &NlWriter, stamp: RimRequestStamp, outcome: &RimPolicyOutcome,
+) -> ResolvedResponse {
+    respond_to_rim_with(writer, stamp, outcome, |stamp| writer.send_rim_approve(stamp)).await
+}
+
+async fn respond_to_rim_with<F, Fut>(
+    writer: &NlWriter, stamp: RimRequestStamp, outcome: &RimPolicyOutcome,
+    approve: F,
+) -> ResolvedResponse
+where
+    F: FnOnce(RimRequestStamp) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    let explicit = outcome.is_explicitly_authorized();
+    let result = if explicit {
+        approve(stamp).await
+    } else {
+        writer.send_deny(stamp.trans_id()).await.map(|()| false)
+    };
+    let mut mpa_epoch_rejected = false;
+    let (primary, fallback_deny) = match result {
+        Ok(approved) => {
+            if explicit && !approved {
+                mpa_epoch_rejected = matches!(outcome, RimPolicyOutcome::MpaApproved { .. });
+                eprintln!("{}[WARN] RIM_PUBLICATION_REJECTED stamp={stamp:?} outcome={outcome:?}",
+                    ktime_prefix());
+            }
+            (ResponseQueueOutcome::from_admission(!approved, true), None)
+        }
+        Err(error) => {
+            eprintln!("{}[ERROR] RIM response failed stamp={stamp:?}: {error}", ktime_prefix());
+            let fallback = match writer.send_deny(stamp.trans_id()).await {
+                Ok(()) => QueueAdmission::Queued,
+                Err(_) => QueueAdmission::Failed,
+            };
+            (ResponseQueueOutcome::from_admission(!explicit, false), Some(fallback))
+        }
+    };
+    ResolvedResponse {
+        policy_decision: outcome.resolved_decision(),
+        approval_ticket_id: outcome.approval_ticket_id().map(str::to_owned),
+        primary,
+        mpa_epoch_rejected,
+        fallback_deny,
+        cache: CacheQueueOutcome::NotRequested,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +328,123 @@ mod tests {
     use teal_policy_engine::{errors::CompileWarnings, ir::*, types::{Action, AuditLevel, RuleType}};
 
     const EPOCH: u32 = 9;
+
+    #[tokio::test]
+    async fn c6a3b2b_decision_dispatch_rejects_stale_marked_req_without_policy_audit() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest, TealNetlinkMessage};
+        let (writer, mut tx) = ticket_transition_test_writer(EPOCH + 1);
+        let (internal_tx, mut internal_rx) = mpsc::channel(1);
+        // Either a non-ENFORCE mode or the stale epoch must reject before
+        // policy evaluation. Do not mutate global mode/snapshot in tests.
+        let msg = TealNetlinkMessage::RimReq(Box::new(test_rim_request(RimRole::Admin)));
+        assert_eq!(super::super::process_decision_message(msg, &internal_tx, &writer).await,
+            DecisionWorkOutcome::Completed);
+        assert!(matches!(tx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
+        assert!(tx.try_recv().is_err());
+        assert!(internal_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn c6a3b2b_explicit_and_mpa_responses_use_only_rim_approve() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
+        for outcome in [RimPolicyOutcome::ExplicitAllow,
+            RimPolicyOutcome::MpaApproved { approval_ticket_id: "grant".into() }] {
+            let (_, stamp) = request(RimRole::Admin);
+            let (writer, mut tx) = ticket_transition_test_writer(EPOCH);
+            let response = respond_to_rim_with(&writer, stamp, &outcome,
+                |stamp| writer.send_test_rim_approve(stamp)).await;
+            assert!(matches!(tx.try_recv().unwrap(), NetlinkSendRequest::RimApprove(s) if s == stamp));
+            assert!(tx.try_recv().is_err());
+            assert_eq!(response.policy_decision, outcome.resolved_decision());
+            assert_eq!(response.approval_ticket_id.as_deref(), outcome.approval_ticket_id());
+            assert_eq!(response.primary, ResponseQueueOutcome::ApproveQueued);
+            assert_eq!(response.cache, CacheQueueOutcome::NotRequested);
+            assert!(!response.authorization_rejected());
+            assert!(response.fallback_deny.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn c6a3b2b_denied_outcomes_never_use_approve_or_ticket() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
+        for outcome in [RimPolicyOutcome::NotManaged, RimPolicyOutcome::NoRuleMatched,
+            RimPolicyOutcome::AuditOnly, RimPolicyOutcome::Denied, RimPolicyOutcome::NeedApproval] {
+            let (_, stamp) = request(RimRole::Pam);
+            let (writer, mut tx) = ticket_transition_test_writer(EPOCH);
+            let response = respond_to_rim_with(&writer, stamp, &outcome, |_| async {
+                Err(anyhow::anyhow!("non-explicit outcome entered approval path"))
+            }).await;
+            assert!(matches!(tx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
+            assert!(tx.try_recv().is_err());
+            assert!(response.is_policy_denial_queued());
+            assert_eq!(response.cache, CacheQueueOutcome::NotRequested);
+        }
+    }
+
+    #[tokio::test]
+    async fn c6a3b2b_stale_publication_preserves_policy_and_audit_handoff() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
+        for outcome in [RimPolicyOutcome::ExplicitAllow,
+            RimPolicyOutcome::MpaApproved { approval_ticket_id: "grant".into() }] {
+            let (req, stamp) = request(RimRole::Notify);
+            let policy_decision = outcome.resolved_decision();
+            let approval_ticket_id = outcome.approval_ticket_id().map(str::to_owned);
+            let (writer, mut tx) = ticket_transition_test_writer(EPOCH + 1);
+            let (internal_tx, mut internal_rx) = mpsc::channel(1);
+            let evaluated = RimEvaluatedRequest { stamp, request: req, outcome,
+                audit_policy: ResolvedAuditPolicy::capture(EPOCH, None, chrono::Utc::now()) };
+            assert_eq!(finish_rim_message(evaluated, &internal_tx, &writer).await,
+                DecisionWorkOutcome::Completed);
+            assert!(matches!(tx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
+            assert!(tx.try_recv().is_err());
+            let InternalEvent::Resolved { parsed_req, response, ticket_id, .. } =
+                internal_rx.try_recv().unwrap() else { panic!("expected Resolved") };
+            assert_eq!(parsed_req.id, 101);
+            assert_eq!(response.policy_decision, policy_decision);
+            assert_eq!(response.approval_ticket_id, approval_ticket_id);
+            assert!(response.authorization_rejected());
+            assert_eq!(response.mpa_epoch_rejected, policy_decision == ResolvedDecisionKind::Approved);
+            assert!(!response.is_policy_denial_queued());
+            assert!(ticket_id.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn c6a3b2b_closed_tx_records_failure_without_fabricated_allow() {
+        use crate::netlink::ticket_transition_test_writer;
+        let (req, stamp) = request(RimRole::Admin);
+        let (writer, tx) = ticket_transition_test_writer(EPOCH);
+        drop(tx);
+        let (internal_tx, mut internal_rx) = mpsc::channel(1);
+        let evaluated = RimEvaluatedRequest { stamp, request: req,
+            outcome: RimPolicyOutcome::ExplicitAllow,
+            audit_policy: ResolvedAuditPolicy::capture(EPOCH, None, chrono::Utc::now()) };
+        assert_eq!(finish_rim_message(evaluated, &internal_tx, &writer).await,
+            DecisionWorkOutcome::Failed);
+        let InternalEvent::Resolved { response, ticket_id, .. } = internal_rx.try_recv().unwrap()
+            else { panic!("expected Resolved") };
+        assert_eq!(response.primary, ResponseQueueOutcome::ApproveFailed);
+        assert_eq!(response.fallback_deny, Some(QueueAdmission::Failed));
+        assert_eq!(response.policy_decision, ResolvedDecisionKind::Allow);
+        assert!(!response.is_policy_denial_queued());
+        assert!(ticket_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn c6a3b2b_closed_audit_handoff_fails_decision_work() {
+        use crate::netlink::{ticket_transition_test_writer, NetlinkSendRequest};
+        let (req, stamp) = request(RimRole::Admin);
+        let (writer, mut tx) = ticket_transition_test_writer(EPOCH);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        drop(internal_rx);
+        let evaluated = RimEvaluatedRequest { stamp, request: req,
+            outcome: RimPolicyOutcome::Denied,
+            audit_policy: ResolvedAuditPolicy::capture(EPOCH, None, chrono::Utc::now()) };
+        assert_eq!(finish_rim_message(evaluated, &internal_tx, &writer).await,
+            DecisionWorkOutcome::Failed);
+        assert!(matches!(tx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
+        assert!(tx.try_recv().is_err());
+    }
 
     fn request(role: RimRole) -> (Request, RimRequestStamp) {
         let (req, stamp) = test_rim_request(role).into_parts();

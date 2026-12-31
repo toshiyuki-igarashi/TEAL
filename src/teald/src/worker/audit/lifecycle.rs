@@ -206,8 +206,8 @@ impl AuditWorkerLifecycle {
                                 handle_audit_req(*req, writer).await
                             }
                         }
-                        TealNetlinkMessage::Info(_) => {
-                            eprintln!("[ERROR] INFO on Audit REQ lane");
+                        TealNetlinkMessage::Info(_) | TealNetlinkMessage::RimReq(_) => {
+                            eprintln!("[ERROR] unexpected message on Audit REQ lane");
                             AuditOutcome::UnexpectedMessage
                         }
                     }
@@ -224,7 +224,7 @@ impl AuditWorkerLifecycle {
                             AuditOutcome::EvidenceQueued
                         }
                     }
-                    TealNetlinkMessage::Req(_) => {
+                    TealNetlinkMessage::Req(_) | TealNetlinkMessage::RimReq(_) => {
                         eprintln!("[ERROR] REQ on Audit INFO lane");
                         AuditOutcome::UnexpectedMessage
                     }
@@ -411,6 +411,28 @@ mod tests {
         let final_report = timeout(TIMEOUT, task).await.unwrap().unwrap();
         assert!(final_report.all_drained());
         assert_eq!(monitor.snapshot(), final_report);
+    }
+
+    #[tokio::test]
+    async fn c6a3b2b_rim_on_wrong_audit_lanes_is_failed_without_tx() {
+        use crate::netlink::rim::{test_rim_request, RimRole};
+        let lifecycle = AuditWorkerLifecycle::new();
+        let (writer, mut tx_output) = ticket_transition_test_writer(9);
+        let (req_tx, req_rx) = mpsc::channel(1);
+        let (info_tx, info_rx) = mpsc::channel(1);
+        let (internal_tx, internal_rx) = mpsc::channel(1);
+        req_tx.send(TealNetlinkMessage::RimReq(Box::new(test_rim_request(RimRole::Admin))))
+            .await.unwrap();
+        info_tx.send(TealNetlinkMessage::RimReq(Box::new(test_rim_request(RimRole::Pam))))
+            .await.unwrap();
+        drop((req_tx, info_tx, internal_tx));
+        let report = timeout(TIMEOUT, lifecycle.run(req_rx, info_rx, internal_rx, writer))
+            .await.unwrap();
+        assert!(report.all_drained());
+        assert_eq!(report.requests.work.failed, 1);
+        assert_eq!(report.info.work.failed, 1);
+        assert_eq!(report.info_counts.unexpected_message, 1);
+        assert!(timeout(TIMEOUT, tx_output.recv()).await.unwrap().is_none());
     }
 
     #[tokio::test]

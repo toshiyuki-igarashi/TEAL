@@ -81,7 +81,7 @@ impl InfoAuditTracker {
             TealNetlinkMessage::Info(TealInfo::TicketConsumed(_)) => Class::Consumed,
             TealNetlinkMessage::Info(TealInfo::TicketExpired(_)) => Class::Expired,
             TealNetlinkMessage::Info(TealInfo::EpochMismatch(_)) => Class::EpochMismatch,
-            TealNetlinkMessage::Req(_) => {
+            TealNetlinkMessage::Req(_) | TealNetlinkMessage::RimReq(_) => {
                 let mut p = self.0.lock().unwrap();
                 if !increment(&mut p.unexpected_message) {
                     p.counter_exhausted = true;
