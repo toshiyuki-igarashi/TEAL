@@ -319,7 +319,8 @@ fn reject_unsent(request: NetlinkSendRequest) {
         NetlinkSendRequest::TicketAdd(ticket) => {
             super::retire_unsent_ticket(&ticket);
         }
-        NetlinkSendRequest::Approve(..) | NetlinkSendRequest::Deny(..) => {}
+        NetlinkSendRequest::Approve(..) | NetlinkSendRequest::RimApprove(..)
+        | NetlinkSendRequest::Deny(..) => {}
         NetlinkSendRequest::SyncEpoch(_, ack)
         | NetlinkSendRequest::ModeSwitch(_, ack)
         | NetlinkSendRequest::CommitGuard { ack, .. }

@@ -33,6 +33,7 @@ use teal_policy_engine::util::ktime_prefix;
 
 pub mod info_status;
 pub mod info_health;
+pub mod rim;
 pub mod rx;
 pub mod tx;
 pub mod session;
@@ -206,6 +207,7 @@ pub enum TealCmd {
     GuardStatus = 14,
     DaemonReady = 15,
     InfoStatus = 16,
+    RimApprove = 17,
 }
 impl Cmd for TealCmd {}
 
@@ -304,6 +306,8 @@ pub enum TealAttr {
     InfoMismatchSkbAllocFailed = 86,
     InfoMismatchEncodeFailed = 87,
     InfoMismatchUnicastFailed = 88,
+    RimRole = 89,
+    RimGeneration = 90,
 }
 impl NlAttrType for TealAttr {}
 
@@ -622,6 +626,7 @@ pub struct EpochMismatchEvent {
 pub enum NetlinkSendRequest {
     // Transaction ID and the immutable Epoch of the policy decision.
     Approve(u64, u32),
+    RimApprove(rim::RimRequestStamp),
     Deny(u64),
     TicketAdd(TicketPayload),
     ModeSwitch(ModeSwitchRequest, oneshot::Sender<Result<()>>),
@@ -743,6 +748,23 @@ impl NlWriter {
             .send(NetlinkSendRequest::Approve(trans_id, decision_epoch))
             .await
             .map_err(|_| anyhow::anyhow!("Failed to queue APPROVE"))
+    }
+
+    /// Queue an explicit RIM response only after a dedicated policy/MPA
+    /// caller has authorized the decoded request. No production caller
+    /// is connected until C6a3b2. Ok(true) is queue publication, not ACK
+    /// or proof of kernel authorization.
+    pub async fn send_rim_approve(&self, stamp: rim::RimRequestStamp) -> Result<bool> {
+        let mut permit = Some(self.tx.reserve().await
+            .map_err(|_| anyhow::anyhow!("Failed to queue RIM_APPROVE"))?);
+        if let Some(result) = self.with_current_ticket_epoch(stamp.epoch(), || {
+            permit.take().expect("reserved permit").send(NetlinkSendRequest::RimApprove(stamp))
+        }) {
+            result?;
+            return Ok(true);
+        }
+        permit.take().expect("reserved permit").send(NetlinkSendRequest::Deny(stamp.trans_id()))?;
+        Ok(false)
     }
 
     pub async fn send_deny(&self, trans_id: u64) -> Result<()> {
@@ -1646,6 +1668,17 @@ mod tracked_rx_transport_tests {
 // ==========================================
 
 fn parse_req_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
+    if rim::has_rim_attributes(genl_msg) {
+        // READY v8 still active: never let a marked request enter ordinary
+        // policy/MPA/Ticket processing, even when it decodes successfully.
+        // The kernel's marked-request timeout is fail-closed.
+        let _ = rim::decode_marked_request(genl_msg)?;
+        anyhow::bail!("RIM REQ received before dedicated authorization activation");
+    }
+    parse_req_context(genl_msg)
+}
+
+fn parse_req_context(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
     let mut req = TealReq::default();
 
     for attr in genl_msg.get_attr_handle().iter() {
@@ -2217,6 +2250,7 @@ fn dispatch_netlink_request(
             };
             let packet = match &other {
                 NetlinkSendRequest::Approve(id, epoch) => build_approve(family_id, *id, *epoch),
+                NetlinkSendRequest::RimApprove(stamp) => rim::build_approve(family_id, *stamp),
                 NetlinkSendRequest::Deny(id) => build_deny(family_id, *id),
                 NetlinkSendRequest::TicketAdd(ticket) => {
                     prepare_ticket_for_dispatch(
