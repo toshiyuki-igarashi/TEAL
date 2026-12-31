@@ -97,6 +97,7 @@ enum teal_nl_commands {
     TEAL_CMD_GUARD_STATUS = 14,
     TEAL_CMD_DAEMON_READY = 15, /* Epoch/Guard-bound recovery completion */
     TEAL_CMD_INFO_STATUS = 16, /* optional read-only INFO statistics */
+    TEAL_CMD_RIM_APPROVE = 17, /* explicit management CONNECT approval */
     __TEAL_CMD_MAX,
 };
 #define TEAL_CMD_MAX (__TEAL_CMD_MAX - 1)
@@ -268,6 +269,8 @@ enum teal_nl_attrs {
     TEAL_ATTR_INFO_MISMATCH_SKB_ALLOC_FAILED = 86, /* u64 */
     TEAL_ATTR_INFO_MISMATCH_ENCODE_FAILED = 87, /* u64 */
     TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED = 88, /* u64 */
+    TEAL_ATTR_RIM_ROLE = 89, /* u8: ADMIN=1, PAM=2, NOTIFY=3 */
+    TEAL_ATTR_RIM_GENERATION = 90, /* u64: request-bound daemon generation */
     __TEAL_ATTR_MAX,
 };
 #define TEAL_ATTR_MAX (__TEAL_ATTR_MAX - 1)
@@ -353,7 +356,26 @@ static const struct nla_policy teal_nl_policy[TEAL_ATTR_MAX + 1] = {
     [TEAL_ATTR_INFO_MISMATCH_SKB_ALLOC_FAILED] = { .type = NLA_U64 },
     [TEAL_ATTR_INFO_MISMATCH_ENCODE_FAILED] = { .type = NLA_U64 },
     [TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED] = { .type = NLA_U64 },
+    [TEAL_ATTR_RIM_ROLE] = { .type = NLA_U8 },
+    [TEAL_ATTR_RIM_GENERATION] = { .type = NLA_U64 },
 };
+
+/* C6a3a: classify the fixed management endpoint names. A role describes
+ * a name, not permission, process authenticity or an authorized connection.
+ */
+enum teal_rim_role {
+    TEAL_RIM_UNKNOWN = -1,
+    TEAL_RIM_NONE = 0,
+    TEAL_RIM_ADMIN = 1,
+    TEAL_RIM_PAM = 2,
+    TEAL_RIM_NOTIFY = 3,
+};
+
+static inline bool teal_rim_is_management(enum teal_rim_role role)
+{
+    return role == TEAL_RIM_ADMIN || role == TEAL_RIM_PAM ||
+           role == TEAL_RIM_NOTIFY;
+}
 
 struct teal_request {
     u64 id;
@@ -395,12 +417,17 @@ struct teal_request {
     /* Immutable READY epoch for userspace evaluation, never the send-time epoch. */
     u32 request_epoch;
     bool transition_rejected;
+    /* NONE for every existing request. Set only by the future scoped
+     * CONNECT caller, not inferred from user-supplied path text. */
+    enum teal_rim_role rim_role;
+    u64 rim_generation;
     struct list_head list;
 };
 
 /* --- フェーズ2で実装するコールバック関数のプロトタイプ宣言 --- */
 static int teal_nl_recv_register(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_approve(struct sk_buff *skb, struct genl_info *info);
+static int teal_nl_recv_rim_approve(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_deny(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_ticket_add(struct sk_buff *skb, struct genl_info *info);
 static int teal_nl_recv_mode_switch(struct sk_buff *skb, struct genl_info *info);
@@ -497,6 +524,12 @@ static const struct genl_ops teal_nl_ops[] = {
         .cmd = TEAL_CMD_INFO_STATUS,
         .doit = teal_nl_recv_info_status,
         .policy = teal_nl_policy,
+    },
+    {
+        .cmd = TEAL_CMD_RIM_APPROVE,
+        .doit = teal_nl_recv_rim_approve,
+        .policy = teal_nl_policy,
+        .maxattr = TEAL_ATTR_RIM_GENERATION,
     },
 };
 
@@ -1029,6 +1062,12 @@ int teal_wait_for_approval(const char *action,
             kfree(req);
             return -EACCES;
         }
+        /* A future scoped request may never turn transport failure
+         * into a generic Guard fallback approval. */
+        if (req->rim_role != TEAL_RIM_NONE) {
+            kfree(req);
+            return -EACCES;
+        }
         /* AUDIT is non-blocking once admitted. ENFORCE failures use the
          * last complete Guard subject to the final transition check. */
         decision_rc = (req->flags & TEAL_REQ_F_AUDIT) ? 0 :
@@ -1318,6 +1357,8 @@ static struct teal_request *teal_req_build(const char *action,
 
 #define TEAL_DECISION_TIMEOUT_HZ    msecs_to_jiffies(3000)  // 3000ms = 3秒
 #define TEAL_DECISION_APPROVE       1                       // 0 (ALLOW)
+/* Never interpreted as a generic ALLOW by teal_decision_to_rc(). */
+#define TEAL_DECISION_RIM_APPROVE   3
 
 static int teal_req_wait_and_detach(struct teal_request *req)
 {
@@ -1343,6 +1384,8 @@ static int teal_req_wait_and_detach(struct teal_request *req)
     if (decision)
         return decision;
     if (remaining == 0) {
+        if (req->rim_role != TEAL_RIM_NONE)
+            return -EACCES;
         rc = teal_guard_failure_decision(req, "TIMEOUT", 0);
         return rc == 0 ? TEAL_DECISION_APPROVE : rc;
     }
@@ -1397,6 +1440,22 @@ static int teal_req_enqueue(struct teal_request *req)
     rc = teal_req_admission_status((u32)atomic_read(&teal_runtime_mode),
                                   atomic_read(&teal_daemon_ready),
                                   req->transition_rejected, &req->flags);
+    if (!rc && req->rim_role != TEAL_RIM_NONE) {
+        const struct teal_daemon_owner *owner =
+            rcu_dereference_protected(teal_current_daemon_owner,
+                             lockdep_is_held(&teal_daemon_state_lock));
+
+        /* A marked request can only enter the synchronous ENFORCE lane.
+         * No caller marks requests until scoped RIM integration. */
+        if (!teal_rim_is_management(req->rim_role) ||
+            strcmp(req->action, "CONNECT") ||
+            (req->flags & (TEAL_REQ_F_AUDIT | TEAL_REQ_F_TRUNC)) ||
+            !req->id || !req->request_epoch || !owner ||
+            !owner->generation)
+            rc = -EACCES;
+        else
+            req->rim_generation = owner->generation;
+    }
     if (rc) {
         spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
         return rc;
@@ -1581,7 +1640,10 @@ static int handle_approve_deny(const struct genl_info *info, u64 id,
             continue;
 
         rc = 0;
-        if (approve) {
+        if (approve && req->rim_role != TEAL_RIM_NONE) {
+            /* Legacy APPROVE cannot produce an explicit RIM decision. */
+            rc = -EACCES;
+        } else if (approve) {
             kernel_epoch = (u32)atomic_read(&teal_current_epoch);
             rc = teal_approve_epoch_status(decision_epoch, kernel_epoch,
                                           atomic_read(&teal_daemon_ready));
@@ -2207,17 +2269,6 @@ static bool teal_is_abstract_unix_connect(const struct sockaddr *address,
     return sun->sun_path[0] == '\0';
 }
 
-/* C6a3a: classify the fixed management endpoint names. A role describes
- * a name, not permission, process authenticity or an authorized connection.
- */
-enum teal_rim_role {
-    TEAL_RIM_UNKNOWN = -1,
-    TEAL_RIM_NONE = 0,
-    TEAL_RIM_ADMIN,
-    TEAL_RIM_PAM,
-    TEAL_RIM_NOTIFY,
-};
-
 /* Listener names and connect addresses have different length contracts.
  * unix_mkname_bsd may append a NUL to a full-length pathname. In that case
  * the listener's stored length includes one byte beyond sockaddr_un.
@@ -2255,12 +2306,6 @@ teal_rim_classify_address(const struct sockaddr *address, int addrlen,
         !memcmp(sun->sun_path, "/run/teal/teal-notify.sock", len))
         return TEAL_RIM_NOTIFY;
     return TEAL_RIM_NONE;
-}
-
-static inline bool teal_rim_is_management(enum teal_rim_role role)
-{
-    return role == TEAL_RIM_ADMIN || role == TEAL_RIM_PAM ||
-           role == TEAL_RIM_NOTIFY;
 }
 
 /* Preserve the existing early-hook name recognition exactly. This is not
@@ -2520,6 +2565,28 @@ static inline struct teal_rim_runtime teal_rim_runtime_locked(void)
                     runtime.epoch == teal_last_epoch;
     runtime.transitioning = teal_mode_transition_pending;
     return runtime;
+}
+
+/* Pure wire-commit validation; caller must authenticate the sender and
+ * hold daemon_state_lock and ctl_lock across the check and decision write.
+ * Request identity is additionally selected by the pending-list ID.
+ */
+static int teal_rim_reply_status(const struct teal_request *req,
+                                 u8 role, u32 epoch, u64 generation,
+                                 const struct teal_rim_runtime *runtime)
+{
+    if (!teal_rim_is_management(req->rim_role) ||
+        req->rim_role != role || !req->id || !epoch || !generation ||
+        strcmp(req->action, "CONNECT") ||
+        (req->flags & (TEAL_REQ_F_AUDIT | TEAL_REQ_F_TRUNC)))
+        return -EINVAL;
+    if (epoch != req->request_epoch || epoch != req->admission_epoch ||
+        generation != req->rim_generation ||
+        epoch != runtime->epoch || generation != runtime->generation)
+        return -ESTALE;
+    if (!runtime->enforce || !runtime->ready || runtime->transitioning)
+        return -EAGAIN;
+    return 0;
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -3190,7 +3257,68 @@ static void teal_c6a3a2_proof_kunit(struct kunit *test)
         base.task, base.client, base.cred, target, &ready));
 }
 
+static void teal_c6a3b1_rim_reply_kunit(struct kunit *test)
+{
+    struct teal_request *req;
+    const struct teal_rim_runtime ready = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+    };
+    struct teal_rim_runtime runtime;
+
+    req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, req);
+    req->id = 101;
+    req->rim_role = TEAL_RIM_ADMIN;
+    req->request_epoch = req->admission_epoch = 9;
+    req->rim_generation = 7;
+    strscpy(req->action, "CONNECT", sizeof(req->action));
+
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), 0);
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 2, 9, 7, &ready), -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 0, 7, &ready), -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 0, &ready), -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 8, 7, &ready), -ESTALE);
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 8, &ready), -ESTALE);
+
+    runtime = ready;
+    runtime.epoch++;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &runtime), -ESTALE);
+    runtime = ready;
+    runtime.generation++;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &runtime), -ESTALE);
+    runtime = ready;
+    runtime.ready = false;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &runtime), -EAGAIN);
+    runtime = ready;
+    runtime.enforce = false;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &runtime), -EAGAIN);
+    runtime = ready;
+    runtime.transitioning = true;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &runtime), -EAGAIN);
+
+    req->admission_epoch--;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), -ESTALE);
+    req->admission_epoch = 9;
+    req->flags = TEAL_REQ_F_AUDIT;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), -EINVAL);
+    req->flags = TEAL_REQ_F_TRUNC;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), -EINVAL);
+    req->flags = 0;
+    req->rim_role = TEAL_RIM_NONE;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), -EINVAL);
+    req->rim_role = TEAL_RIM_ADMIN;
+    strscpy(req->action, "READ", sizeof(req->action));
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), -EINVAL);
+    strscpy(req->action, "CONNECT", sizeof(req->action));
+    req->id = 0;
+    KUNIT_EXPECT_EQ(test, teal_rim_reply_status(req, 1, 9, 7, &ready), -EINVAL);
+
+    KUNIT_EXPECT_EQ(test, teal_decision_to_rc(TEAL_DECISION_APPROVE), 0);
+    KUNIT_EXPECT_EQ(test, teal_decision_to_rc(TEAL_DECISION_RIM_APPROVE), -EIO);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3b1_rim_reply_kunit),
     KUNIT_CASE(teal_c6a3a2_proof_kunit),
     KUNIT_CASE(teal_c6a3a_role_kunit),
     KUNIT_CASE(teal_c6a3a_peer_kunit),
@@ -4074,6 +4202,65 @@ static int teal_nl_recv_approve(struct sk_buff *skb, struct genl_info *info)
     return handle_approve_deny(info, trans_id, true, decision_epoch);
 }
 
+/* Dedicated RIM reply, distinct from ordinary APPROVE. A valid sender
+ * can commit only the matching pending management CONNECT request.
+ */
+static int teal_nl_recv_rim_approve(struct sk_buff *skb, struct genl_info *info)
+{
+    struct teal_request *req;
+    struct teal_rim_runtime runtime;
+    unsigned long flags;
+    u64 id, generation;
+    u32 epoch;
+    u8 role;
+    bool committed = false;
+    int rc;
+
+    if (!info || !info->attrs[TEAL_ATTR_TRANS_ID] ||
+        nla_len(info->attrs[TEAL_ATTR_TRANS_ID]) != sizeof(u64) ||
+        !info->attrs[TEAL_ATTR_EPOCH] ||
+        nla_len(info->attrs[TEAL_ATTR_EPOCH]) != sizeof(u32) ||
+        !info->attrs[TEAL_ATTR_RIM_ROLE] ||
+        nla_len(info->attrs[TEAL_ATTR_RIM_ROLE]) != sizeof(u8) ||
+        !info->attrs[TEAL_ATTR_RIM_GENERATION] ||
+        nla_len(info->attrs[TEAL_ATTR_RIM_GENERATION]) != sizeof(u64))
+        return -EINVAL;
+
+    id = nla_get_u64(info->attrs[TEAL_ATTR_TRANS_ID]);
+    epoch = nla_get_u32(info->attrs[TEAL_ATTR_EPOCH]);
+    role = nla_get_u8(info->attrs[TEAL_ATTR_RIM_ROLE]);
+    generation = nla_get_u64(info->attrs[TEAL_ATTR_RIM_GENERATION]);
+    if (!id)
+        return -EINVAL;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    rc = teal_nl_check_authorized_locked(info);
+    if (rc)
+        goto out_state;
+    runtime = teal_rim_runtime_locked();
+
+    rc = -ENOENT;
+    spin_lock(&teal_ctl_lock);
+    list_for_each_entry(req, &teal_ctl_list, list) {
+        if (req->id != id || req->decision != 0)
+            continue;
+        if (req->rim_role == TEAL_RIM_NONE) {
+            rc = -EINVAL;
+            break; /* do not change an ordinary request */
+        }
+        rc = teal_rim_reply_status(req, role, epoch, generation, &runtime);
+        WRITE_ONCE(req->decision, rc ? -EACCES : TEAL_DECISION_RIM_APPROVE);
+        committed = true;
+        break;
+    }
+    spin_unlock(&teal_ctl_lock);
+out_state:
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    if (committed)
+        wake_up_interruptible(&teal_ctl_wait_queue);
+    return rc;
+}
+
 /*
  * コマンド: TEAL_CMD_DENY
  */
@@ -4560,38 +4747,48 @@ static int teal_genl_send_req(struct teal_request *req)
         return -EMSGSIZE;
     }
 
+    if (req->rim_role != TEAL_RIM_NONE &&
+        (nla_put_u8(skb, TEAL_ATTR_RIM_ROLE, req->rim_role) ||
+         nla_put_u64_64bit(skb, TEAL_ATTR_RIM_GENERATION,
+                           req->rim_generation, TEAL_ATTR_UNSPEC))) {
+        genlmsg_cancel(skb, hdr);
+        nlmsg_free(skb);
+        return -EMSGSIZE;
+    }
+
+    rc = 0;
     /* TLVデータのパッキング (文字列のエスケープ不要！) */
-    nla_put_u32(skb, TEAL_ATTR_PID, req->pid);
-    nla_put_u32(skb, TEAL_ATTR_PPID, req->ppid);
-    nla_put_u32(skb, TEAL_ATTR_SESSIONID, req->sessionid);
-    nla_put_u32(skb, TEAL_ATTR_AUDIT_SESSIONID, req->audit_sessionid);
-    nla_put_u32(skb, TEAL_ATTR_LOGINUID, req->loginuid);
-    nla_put_u32(skb, TEAL_ATTR_UID, req->uid);
-    nla_put_u32(skb, TEAL_ATTR_GID, req->gid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_PID, req->pid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_PPID, req->ppid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_SESSIONID, req->sessionid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_AUDIT_SESSIONID, req->audit_sessionid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_LOGINUID, req->loginuid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_UID, req->uid);
+    rc |= nla_put_u32(skb, TEAL_ATTR_GID, req->gid);
     
-    nla_put_u32(skb, TEAL_ATTR_PROG_DEV, req->prog_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_PROG_INO, req->prog_ino, TEAL_ATTR_UNSPEC);
-    nla_put_string(skb, TEAL_ATTR_PROGRAM, req->program[0] ? req->program : "-");
+    rc |= nla_put_u32(skb, TEAL_ATTR_PROG_DEV, req->prog_dev);
+    rc |= nla_put_u64_64bit(skb, TEAL_ATTR_PROG_INO, req->prog_ino, TEAL_ATTR_UNSPEC);
+    rc |= nla_put_string(skb, TEAL_ATTR_PROGRAM, req->program[0] ? req->program : "-");
     
-    nla_put_u32(skb, TEAL_ATTR_TARGET_DEV, req->target_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_TARGET_INO, req->target_ino, TEAL_ATTR_UNSPEC);
-    nla_put_string(skb, TEAL_ATTR_TARGET, req->target[0] ? req->target : "-");
+    rc |= nla_put_u32(skb, TEAL_ATTR_TARGET_DEV, req->target_dev);
+    rc |= nla_put_u64_64bit(skb, TEAL_ATTR_TARGET_INO, req->target_ino, TEAL_ATTR_UNSPEC);
+    rc |= nla_put_string(skb, TEAL_ATTR_TARGET, req->target[0] ? req->target : "-");
 
     // RENAME用の移動先コンテキストをパッキング
-    nla_put_u32(skb, TEAL_ATTR_NEW_TARGET_DEV, req->new_target_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, req->new_target_ino, TEAL_ATTR_UNSPEC);
-    nla_put_string(skb, TEAL_ATTR_NEW_TARGET, req->new_target[0] ? req->new_target : "-");
+    rc |= nla_put_u32(skb, TEAL_ATTR_NEW_TARGET_DEV, req->new_target_dev);
+    rc |= nla_put_u64_64bit(skb, TEAL_ATTR_NEW_TARGET_INO, req->new_target_ino, TEAL_ATTR_UNSPEC);
+    rc |= nla_put_string(skb, TEAL_ATTR_NEW_TARGET, req->new_target[0] ? req->new_target : "-");
 
-    nla_put_u32(skb, TEAL_ATTR_SCRIPT_DEV, req->script_dev);
-    nla_put_u64_64bit(skb, TEAL_ATTR_SCRIPT_INO, req->script_ino, TEAL_ATTR_UNSPEC);
-    nla_put_string(skb, TEAL_ATTR_SCRIPT, req->script[0] ? req->script : "-");
+    rc |= nla_put_u32(skb, TEAL_ATTR_SCRIPT_DEV, req->script_dev);
+    rc |= nla_put_u64_64bit(skb, TEAL_ATTR_SCRIPT_INO, req->script_ino, TEAL_ATTR_UNSPEC);
+    rc |= nla_put_string(skb, TEAL_ATTR_SCRIPT, req->script[0] ? req->script : "-");
     
-    nla_put_string(skb, TEAL_ATTR_APPLET, req->applet[0] ? req->applet : "-");
-    nla_put_string(skb, TEAL_ATTR_ACTION, req->action[0] ? req->action : "-");
+    rc |= nla_put_string(skb, TEAL_ATTR_APPLET, req->applet[0] ? req->applet : "-");
+    rc |= nla_put_string(skb, TEAL_ATTR_ACTION, req->action[0] ? req->action : "-");
     
     /* Alpha版のダミー送信 */
-    nla_put_string(skb, TEAL_ATTR_LSM_LABEL, "-");
-    nla_put_string(skb, TEAL_ATTR_ARGS_HEAD, req->args_head[0] ? req->args_head : "");
+    rc |= nla_put_string(skb, TEAL_ATTR_LSM_LABEL, "-");
+    rc |= nla_put_string(skb, TEAL_ATTR_ARGS_HEAD, req->args_head[0] ? req->args_head : "");
     
 
     // ========================================================================
@@ -4603,15 +4800,21 @@ static int teal_genl_send_req(struct teal_request *req)
         const char *t_name = tty_name(tty);
 
         // 文字列としてNetlinkパケットに詰め込む (安全のためNULLチェックを入れる)
-        nla_put_string(skb, TEAL_ATTR_SESSION_TTY, t_name ? t_name : "");
+        rc |= nla_put_string(skb, TEAL_ATTR_SESSION_TTY, t_name ? t_name : "");
 
         // ★超重要: get_current_tty() で取得した参照カウントを必ず減らす！
         tty_kref_put(tty); 
     } else {
         // TTYを持たないバックグラウンドプロセス (cron, デーモン等) の場合は空文字列を送る
-        nla_put_string(skb, TEAL_ATTR_SESSION_TTY, "");
+        rc |= nla_put_string(skb, TEAL_ATTR_SESSION_TTY, "");
     }
     // ========================================================================
+
+    if (rc && req->rim_role != TEAL_RIM_NONE) {
+        genlmsg_cancel(skb, hdr);
+        nlmsg_free(skb);
+        return -EMSGSIZE;
+    }
 
     genlmsg_end(skb, hdr);
 
