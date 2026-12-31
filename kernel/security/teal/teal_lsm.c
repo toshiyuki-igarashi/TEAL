@@ -419,8 +419,8 @@ struct teal_request {
     /* Immutable READY epoch for userspace evaluation, never the send-time epoch. */
     u32 request_epoch;
     bool transition_rejected;
-    /* NONE for every existing request. Set only by the future scoped
-     * CONNECT caller, not inferred from user-supplied path text. */
+    /* NONE for ordinary requests. Set only by the scoped CONNECT
+     * caller, not inferred from user-supplied path text. */
     enum teal_rim_role rim_role;
     u64 rim_generation;
     struct list_head list;
@@ -1426,7 +1426,13 @@ static u32 teal_req_ready_epoch(u32 last_epoch, u32 current_epoch,
     return current_epoch;
 }
 
-static int teal_req_enqueue(struct teal_request *req)
+static int teal_rim_admit_locked(struct teal_request *req,
+                                 struct teal_rim_connect_scope *scope,
+                                 struct sock *client);
+
+static int teal_req_enqueue_scoped(struct teal_request *req,
+                                   struct teal_rim_connect_scope *scope,
+                                   struct sock *client)
 {
     unsigned long flags;
     int rc;
@@ -1445,22 +1451,11 @@ static int teal_req_enqueue(struct teal_request *req)
     rc = teal_req_admission_status((u32)atomic_read(&teal_runtime_mode),
                                   atomic_read(&teal_daemon_ready),
                                   req->transition_rejected, &req->flags);
-    if (!rc && req->rim_role != TEAL_RIM_NONE) {
-        const struct teal_daemon_owner *owner =
-            rcu_dereference_protected(teal_current_daemon_owner,
-                             lockdep_is_held(&teal_daemon_state_lock));
-
-        /* A marked request can only enter the synchronous ENFORCE lane.
-         * No caller marks requests until scoped RIM integration. */
-        if (!teal_rim_is_management(req->rim_role) ||
-            strcmp(req->action, "CONNECT") ||
-            (req->flags & (TEAL_REQ_F_AUDIT | TEAL_REQ_F_TRUNC)) ||
-            !req->id || !req->request_epoch || !owner ||
-            !owner->generation)
-            rc = -EACCES;
-        else
-            req->rim_generation = owner->generation;
-    }
+    /* Bind the invocation proof before publishing the pending request.
+     * A marked request without its own scope cannot enter either lane.
+     */
+    if (!rc && (scope || client || req->rim_role != TEAL_RIM_NONE))
+        rc = teal_rim_admit_locked(req, scope, client);
     if (rc) {
         spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
         return rc;
@@ -1488,6 +1483,11 @@ static int teal_req_enqueue(struct teal_request *req)
         spin_unlock(&teal_ctl_lock);
     }
     return rc;
+}
+
+static int teal_req_enqueue(struct teal_request *req)
+{
+    return teal_req_enqueue_scoped(req, NULL, NULL);
 }
 
 static inline int teal_decision_to_rc(int decision)
@@ -2505,7 +2505,7 @@ teal_rim_proof_identify(struct teal_rim_proof *proof, const void *scope,
     return 0;
 }
 
-/* Future request-admission stage: bind once to the actual assigned
+/* Request-admission stage: bind once to the actual assigned
  * request stamp under daemon_state_lock. Never synthesize a request ID
  * during pathname lookup. A failed or duplicate bind spends the proof.
  * PREPARED still conveys no permission.
@@ -2602,7 +2602,7 @@ void teal_rim_scope_end(struct teal_rim_connect_scope *scope)
 }
 EXPORT_SYMBOL_GPL(teal_rim_scope_end);
 
-/* The explicit_allow argument MUST originate from the future dedicated
+/* The explicit_allow argument MUST originate from the dedicated
  * response validation, never from rc == 0 or an ordinary APPROVE.
  * Failed or duplicate arming permanently spends this invocation's proof.
  * The runtime snapshot and state transition must share the daemon lock.
@@ -2786,6 +2786,215 @@ static int teal_rim_reply_status(const struct teal_request *req,
     if (!runtime->enforce || !runtime->ready || runtime->transitioning)
         return -EAGAIN;
     return 0;
+}
+
+/* Scope ownership stays with the calling AF_UNIX invocation. Neither
+ * the pending list nor the Netlink callback retains a proof pointer.
+ */
+static void teal_rim_scope_spend(struct teal_rim_connect_scope *scope)
+{
+    if (scope && scope->proof &&
+        scope->proof->state != TEAL_RIM_PROOF_EMPTY)
+        scope->proof->state = TEAL_RIM_PROOF_SPENT;
+}
+
+static bool teal_rim_scope_context_matches(
+    const struct teal_rim_connect_scope *scope, const struct sock *client,
+    const struct task_struct *task, const struct cred *cred)
+{
+    const struct teal_rim_proof *proof;
+
+    if (!scope || !scope->begun || scope->closed || scope->capture_status ||
+        !client || !task || !cred || !teal_rim_role_path(scope->requested_role))
+        return false;
+    proof = scope->proof;
+    return proof && proof->scope == scope && proof->task == task &&
+           proof->client == client && proof->cred == cred &&
+           proof->role == scope->requested_role && proof->inode &&
+           proof->inode->i_sb && S_ISSOCK(proof->inode->i_mode);
+}
+
+static bool teal_rim_request_matches_scope(
+    const struct teal_request *req, const struct teal_rim_connect_scope *scope,
+    const struct sock *client, const struct task_struct *task,
+    const struct cred *cred)
+{
+    if (!teal_rim_scope_context_matches(scope, client, task, cred))
+        return false;
+    return req->rim_role == scope->requested_role &&
+           !strcmp(req->action, "CONNECT") &&
+           !strcmp(req->target, teal_rim_role_path(req->rim_role)) &&
+           req->target_dev == scope->proof->inode->i_sb->s_dev &&
+           req->target_ino == scope->proof->inode->i_ino &&
+           !(req->flags & ~TEAL_REQ_F_DELIVERED);
+}
+
+static struct teal_rim_request_stamp
+teal_rim_request_stamp(const struct teal_request *req)
+{
+    return (struct teal_rim_request_stamp) {
+        .request_id = req->id, .epoch = req->request_epoch,
+        .generation = req->rim_generation,
+    };
+}
+
+/* Pure admission check; production holds daemon_state_lock through
+ * binding and ctl-list publication. The captured generation is never
+ * silently replaced by a newer registration.
+ */
+static int teal_rim_request_bind(
+    struct teal_request *req, struct teal_rim_connect_scope *scope,
+    struct sock *client, const struct task_struct *task, const struct cred *cred,
+    const struct teal_rim_runtime *runtime)
+{
+    struct teal_rim_request_stamp stamp = {
+        .request_id = req->id, .epoch = req->request_epoch,
+        .generation = runtime->generation,
+    };
+
+    if (!teal_rim_request_matches_scope(req, scope, client, task, cred) ||
+        req->decision || req->rim_generation || req->transition_rejected ||
+        req->admission_epoch != req->request_epoch ||
+        !teal_rim_proof_bind(scope->proof, scope, &stamp, runtime)) {
+        teal_rim_scope_spend(scope);
+        return -EACCES;
+    }
+    req->rim_generation = stamp.generation;
+    return 0;
+}
+
+static bool teal_rim_available_locked(void)
+{
+    lockdep_assert_held(&teal_daemon_state_lock);
+    return READ_ONCE(teal_rim_lsm_initialized) && !teal_is_disabled() &&
+           READ_ONCE(teal_decision_maker) &&
+           atomic_read(&teal_daemon_rx_portid) &&
+           atomic_read(&teal_daemon_tx_portid);
+}
+
+static int teal_rim_admit_locked(struct teal_request *req,
+                                 struct teal_rim_connect_scope *scope,
+                                 struct sock *client)
+{
+    struct teal_rim_runtime runtime = teal_rim_runtime_locked();
+
+    if (!teal_rim_available_locked()) {
+        teal_rim_scope_spend(scope);
+        return -EACCES;
+    }
+    return teal_rim_request_bind(req, scope, client, current,
+                                 current_cred(), &runtime);
+}
+
+/* Revalidate the registration just before sending. Never intentionally
+ * redirect a bound request to a newer daemon. No lock held over unicast;
+ * a concurrent disconnect is still possible and cannot arm stale proof.
+ */
+static int teal_rim_send_target(const struct teal_request *req, u32 *portid)
+{
+    struct teal_rim_runtime runtime;
+    unsigned long flags;
+    int rc = -EACCES;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    if (teal_rim_available_locked() && !READ_ONCE(req->decision) &&
+        !teal_rim_reply_status(req, req->rim_role, req->request_epoch,
+                               req->rim_generation, &runtime)) {
+        *portid = (u32)atomic_read(&teal_daemon_rx_portid);
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    return rc;
+}
+
+/* After wait_and_detach the synchronous caller exclusively owns req.
+ * Only the dedicated authenticated reply's committed decision can arm.
+ * A generic ALLOW, timeout, signal, or newer runtime cannot authorize.
+ */
+static bool teal_rim_request_arm(
+    const struct teal_request *req, struct teal_rim_connect_scope *scope,
+    struct sock *client, const struct task_struct *task, const struct cred *cred,
+    int decision, const struct teal_rim_runtime *runtime)
+{
+    struct teal_rim_request_stamp stamp = teal_rim_request_stamp(req);
+
+    if (!teal_rim_request_matches_scope(req, scope, client, task, cred) ||
+        decision != TEAL_DECISION_RIM_APPROVE || req->decision != decision ||
+        teal_rim_reply_status(req, req->rim_role, stamp.epoch,
+                               stamp.generation, runtime)) {
+        teal_rim_scope_spend(scope);
+        return false;
+    }
+    return teal_rim_proof_arm(scope->proof, scope, &stamp, runtime, true);
+}
+
+/* Sleepable request/response path. A zero return means ARMED only,
+ * never permission to proceed without the definitive live-peer check.
+ *
+ * C6a3c2b deliberately has no live caller. Enable this together with
+ * replacement of the ordinary early CONNECT route for this scope and
+ * the late peer enforcement hook, never issue two policy requests for
+ * the same invocation. No request or proof escapes this call/scope.
+ */
+static __maybe_unused int
+teal_rim_scope_authorize(struct teal_rim_connect_scope *scope,
+                         struct sock *client)
+{
+    const char *program = "-", *script = "-", *args = "-";
+    struct teal_rim_runtime runtime;
+    struct teal_task_meta *meta;
+    struct teal_request *req;
+    struct inode *inode;
+    unsigned long flags;
+    char comm[TASK_COMM_LEN];
+    int rc, decision;
+
+    might_sleep();
+    if (!teal_rim_scope_context_matches(scope, client, current, current_cred()) ||
+        scope->proof->state != TEAL_RIM_PROOF_IDENTIFIED) {
+        teal_rim_scope_spend(scope);
+        return -EACCES;
+    }
+
+    inode = scope->proof->inode;
+    meta = teal_task_meta_current();
+    if (meta && meta->magic == TEAL_TASK_META_MAGIC) {
+        if (meta->program[0])
+            program = meta->program;
+        if (meta->script[0])
+            script = meta->script;
+        if (meta->args_head[0])
+            args = meta->args_head;
+    }
+    teal_get_current_comm(comm, sizeof(comm));
+    req = teal_req_build("CONNECT", teal_rim_role_path(scope->requested_role),
+                         inode->i_sb->s_dev, inode->i_ino, "-", 0, 0,
+                         program, script, comm, args);
+    if (!req) {
+        teal_rim_scope_spend(scope);
+        return -ENOMEM;
+    }
+    req->rim_role = scope->requested_role;
+    rc = teal_req_enqueue_scoped(req, scope, client);
+    if (rc < 0)
+        goto out_fail;
+
+    decision = teal_req_wait_and_detach(req);
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    if (teal_rim_available_locked() &&
+        teal_rim_request_arm(req, scope, client, current, current_cred(),
+                              decision, &runtime))
+        rc = 0;
+    else
+        rc = decision == -EINTR ? -EINTR : -EACCES;
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+out_fail:
+    if (rc)
+        teal_rim_scope_spend(scope);
+    kfree(req);
+    return rc;
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -3631,7 +3840,115 @@ static void teal_c6a3b1_rim_reply_kunit(struct kunit *test)
     KUNIT_EXPECT_EQ(test, teal_decision_to_rc(TEAL_DECISION_RIM_APPROVE), -EIO);
 }
 
+static void teal_c6a3c2b_rim_request_kunit(struct kunit *test)
+{
+    struct teal_rim_connect_scope scope = {
+        .begun = true, .requested_role = TEAL_RIM_ADMIN,
+    };
+    const struct teal_rim_runtime ready = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+    };
+    struct teal_rim_runtime runtime;
+    struct teal_rim_proof proof, candidate;
+    struct teal_request *req;
+    struct inode *inode;
+    struct super_block *sb;
+    struct sock *client;
+    int i;
+
+    req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+    inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+    sb = kunit_kzalloc(test, sizeof(*sb), GFP_KERNEL);
+    client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, req);
+    KUNIT_ASSERT_NOT_NULL(test, inode);
+    KUNIT_ASSERT_NOT_NULL(test, sb);
+    KUNIT_ASSERT_NOT_NULL(test, client);
+    sb->s_dev = 23;
+    inode->i_sb = sb;
+    inode->i_ino = 100;
+    inode->i_mode = S_IFSOCK;
+    candidate = (struct teal_rim_proof) {
+        .state = TEAL_RIM_PROOF_IDENTIFIED,
+        .scope = &scope, .role = TEAL_RIM_ADMIN,
+        .task = current, .cred = current_cred(),
+        .client = client, .inode = inode,
+        .stamp = { .epoch = 9, .generation = 7 },
+    };
+    scope.proof = &proof;
+
+    /* Exercise the production bind and arm helpers with a local object;
+     * no fake references are released and no live daemon is contacted.
+     */
+    for (i = 0; i < 16; i++) {
+        bool admit, arm;
+
+        proof = candidate;
+        memset(req, 0, sizeof(*req));
+        req->id = 101;
+        req->request_epoch = req->admission_epoch = 9;
+        req->rim_role = TEAL_RIM_ADMIN;
+        req->target_dev = sb->s_dev;
+        req->target_ino = inode->i_ino;
+        strscpy(req->target, teal_rim_role_path(TEAL_RIM_ADMIN),
+                sizeof(req->target));
+        strscpy(req->action, "CONNECT", sizeof(req->action));
+        runtime = ready;
+        if (i == 1)
+            req->id = 0;
+        if (i == 2)
+            req->target_ino++;
+        if (i == 3)
+            req->rim_role = TEAL_RIM_PAM;
+        if (i == 4)
+            req->flags = TEAL_REQ_F_AUDIT;
+        if (i == 5)
+            runtime.generation++;
+        if (i == 6)
+            req->admission_epoch--;
+        admit = teal_rim_request_bind(req, &scope, client, current,
+                                       current_cred(), &runtime) == 0;
+        KUNIT_EXPECT_EQ(test, admit, !(i >= 1 && i <= 6));
+        if (!admit) {
+            KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+            continue;
+        }
+        KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_PREPARED);
+        KUNIT_EXPECT_EQ(test, proof.stamp.request_id, req->id);
+        KUNIT_EXPECT_EQ(test, req->rim_generation, ready.generation);
+        req->decision = TEAL_DECISION_RIM_APPROVE;
+        if (i == 7)
+            req->decision = TEAL_DECISION_APPROVE;
+        if (i == 8)
+            req->decision = -EACCES;
+        if (i == 9)
+            runtime.epoch++;
+        if (i == 10)
+            runtime.generation++;
+        if (i == 11)
+            runtime.ready = false;
+        if (i == 12)
+            runtime.transitioning = true;
+        if (i == 13)
+            req->id++;
+        if (i == 14)
+            runtime.enforce = false;
+        arm = teal_rim_request_arm(req, &scope, client, current,
+                                    current_cred(),
+                                    i == 15 ? -EINTR : req->decision,
+                                    &runtime);
+        KUNIT_EXPECT_EQ(test, arm, i == 0);
+        KUNIT_EXPECT_EQ(test, proof.state, i == 0 ?
+                        TEAL_RIM_PROOF_ARMED : TEAL_RIM_PROOF_SPENT);
+        KUNIT_EXPECT_FALSE(test, teal_rim_request_arm(req, &scope, client,
+                                current, current_cred(), req->decision,
+                                &runtime));
+        KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+    }
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c2b_rim_request_kunit),
     KUNIT_CASE(teal_c6a3c2a_candidate_kunit),
     KUNIT_CASE(teal_c6a3c1_scope_kunit),
     KUNIT_CASE(teal_c6a3b1_rim_reply_kunit),
@@ -5133,6 +5450,14 @@ static int teal_genl_send_req(struct teal_request *req)
     }
 
     genlmsg_end(skb, hdr);
+
+    if (req->rim_role != TEAL_RIM_NONE) {
+        rc = teal_rim_send_target(req, &portid);
+        if (rc) {
+            nlmsg_free(skb);
+            return rc;
+        }
+    }
 
     /* teald のポートへ直接発射 (Unicast) */
     rc = genlmsg_unicast(&init_net, skb, portid);
