@@ -15,6 +15,7 @@ struct teal_rim_proof;
 struct teal_rim_connect_scope {
 	struct teal_rim_proof *proof;
 	int requested_role;
+	int capture_status; /* observation only until RIM enforcement */
 	bool begun;
 	bool closed;
 };
