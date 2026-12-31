@@ -7,6 +7,7 @@
 #include <linux/sched/mm.h>
 #include <linux/lsm_hooks.h>
 #include <linux/security.h>
+#include <linux/teal_rim_scope.h>
 #include <linux/kernel.h>
 #include <linux/err.h>
 #include <linux/net.h>
@@ -2498,6 +2499,74 @@ static inline void teal_rim_proof_release(struct teal_rim_proof *proof)
         put_cred(cred);
 }
 
+/* C6a3c1: AF_UNIX owns the scope on its stack. The original input is
+ * classified before BPF can rewrite it. This phase neither issues a RIM
+ * request nor allocates a proof during a live CONNECT.
+ */
+void teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
+                          const struct socket *sock,
+                          const struct sockaddr *address, int addrlen)
+{
+    if (scope->begun || scope->closed)
+        return;
+
+    scope->begun = true;
+    if (sock && sock->type == SOCK_STREAM)
+        scope->requested_role = teal_rim_classify_address(address,
+                                                          addrlen, false);
+}
+EXPORT_SYMBOL_GPL(teal_rim_scope_begin);
+
+/* The later sleepable authorization stage will use this helper. A
+ * successful prepare transfers exclusive ownership to the invocation.
+ * In particular, neither an error nor a repeated prepare replaces it.
+ */
+static inline int
+teal_rim_scope_prepare(struct teal_rim_connect_scope *scope,
+                       struct sock *client, struct inode *inode,
+                       struct teal_rim_request_stamp stamp)
+{
+    struct teal_rim_proof *proof;
+    int err;
+
+    if (!scope->begun || scope->closed ||
+        !teal_rim_is_management(scope->requested_role))
+        return -EINVAL;
+    if (scope->proof)
+        return -EBUSY;
+
+    proof = kzalloc(sizeof(*proof), GFP_KERNEL);
+    if (!proof)
+        return -ENOMEM;
+
+    err = teal_rim_proof_prepare(proof, scope, client, inode,
+                                 scope->requested_role, stamp);
+    if (err) {
+        kfree(proof);
+        return err;
+    }
+    scope->proof = proof;
+    return 0;
+}
+
+/* The wrapper calls this after the inner AF_UNIX call has returned,
+ * including early errors before begin. Never release resources under the
+ * UNIX state locks. Close before releasing; repeated end is harmless.
+ */
+void teal_rim_scope_end(struct teal_rim_connect_scope *scope)
+{
+    struct teal_rim_proof *proof = scope->proof;
+
+    scope->closed = true;
+    scope->proof = NULL;
+    scope->requested_role = TEAL_RIM_NONE;
+    if (proof) {
+        teal_rim_proof_release(proof);
+        kfree(proof);
+    }
+}
+EXPORT_SYMBOL_GPL(teal_rim_scope_end);
+
 /* The explicit_allow argument MUST originate from the future dedicated
  * response validation, never from rc == 0 or an ordinary APPROVE.
  * Failed or duplicate arming permanently spends this invocation's proof.
@@ -3257,6 +3326,56 @@ static void teal_c6a3a2_proof_kunit(struct kunit *test)
         base.task, base.client, base.cred, target, &ready));
 }
 
+static void teal_c6a3c1_scope_kunit(struct kunit *test)
+{
+    struct teal_rim_connect_scope a = { }, b = { }, early = { };
+    struct socket sock = { .type = SOCK_STREAM };
+    struct sockaddr_un addr = { .sun_family = AF_UNIX,
+                                .sun_path = "/run/teal/teald.sock" };
+    struct teal_rim_request_stamp stamp = {
+        .request_id = 1, .epoch = 2, .generation = 3,
+    };
+
+    teal_rim_scope_end(&early);
+    teal_rim_scope_begin(&early, &sock, (struct sockaddr *)&addr,
+                         sizeof(addr));
+    KUNIT_EXPECT_TRUE(test, early.closed);
+    KUNIT_EXPECT_FALSE(test, early.begun);
+    KUNIT_EXPECT_EQ(test, teal_rim_scope_prepare(&early, NULL, NULL, stamp),
+                    -EINVAL);
+
+    teal_rim_scope_begin(&a, &sock, (struct sockaddr *)&addr, sizeof(addr));
+    KUNIT_EXPECT_TRUE(test, a.begun);
+    KUNIT_EXPECT_EQ(test, a.requested_role, (int)TEAL_RIM_ADMIN);
+    strscpy(addr.sun_path, "/run/teal/teal_pam.sock", sizeof(addr.sun_path));
+    teal_rim_scope_begin(&a, &sock, (struct sockaddr *)&addr, sizeof(addr));
+    teal_rim_scope_begin(&b, &sock, (struct sockaddr *)&addr, sizeof(addr));
+    KUNIT_EXPECT_EQ(test, a.requested_role, (int)TEAL_RIM_ADMIN);
+    KUNIT_EXPECT_EQ(test, b.requested_role, (int)TEAL_RIM_PAM);
+    KUNIT_EXPECT_EQ(test, teal_rim_scope_prepare(&a, NULL, NULL, stamp),
+                    -EINVAL);
+    KUNIT_EXPECT_PTR_EQ(test, a.proof, NULL);
+
+    /* An owned test proof with no live resource references permits
+     * testing exclusive disposal without fabricating refcounted objects.
+     */
+    a.proof = kzalloc(sizeof(*a.proof), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, a.proof);
+    a.proof->scope = &a;
+    a.proof->state = TEAL_RIM_PROOF_SPENT;
+    KUNIT_EXPECT_EQ(test, teal_rim_scope_prepare(&a, NULL, NULL, stamp),
+                    -EBUSY);
+    teal_rim_scope_end(&a);
+    teal_rim_scope_end(&a);
+    KUNIT_EXPECT_TRUE(test, a.closed);
+    KUNIT_EXPECT_PTR_EQ(test, a.proof, NULL);
+    KUNIT_EXPECT_FALSE(test, b.closed);
+    KUNIT_EXPECT_EQ(test, b.requested_role, (int)TEAL_RIM_PAM);
+    teal_rim_scope_end(&b);
+    KUNIT_EXPECT_TRUE(test, b.closed);
+    KUNIT_EXPECT_PTR_EQ(test, b.proof, NULL);
+}
+
 static void teal_c6a3b1_rim_reply_kunit(struct kunit *test)
 {
     struct teal_request *req;
@@ -3318,6 +3437,7 @@ static void teal_c6a3b1_rim_reply_kunit(struct kunit *test)
 }
 
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c1_scope_kunit),
     KUNIT_CASE(teal_c6a3b1_rim_reply_kunit),
     KUNIT_CASE(teal_c6a3a2_proof_kunit),
     KUNIT_CASE(teal_c6a3a_role_kunit),

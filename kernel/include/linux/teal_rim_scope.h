@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#ifndef _LINUX_TEAL_RIM_SCOPE_H
+#define _LINUX_TEAL_RIM_SCOPE_H
+
+#include <linux/types.h>
+
+struct socket;
+struct sockaddr;
+struct teal_rim_proof;
+
+/* Zero-initialize once in the AF_UNIX invocation owner. Do not copy.
+ * The proof, if attached, is owned exclusively until scope_end().
+ * No references to this object may survive the owner returning.
+ */
+struct teal_rim_connect_scope {
+	struct teal_rim_proof *proof;
+	int requested_role;
+	bool begun;
+	bool closed;
+};
+
+#ifdef CONFIG_SECURITY_TEAL
+void teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
+			  const struct socket *sock,
+			  const struct sockaddr *address, int addrlen);
+void teal_rim_scope_end(struct teal_rim_connect_scope *scope);
+#else
+static inline void
+teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
+		     const struct socket *sock,
+		     const struct sockaddr *address, int addrlen)
+{
+}
+static inline void teal_rim_scope_end(struct teal_rim_connect_scope *scope)
+{
+}
+#endif
+
+#endif /* _LINUX_TEAL_RIM_SCOPE_H */

@@ -1,0 +1,56 @@
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+index eb90a25..c783207 100644
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -112,6 +112,7 @@
+ #include <linux/mount.h>
+ #include <net/checksum.h>
+ #include <linux/security.h>
++#include <linux/teal_rim_scope.h>
+ #include <linux/splice.h>
+ #include <linux/freezer.h>
+ #include <linux/file.h>
+@@ -1462,8 +1463,10 @@ static long unix_wait_for_peer(struct sock *other, long timeo)
+ 	return timeo;
+ }
+ 
+-static int unix_stream_connect(struct socket *sock, struct sockaddr *uaddr,
+-			       int addr_len, int flags)
++static int unix_stream_connect_scoped(struct socket *sock,
++				      struct sockaddr *uaddr,
++				      int addr_len, int flags,
++				      struct teal_rim_connect_scope *scope)
+ {
+ 	struct sockaddr_un *sunaddr = (struct sockaddr_un *)uaddr;
+ 	struct sock *sk = sock->sk, *newsk = NULL, *other = NULL;
+@@ -1478,6 +1481,9 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr *uaddr,
+ 	if (err)
+ 		goto out;
+ 
++	/* Record the original input before a possible BPF address rewrite. */
++	teal_rim_scope_begin(scope, sock, uaddr, addr_len);
++
+ 	err = BPF_CGROUP_RUN_PROG_UNIX_CONNECT_LOCK(sk, uaddr, &addr_len);
+ 	if (err)
+ 		goto out;
+@@ -1660,6 +1666,20 @@ out:
+ 	return err;
+ }
+ 
++/* All success and error exits of the inner call have released the UNIX
++ * state locks. End the invocation scope before returning to the caller.
++ */
++static int unix_stream_connect(struct socket *sock, struct sockaddr *uaddr,
++			       int addr_len, int flags)
++{
++	struct teal_rim_connect_scope scope = { };
++	int err;
++
++	err = unix_stream_connect_scoped(sock, uaddr, addr_len, flags, &scope);
++	teal_rim_scope_end(&scope);
++	return err;
++}
++
+ static int unix_socketpair(struct socket *socka, struct socket *sockb)
+ {
+ 	struct sock *ska = socka->sk, *skb = sockb->sk;
