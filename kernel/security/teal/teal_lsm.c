@@ -2332,6 +2332,196 @@ static inline bool teal_rim_identity_matches(enum teal_rim_role expected,
            inode && peer.inode == inode;
 }
 
+/* C6a3a2: request-local proof primitives. The caller must own a distinct
+ * live CONNECT invocation scope, including every error return. A task,
+ * socket or task_work callback alone is NOT an invocation scope.
+ *
+ * This phase deliberately does not publish proofs in a task/socket blob
+ * or register a hook. A future caller must supply the actual invocation
+ * scope independently at consumption, not recover it from the proof.
+ * Only the owning execution context may mutate this object.
+ */
+enum teal_rim_proof_state {
+    TEAL_RIM_PROOF_EMPTY = 0,
+    TEAL_RIM_PROOF_PREPARED,
+    TEAL_RIM_PROOF_ARMED,
+    TEAL_RIM_PROOF_SPENT,
+};
+
+struct teal_rim_request_stamp {
+    u64 request_id;
+    u64 generation;
+    u32 epoch;
+};
+
+struct teal_rim_runtime {
+    u64 generation;
+    u32 epoch;
+    bool enforce;
+    bool ready;
+    bool transitioning;
+};
+
+struct teal_rim_proof {
+    enum teal_rim_proof_state state;
+    const void *scope;
+    const struct task_struct *task;
+    struct sock *client;
+    const struct cred *cred;
+    struct inode *inode;
+    enum teal_rim_role role;
+    struct teal_rim_request_stamp stamp;
+};
+
+static inline bool
+teal_rim_stamp_valid(const struct teal_rim_request_stamp *stamp)
+{
+    return stamp->request_id && stamp->generation && stamp->epoch;
+}
+
+static inline bool
+teal_rim_stamp_equal(const struct teal_rim_request_stamp *a,
+                     const struct teal_rim_request_stamp *b)
+{
+    return a->request_id == b->request_id &&
+           a->generation == b->generation && a->epoch == b->epoch;
+}
+
+static inline bool
+teal_rim_runtime_matches(const struct teal_rim_request_stamp *stamp,
+                         const struct teal_rim_runtime *runtime)
+{
+    return teal_rim_stamp_valid(stamp) && runtime->enforce &&
+           runtime->ready && !runtime->transitioning &&
+           runtime->epoch == stamp->epoch &&
+           runtime->generation == stamp->generation;
+}
+
+/* Sleepable context only. Start with a zero-initialized object; do not
+ * copy an owning proof. The caller already holds live references to the
+ * client and resolved filesystem inode. The task pointer is borrowed
+ * from current for this synchronous invocation only. The other three
+ * references belong to the proof until release, even after consumption.
+ */
+static inline int
+teal_rim_proof_prepare(struct teal_rim_proof *proof, const void *scope,
+                       struct sock *client, struct inode *inode,
+                       enum teal_rim_role role,
+                       struct teal_rim_request_stamp stamp)
+{
+    struct inode *held;
+
+    if (proof->state != TEAL_RIM_PROOF_EMPTY)
+        return -EBUSY;
+    if (!scope || !client || client->sk_family != AF_UNIX ||
+        client->sk_type != SOCK_STREAM || !inode ||
+        !S_ISSOCK(inode->i_mode) || !teal_rim_is_management(role) ||
+        !teal_rim_stamp_valid(&stamp))
+        return -EINVAL;
+
+    held = igrab(inode);
+    if (!held)
+        return -ESTALE;
+    sock_hold(client);
+    proof->scope = scope;
+    proof->task = current;
+    proof->client = client;
+    proof->cred = get_current_cred();
+    proof->inode = held;
+    proof->role = role;
+    proof->stamp = stamp;
+    proof->state = TEAL_RIM_PROOF_PREPARED;
+    return 0;
+}
+
+/* Must run outside the listener/client spinlocks. Invalidate before
+ * dropping references, so repeated cleanup is harmless. No deferred
+ * work, borrowed task reference or authorization state survives release.
+ */
+static inline void teal_rim_proof_release(struct teal_rim_proof *proof)
+{
+    struct inode *inode = proof->inode;
+    struct sock *client = proof->client;
+    const struct cred *cred = proof->cred;
+
+    memset(proof, 0, sizeof(*proof));
+    if (inode)
+        iput(inode);
+    if (client)
+        sock_put(client);
+    if (cred)
+        put_cred(cred);
+}
+
+/* The explicit_allow argument MUST originate from the future dedicated
+ * response validation, never from rc == 0 or an ordinary APPROVE.
+ * Failed or duplicate arming permanently spends this invocation's proof.
+ * The runtime snapshot and state transition must share the daemon lock.
+ */
+static inline bool
+teal_rim_proof_arm(struct teal_rim_proof *proof, const void *scope,
+                   const struct teal_rim_request_stamp *reply,
+                   const struct teal_rim_runtime *runtime,
+                   bool explicit_allow)
+{
+    bool prepared = proof->state == TEAL_RIM_PROOF_PREPARED;
+
+    if (proof->state != TEAL_RIM_PROOF_EMPTY)
+        proof->state = TEAL_RIM_PROOF_SPENT;
+    if (!prepared || !scope || scope != proof->scope ||
+        !explicit_allow || !reply ||
+        !teal_rim_stamp_equal(&proof->stamp, reply) ||
+        !teal_rim_runtime_matches(&proof->stamp, runtime))
+        return false;
+    proof->state = TEAL_RIM_PROOF_ARMED;
+    return true;
+}
+
+/* Commit is a constant-size check. Every attempt spends an armed proof,
+ * even when a mismatch is detected. No allocation, VFS lookup, reference
+ * release or wait is allowed here; release is the caller's obligation.
+ * The caller must hold the daemon lock through the runtime snapshot and
+ * this commit, as well as the existing live peer/socket guarantees.
+ */
+static inline bool
+teal_rim_proof_consume(struct teal_rim_proof *proof, const void *scope,
+                       const struct task_struct *task,
+                       const struct sock *client, const struct cred *cred,
+                       struct teal_rim_peer peer,
+                       const struct teal_rim_runtime *runtime)
+{
+    bool armed = proof->state == TEAL_RIM_PROOF_ARMED;
+
+    if (proof->state != TEAL_RIM_PROOF_EMPTY)
+        proof->state = TEAL_RIM_PROOF_SPENT;
+    return armed && scope && proof->scope == scope &&
+           task && proof->task == task &&
+           client && proof->client == client &&
+           cred && proof->cred == cred &&
+           teal_rim_identity_matches(proof->role, proof->inode, peer) &&
+           teal_rim_runtime_matches(&proof->stamp, runtime);
+}
+
+/* Sample the existing runtime latch under its publication lock.
+ * A future late-hook caller must establish lock ordering before use.
+ */
+static inline struct teal_rim_runtime teal_rim_runtime_locked(void)
+{
+    const struct teal_daemon_owner *owner;
+    struct teal_rim_runtime runtime;
+
+    lockdep_assert_held(&teal_daemon_state_lock);
+    owner = rcu_dereference_protected(teal_current_daemon_owner,
+                         lockdep_is_held(&teal_daemon_state_lock));
+    runtime.generation = owner ? owner->generation : 0;
+    runtime.epoch = (u32)atomic_read(&teal_current_epoch);
+    runtime.enforce = atomic_read(&teal_runtime_mode) == TEAL_RUNTIME_ENFORCE;
+    runtime.ready = atomic_read(&teal_daemon_ready) &&
+                    runtime.epoch == teal_last_epoch;
+    runtime.transitioning = teal_mode_transition_pending;
+    return runtime;
+}
+
 #if IS_ENABLED(CONFIG_KUNIT)
 static void teal_approve_epoch_status_kunit(struct kunit *test)
 {
@@ -2854,7 +3044,154 @@ static void teal_c6a3a_peer_kunit(struct kunit *test)
                     TEAL_RIM_NONE);
 }
 
+static void teal_c6a3a2_proof_kunit(struct kunit *test)
+{
+    /* These are identity tokens only. No dereference or refcount changes
+     * on synthetic objects in the pure arm/consume checks.
+     */
+    int scope, other_scope;
+    struct task_struct *task, *other_task;
+    struct sock *client, *other_client;
+    struct cred *cred, *other_cred;
+    struct inode *inode, *other_inode;
+    struct teal_rim_proof base = {
+        .state = TEAL_RIM_PROOF_PREPARED,
+        .scope = &scope,
+        .role = TEAL_RIM_ADMIN,
+        .stamp = { .request_id = 101, .generation = 7, .epoch = 9 },
+    };
+    const struct teal_rim_runtime ready = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+    };
+    struct teal_rim_peer target = { .role = TEAL_RIM_ADMIN };
+    struct teal_rim_proof proof;
+    struct teal_rim_request_stamp reply;
+    struct teal_rim_runtime runtime;
+    struct teal_rim_peer peer;
+    const void *actual_scope;
+    const struct task_struct *actual_task;
+    const struct sock *actual_client;
+    const struct cred *actual_cred;
+    int i;
+
+    task = kunit_kzalloc(test, sizeof(*task), GFP_KERNEL);
+    other_task = kunit_kzalloc(test, sizeof(*other_task), GFP_KERNEL);
+    client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+    other_client = kunit_kzalloc(test, sizeof(*other_client), GFP_KERNEL);
+    cred = kunit_kzalloc(test, sizeof(*cred), GFP_KERNEL);
+    other_cred = kunit_kzalloc(test, sizeof(*other_cred), GFP_KERNEL);
+    inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+    other_inode = kunit_kzalloc(test, sizeof(*other_inode), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, task);
+    KUNIT_ASSERT_NOT_NULL(test, other_task);
+    KUNIT_ASSERT_NOT_NULL(test, client);
+    KUNIT_ASSERT_NOT_NULL(test, other_client);
+    KUNIT_ASSERT_NOT_NULL(test, cred);
+    KUNIT_ASSERT_NOT_NULL(test, other_cred);
+    KUNIT_ASSERT_NOT_NULL(test, inode);
+    KUNIT_ASSERT_NOT_NULL(test, other_inode);
+    base.task = task;
+    base.client = client;
+    base.cred = cred;
+    base.inode = inode;
+    target.inode = inode;
+
+    proof = base;
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_consume(&proof, &scope,
+        base.task, base.client, base.cred, target, &ready));
+    KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_arm(&proof, &scope,
+        &base.stamp, &ready, true));
+
+    /* Ordinary approval, wrong scope/request/epoch/generation and
+     * invalid runtime all fail, including subsequent correct arming.
+     */
+    for (i = 0; i < 10; i++) {
+        proof = base;
+        reply = base.stamp;
+        runtime = ready;
+        actual_scope = &scope;
+        switch (i) {
+        case 1: actual_scope = &other_scope; break;
+        case 2: reply.request_id++; break;
+        case 3: reply.epoch++; break;
+        case 4: reply.generation++; break;
+        case 5: runtime.ready = false; break;
+        case 6: runtime.enforce = false; break;
+        case 7: runtime.transitioning = true; break;
+        case 8: runtime.epoch++; break;
+        case 9: runtime.generation++; break;
+        }
+        KUNIT_EXPECT_FALSE(test, teal_rim_proof_arm(&proof,
+            actual_scope, &reply, &runtime, i != 0));
+        KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+        KUNIT_EXPECT_FALSE(test, teal_rim_proof_arm(&proof, &scope,
+            &base.stamp, &ready, true));
+    }
+
+    proof = base;
+    KUNIT_ASSERT_TRUE(test, teal_rim_proof_arm(&proof, &scope,
+        &base.stamp, &ready, true));
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_arm(&proof, &scope,
+        &base.stamp, &ready, true));
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_consume(&proof, &scope,
+        base.task, base.client, base.cred, target, &ready));
+
+    /* Valid commit, then each identity/runtime mismatch. Failed commits
+     * must not retain a grant for a subsequent matching invocation.
+     */
+    for (i = 0; i < 13; i++) {
+        proof = base;
+        KUNIT_ASSERT_TRUE(test, teal_rim_proof_arm(&proof, &scope,
+            &base.stamp, &ready, true));
+        runtime = ready;
+        peer = target;
+        actual_scope = &scope;
+        actual_task = base.task;
+        actual_client = base.client;
+        actual_cred = base.cred;
+        switch (i) {
+        case 1: actual_scope = &other_scope; break;
+        case 2: actual_task = other_task; break;
+        case 3: actual_client = other_client; break;
+        case 4: actual_cred = other_cred; break;
+        case 5: peer.inode = other_inode; break;
+        case 6: peer.role = TEAL_RIM_PAM; break;
+        case 7: peer.inode = NULL; break;
+        case 8: runtime.epoch++; break;
+        case 9: runtime.generation++; break;
+        case 10: runtime.ready = false; break;
+        case 11: runtime.transitioning = true; break;
+        case 12: runtime.enforce = false; break;
+        }
+        KUNIT_EXPECT_EQ(test, teal_rim_proof_consume(&proof, actual_scope,
+            actual_task, actual_client, actual_cred, peer, &runtime),
+            i == 0);
+        KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+        KUNIT_EXPECT_FALSE(test, teal_rim_proof_consume(&proof, &scope,
+            base.task, base.client, base.cred, target, &ready));
+    }
+
+    reply = base.stamp;
+    reply.request_id = 0;
+    KUNIT_EXPECT_FALSE(test, teal_rim_stamp_valid(&reply));
+    reply = base.stamp;
+    reply.generation = 0;
+    KUNIT_EXPECT_FALSE(test, teal_rim_stamp_valid(&reply));
+    reply = base.stamp;
+    reply.epoch = 0;
+    KUNIT_EXPECT_FALSE(test, teal_rim_stamp_valid(&reply));
+
+    memset(&proof, 0, sizeof(proof));
+    teal_rim_proof_release(&proof);
+    teal_rim_proof_release(&proof);
+    KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_EMPTY);
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_consume(&proof, &scope,
+        base.task, base.client, base.cred, target, &ready));
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3a2_proof_kunit),
     KUNIT_CASE(teal_c6a3a_role_kunit),
     KUNIT_CASE(teal_c6a3a_peer_kunit),
     KUNIT_CASE(teal_info_accounting_kunit),
