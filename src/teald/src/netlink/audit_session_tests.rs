@@ -512,3 +512,274 @@ async fn c5e5b_backpressure_propagates_then_accounting_converges() {
     ids.sort();
     assert_eq!(ids, (1..=COUNT).map(|id| format!("T-{id:09}")).collect::<Vec<_>>());
 }
+
+// C6a3b2c: exercise the C5 shutdown boundaries with a dedicated RIM
+// request. The transport and policy mode are isolated, but the production
+// worker gates, response publication, Audit and Evidence queues are real.
+async fn rim_lifecycle_case(
+    role: rim::RimRole,
+    effect: Option<teal_policy_engine::types::Effect>,
+    has_grant: bool,
+    transition: bool,
+    dispatch_failure: bool,
+    write_failure: bool,
+    notification_failure: bool,
+) {
+    use crate::evidence::EvidenceStorage;
+    use crate::worker::decision::{DecisionWorkerLifecycle, rim::tests::run_rim_lifecycle};
+    use teal_policy_engine::types::Effect;
+    use std::io::{self, Write};
+
+    type Block = (oneshot::Sender<()>, std_mpsc::Receiver<()>);
+    struct FileStorage {
+        file: Mutex<std::fs::File>,
+        block: Mutex<Option<Block>>,
+        fail_rim_write: bool,
+    }
+    impl EvidenceStorage for FileStorage {
+        fn write(&self, entry: &AuditLogEntry) -> io::Result<()> {
+            if let Some((entered, release)) = self.block.lock().unwrap().take() {
+                entered.send(()).map_err(|_| io::Error::other("fixture dropped"))?;
+                release.recv_timeout(BUDGET).map_err(io::Error::other)?;
+            }
+            if self.fail_rim_write && entry.transaction_id == Some(101) {
+                return Err(io::Error::other("injected RIM write failure"));
+            }
+            let mut file = self.file.lock().unwrap();
+            serde_json::to_writer(&mut *file, entry).map_err(io::Error::other)?;
+            file.write_all(b"\n")
+        }
+        fn sync(&self) -> io::Result<()> { self.file.lock().unwrap().sync_all() }
+        fn rotate(&self) -> io::Result<()> { Ok(()) }
+    }
+
+    let expected_stamp = rim::test_rim_request(role).into_parts().1;
+    let explicit = effect == Some(Effect::Allow) || has_grant;
+    let (tx_enter, tx_entered) = oneshot::channel();
+    let (tx_release, tx_block) = std_mpsc::channel();
+    let mut tx_enter = Some(tx_enter);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let observed = sent.clone();
+    let Transport { mut session, input, tx, decision, audit, info: info_rx } =
+        transport(move |command, _, _| {
+            let (id, approved) = match command {
+                NetlinkSendRequest::Deny(id) => (id, false),
+                NetlinkSendRequest::RimApprove(stamp) => {
+                    assert_eq!(stamp, expected_stamp);
+                    (stamp.trans_id(), true)
+                }
+                _ => panic!("RIM generated unexpected generic response or cache ticket"),
+            };
+            if id == 90 {
+                assert!(transition);
+                tx_enter.take().unwrap().send(()).unwrap();
+                tx_block.recv_timeout(BUDGET).unwrap();
+            }
+            observed.lock().unwrap().push((id, approved));
+            if dispatch_failure && id == 101 { tx::Outcome::NotSent }
+            else { tx::Outcome::SentUnconfirmed }
+        });
+
+    let epoch = Arc::new(AtomicU32::new(9));
+    let writer = NlWriter {
+        tx: tx.clone(), family_id: 32, ticket_transition: Arc::new(AtomicBool::new(false)),
+        ticket_publication: Arc::new(Mutex::new(())), test_epoch: Some(epoch.clone()),
+        test_audit_capacity: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rim.jsonl");
+    let (write_enter, write_entered) = oneshot::channel();
+    let (write_release, write_block) = std_mpsc::channel();
+    let storage = Arc::new(FileStorage {
+        file: Mutex::new(std::fs::File::create(&path).unwrap()),
+        block: Mutex::new(transition.then_some((write_enter, write_block))),
+        fail_rim_write: write_failure,
+    });
+    let manager = Arc::new(EvidenceManager::managed_test_manager(1, storage).unwrap());
+
+    if transition {
+        // Exactly one write in progress plus one queued record fills Evidence.
+        assert_eq!(fixture::observe_internal(fixture::resolved(90, 8), &manager).await,
+            AuditOutcome::EvidenceQueued);
+        tokio::time::timeout(BUDGET, write_entered).await.unwrap().unwrap();
+        assert_eq!(fixture::observe_internal(fixture::resolved(91, 8), &manager).await,
+            AuditOutcome::EvidenceQueued);
+        tx.send(NetlinkSendRequest::Deny(90)).await.unwrap();
+        tokio::time::timeout(BUDGET, tx_entered).await.unwrap().unwrap();
+        tx.send(NetlinkSendRequest::Deny(91)).await.unwrap();
+    }
+
+    let (internal, internal_rx) = mpsc::channel(1);
+    let decision_worker = DecisionWorkerLifecycle::new();
+    let decision_monitor = decision_worker.monitor();
+    let (at_capacity, capacity_wait) = oneshot::channel();
+    let decision_task = tokio::spawn(run_rim_lifecycle(
+        decision_worker, decision, internal, writer.clone(), effect, has_grant,
+        transition.then_some(at_capacity),
+    ));
+    let worker = AuditWorkerLifecycle::new();
+    let monitor = worker.monitor();
+    let notifications = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notify = notifications.clone();
+    let info_manager = manager.clone();
+    let internal_manager = manager.clone();
+    let store = Arc::new(TicketAuditStore::new());
+    let audit_task = tokio::spawn(worker.run_with_handlers(
+        audit, info_rx, internal_rx,
+        |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+        move |message, correlation| {
+            let (manager, store) = (info_manager.clone(), store.clone());
+            async move { fixture::observe_info(message, &store, &manager, correlation).await }
+        },
+        move |event| {
+            let (manager, notify) = (internal_manager.clone(), notify.clone());
+            async move {
+                fixture::observe_internal_with_submit(event, &manager, |event| {
+                    assert_eq!(event.action, "CONNECT");
+                    assert_eq!(event.target, role.canonical_path());
+                    assert_eq!(event.policy_epoch, 9);
+                    // A notification requires successful Evidence queue admission.
+                    assert_eq!(manager.progress().unwrap().admitted, 1);
+                    notify.lock().unwrap().push(event.audit_id.to_owned());
+                    if notification_failure {
+                        Err(crate::notification::deny_event::DenySubmitError::Uninitialized)
+                    } else { Ok(()) }
+                }).await
+            }
+        },
+    ));
+
+    input.send(rx::Received::RimRequest(Box::new(rim::test_rim_request(role)))).unwrap();
+    let deadline = Instant::now() + BUDGET;
+    if transition {
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), capacity_wait)
+            .await.unwrap().unwrap();
+        assert_eq!(decision_monitor.snapshot().in_flight(), 1);
+        assert_eq!(session.progress().tx.work.admitted, 2);
+    } else {
+        until(deadline, || decision_monitor.snapshot().completed == 1).await;
+    }
+    let transition_guard = transition.then(|| {
+        let guard = writer.begin_ticket_transition().unwrap();
+        epoch.store(10, Ordering::Release);
+        guard
+    });
+    session.begin_shutdown(deadline).unwrap();
+    until(deadline, || session.poll().rx.requests.is_drained()).await;
+    if transition {
+        assert_eq!(decision_monitor.snapshot().in_flight(), 1);
+        assert!(!session.progress().tx.work.closed);
+        tx_release.send(()).unwrap();
+    }
+    let decisions = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), decision_task)
+        .await.unwrap().unwrap();
+    assert!(decisions.is_clean());
+    assert_eq!(decisions.completed, 1);
+    drop(transition_guard);
+    until(deadline, || monitor.snapshot().request_producer_drained()).await;
+    if transition {
+        // The RIM InternalEvent is admitted but cannot finish until
+        // Evidence has space. INFO is still independent of REQ closure.
+        until(deadline, || manager.progress().unwrap().admitted == 3).await;
+        assert_eq!(monitor.snapshot().internal.work.in_flight(), 1);
+        assert_eq!(manager.progress().unwrap().completed, 0);
+        input.send(info(42)).unwrap();
+        until(deadline, || session.poll().rx.info.completed == 1).await;
+    }
+    session.close_tx_after_producers_drained().unwrap();
+    until(deadline, || session.poll().phase == SessionPhase::ReadyToRelease).await;
+    let transport = session.release().unwrap();
+    assert_eq!(transport.is_clean(), !dispatch_failure);
+    assert_eq!(transport.rx.requests.completed, 1);
+    assert_eq!(transport.tx.not_sent, u64::from(dispatch_failure));
+    assert_eq!(transport.tx.sent_unconfirmed,
+        if transition { 3 } else { u64::from(!dispatch_failure) });
+    assert_eq!(*sent.lock().unwrap(), if transition {
+        vec![(90, false), (91, false), (101, false)]
+    } else { vec![(101, explicit)] });
+
+    if transition {
+        assert!(!monitor.snapshot().all_drained());
+        write_release.send(()).unwrap();
+    }
+    let report = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), audit_task)
+        .await.unwrap().unwrap();
+    assert!(report.all_drained());
+    assert_eq!(report.internal.handlers_finished_without_known_failure(), !notification_failure);
+    assert_eq!(report.internal.work.admitted, 1);
+    assert_eq!(report.internal.outcomes.evidence_queued, 1);
+    assert_eq!(report.internal.outcomes.notification_submitted,
+        u64::from(!explicit && !notification_failure));
+    assert_eq!(report.internal.outcomes.notification_failed, u64::from(notification_failure));
+    assert_eq!(report.info_counts.ticket_consumed.evidence_queued, u64::from(transition));
+
+    manager.close_admission().unwrap();
+    let evidence = manager.shutdown_until(deadline).await.unwrap();
+    assert_eq!(evidence.is_clean(), !write_failure);
+    assert!(evidence.final_sync_ok);
+    assert_eq!(evidence.records.admitted, if transition { 4 } else { 1 });
+    assert_eq!(evidence.records.failed, u64::from(write_failure));
+    assert_eq!(evidence.records.completed, evidence.records.admitted - u64::from(write_failure));
+    assert_eq!(evidence.info_counts.ticket_consumed.written, u64::from(transition));
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&path).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records.len(), if transition { 4 } else if write_failure { 0 } else { 1 });
+    if write_failure {
+        assert!(notifications.lock().unwrap().is_empty());
+        return;
+    }
+    let record = records.iter().find(|r| r["transaction_id"] == 101).unwrap();
+    assert_eq!(record["epoch"], 9);
+    assert_eq!(record["type"], if transition {
+        if has_grant { "MPA_EPOCH_REJECTED" } else { "RESPONSE_ERROR" }
+    } else if explicit { "ACCESS_ALLOWED" } else { "ACCESS_DENIED" });
+    assert!(record.get("ticket_context").is_none());
+    let response = &record["policy_eval"]["response"];
+    assert_eq!(response["policy_decision"], if has_grant { "approved" }
+        else if effect == Some(Effect::Allow) { "allow" }
+        else if effect == Some(Effect::NeedApproval) { "need_approval" } else { "deny" });
+    assert_eq!(response["primary"], if explicit && !transition { "approve_queued" } else { "deny_queued" });
+    assert_eq!(response["cache"], "not_requested");
+    assert_eq!(response["mpa_epoch_rejected"], has_grant && transition);
+    if has_grant { assert_eq!(response["approval_ticket_id"], "T-000000123"); }
+    else { assert!(response.get("approval_ticket_id").is_none()); }
+    let notices = notifications.lock().unwrap();
+    if explicit { assert!(notices.is_empty()); }
+    else { assert_eq!(notices.as_slice(), &[record["id"].as_str().unwrap().to_owned()]); }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3b2c_rim_allow_and_mpa_drain_without_cache_ticket() {
+    use teal_policy_engine::types::Effect;
+    rim_lifecycle_case(rim::RimRole::Admin, Some(Effect::Allow), false, false, false, false, false).await;
+    rim_lifecycle_case(rim::RimRole::Pam, Some(Effect::NeedApproval), true, false, false, false, false).await;
+    rim_lifecycle_case(rim::RimRole::Notify, Some(Effect::Allow), false, false, false, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3b2c_rim_policy_denial_notifies_with_matching_evidence() {
+    use teal_policy_engine::types::Effect;
+    for effect in [Some(Effect::Deny), Some(Effect::AuditOnly), Some(Effect::NeedApproval), None] {
+        rim_lifecycle_case(rim::RimRole::Admin, effect, false, false, false, false, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3b2c_rim_transition_and_shutdown_drain_under_backpressure() {
+    use teal_policy_engine::types::Effect;
+    rim_lifecycle_case(rim::RimRole::Admin, Some(Effect::Allow), false, true, false, false, false).await;
+    rim_lifecycle_case(rim::RimRole::Notify, Some(Effect::NeedApproval), true, true, false, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3b2c_rim_transport_and_evidence_failures_are_not_clean() {
+    use teal_policy_engine::types::Effect;
+    rim_lifecycle_case(rim::RimRole::Admin, Some(Effect::Allow), false, false, true, false, false).await;
+    rim_lifecycle_case(rim::RimRole::Admin, Some(Effect::Allow), false, false, false, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3b2c_rim_notification_failure_preserves_evidence() {
+    use teal_policy_engine::types::Effect;
+    rim_lifecycle_case(rim::RimRole::Admin, Some(Effect::Deny), false, false, false, false, true).await;
+}

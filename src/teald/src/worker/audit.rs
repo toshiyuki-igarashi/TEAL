@@ -1517,6 +1517,15 @@ pub(crate) mod shutdown_test_support {
         }
     }
 
+    pub(crate) async fn observe_internal_with_submit(
+        event: InternalEvent,
+        manager: &EvidenceManager,
+        submit: impl for<'a> FnOnce(crate::notification::deny_event::ConfirmedDenyEvent<'a>)
+            -> std::result::Result<(), crate::notification::deny_event::DenySubmitError>,
+    ) -> AuditOutcome {
+        handle_internal_event_with(event, manager, submit).await
+    }
+
     pub(crate) async fn observe_internal(event: InternalEvent, manager: &EvidenceManager)
         -> AuditOutcome {
         handle_internal_event_with(event, manager, |_| panic!("fixture must not notify")).await

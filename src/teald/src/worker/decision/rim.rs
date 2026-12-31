@@ -249,8 +249,22 @@ async fn finish_rim_message(
     internal_tx: &mpsc::Sender<InternalEvent>,
     writer: &NlWriter,
 ) -> DecisionWorkOutcome {
+    finish_rim_message_with(evaluated, internal_tx, writer,
+        |stamp| writer.send_rim_approve(stamp)).await
+}
+
+async fn finish_rim_message_with<F, Fut>(
+    evaluated: RimEvaluatedRequest,
+    internal_tx: &mpsc::Sender<InternalEvent>,
+    writer: &NlWriter,
+    approve: F,
+) -> DecisionWorkOutcome
+where
+    F: FnOnce(RimRequestStamp) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
     let (stamp, req, outcome, audit_policy) = evaluated.into_parts();
-    let response = respond_to_rim(writer, stamp, &outcome).await;
+    let response = respond_to_rim_with(writer, stamp, &outcome, approve).await;
     let response_failed = response.primary.failed() || response.fallback_deny.is_some();
     let event = InternalEvent::Resolved {
         req_line: format!("RIM_REQ stamp={stamp:?} outcome={outcome:?}"),
@@ -269,12 +283,6 @@ async fn finish_rim_message(
 /// The ordinary reply function is deliberately not used: no generic
 /// APPROVE, no TICKET_ADD, no hydration. Preserve the policy decision when
 /// the publication gate replaces an explicit approval with DENY.
-async fn respond_to_rim(
-    writer: &NlWriter, stamp: RimRequestStamp, outcome: &RimPolicyOutcome,
-) -> ResolvedResponse {
-    respond_to_rim_with(writer, stamp, outcome, |stamp| writer.send_rim_approve(stamp)).await
-}
-
 async fn respond_to_rim_with<F, Fut>(
     writer: &NlWriter, stamp: RimRequestStamp, outcome: &RimPolicyOutcome,
     approve: F,
@@ -319,7 +327,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::decide::request_to_ctx;
     use crate::netlink::rim::{test_rim_request, RimRole};
@@ -444,6 +452,70 @@ mod tests {
             DecisionWorkOutcome::Failed);
         assert!(matches!(tx.try_recv().unwrap(), NetlinkSendRequest::Deny(101)));
         assert!(tx.try_recv().is_err());
+    }
+
+    // Isolated policy and mode: exercise the same evaluation gate, outcome
+    // mapper, final response/audit handoff and Decision Worker drain loop
+    // without mutating process-wide policy or login state.
+    pub(crate) async fn run_rim_lifecycle(
+        lifecycle: super::super::DecisionWorkerLifecycle,
+        rx: mpsc::Receiver<crate::netlink::TealNetlinkMessage>,
+        internal_tx: mpsc::Sender<InternalEvent>,
+        writer: NlWriter,
+        effect: Option<Effect>,
+        has_grant: bool,
+        mut blocked: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> crate::shutdown::worker::WorkerProgress {
+        use crate::netlink::TealNetlinkMessage;
+        use std::future::Future;
+        let writer = &writer;
+        let internal_tx = &internal_tx;
+        super::super::drain_decision_channel(rx, Some(&lifecycle.gate), move |message| {
+            let blocked = blocked.take();
+            async move {
+                let TealNetlinkMessage::RimReq(rim) = message else {
+                    return DecisionWorkOutcome::UnexpectedMessage;
+                };
+                let (req, stamp) = rim.into_parts();
+                let req = Request::from_enforce_teal_req(req);
+                assert!(context_matches_stamp(&req, stamp));
+                let b = bundle(effect.map(|e| rule(stamp.role(), e, req.uid))
+                    .into_iter().collect());
+                let ctx = request_to_ctx(&req, &b.roles, None);
+                let decision = evaluate(&b, &ctx);
+                let matched = match &decision {
+                    Decision::Matched(r) => Some(*r),
+                    _ => None,
+                };
+                let mut state = fast(if has_grant {
+                    vec![grant("T-000000123", &b.policy.rules[0].id, EPOCH, CONNECT_MASK)]
+                } else { vec![] });
+                let outcome = with_rim_evaluation_gate(writer, EPOCH, || true, || {
+                    resolve_rim_decision(decision, EPOCH, |r|
+                        take_rim_approval(&mut state, r, EPOCH, EPOCH))
+                }).unwrap();
+                if has_grant {
+                    assert!(state.approved.is_empty());
+                    assert_eq!(outcome.approval_ticket_id(), Some("T-000000123"));
+                }
+                let evaluated = RimEvaluatedRequest { stamp, request: req, outcome,
+                    audit_policy: ResolvedAuditPolicy::capture(EPOCH, matched, chrono::Utc::now()) };
+                finish_rim_message_with(evaluated, internal_tx, writer, |stamp| async move {
+                    let future = writer.send_test_rim_approve(stamp);
+                    tokio::pin!(future);
+                    if let Some(signal) = blocked {
+                        // Observe a real Pending poll, not a timer-based guess.
+                        std::future::poll_fn(|cx| {
+                            assert!(future.as_mut().poll(cx).is_pending());
+                            std::task::Poll::Ready(())
+                        }).await;
+                        signal.send(()).unwrap();
+                    }
+                    future.await
+                }).await
+            }
+        }).await;
+        lifecycle.gate.snapshot()
     }
 
     fn request(role: RimRole) -> (Request, RimRequestStamp) {
