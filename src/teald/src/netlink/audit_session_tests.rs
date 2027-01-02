@@ -314,7 +314,7 @@ async fn c5c5d4_tx_failure_and_eof_preserve_both_failure_domains() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c5e5b_backpressure_propagates_then_accounting_converges() {
     use super::info_health::{InfoHealthView, InfoIdentity, InfoSnapshot, SamplingStatus};
-    use super::info_status::{KernelInfoCounts, KernelInfoStatus, INFO_STATUS_SCHEMA_VERSION};
+    use super::info_status::{KernelInfoCounts, KernelInfoStatus, INFO_STATUS_SCHEMA_V1};
     use crate::evidence::EvidenceStorage;
     use crate::types::{ticket_audit_key, TicketAuditMetadata, TicketAuditRecord};
     use std::io;
@@ -388,10 +388,11 @@ async fn c5e5b_backpressure_propagates_then_accounting_converges() {
             identity, started_at, finished_at: Instant::now(),
             finished_at_utc: chrono::Utc::now(),
             kernel: Ok(KernelInfoStatus {
-                schema_version: INFO_STATUS_SCHEMA_VERSION, epoch: 6, daemon_ready: true,
+                schema_version: INFO_STATUS_SCHEMA_V1, epoch: 6, daemon_ready: true,
                 rx_portid: 50, generation: 1, begin_ns: stamp, end_ns: stamp + 1,
                 ticket_consumed: counts(sent), ticket_expired: counts(0),
                 epoch_mismatch: counts(0),
+                rim_final: None,
             }),
             rx, audit, evidence,
         }

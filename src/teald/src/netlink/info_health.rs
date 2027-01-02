@@ -10,7 +10,7 @@
 //! Live counters are independently sampled; even zero residuals do not prove
 //! complete delivery. No signed residual is a confirmed loss count.
 
-use super::info_status::{KernelInfoCounts, KernelInfoStatus, INFO_STATUS_SCHEMA_VERSION};
+use super::info_status::{KernelInfoCounts, KernelInfoStatus};
 use super::rx::{InfoRxCounts, RxProgress};
 use super::{ManagedNetlinkSession, NlWriter};
 use crate::evidence::{EvidenceManager, InfoEvidenceCounts, InfoEvidenceProgress};
@@ -106,6 +106,8 @@ pub enum ComparisonError {
     EvidenceUnavailable,
     #[error("unsupported INFO_STATUS schema")]
     UnsupportedSchema,
+    #[error("INFO_STATUS schema changed")]
+    SchemaChanged,
     #[error("different or invalid Kernel registration")]
     DifferentRegistration,
     #[error("Kernel was not READY at an endpoint")]
@@ -272,7 +274,7 @@ fn compare_inner(
     let k1 = new.kernel.as_ref().map_err(|_| KernelUnavailable)?;
     let e0 = old.evidence.as_ref().map_err(|_| EvidenceUnavailable)?;
     let e1 = new.evidence.as_ref().map_err(|_| EvidenceUnavailable)?;
-    if k0.schema_version != INFO_STATUS_SCHEMA_VERSION || k1.schema_version != INFO_STATUS_SCHEMA_VERSION {
+    if !k0.has_supported_schema() || !k1.has_supported_schema() {
         return Err(UnsupportedSchema);
     }
     if k0.generation == 0 || k0.generation != k1.generation
@@ -285,6 +287,12 @@ fn compare_inner(
     }
     if !k0.daemon_ready || !k1.daemon_ready || k0.epoch == 0 || k1.epoch == 0 {
         return Err(NotReady);
+    }
+    // Preserve the existing three-class interval math on both schemas.
+    // Do not compare endpoints across a schema boundary, or derive any
+    // RIM_FINAL delta until its RX/Audit/Evidence accounting is integrated.
+    if k0.schema_version != k1.schema_version {
+        return Err(SchemaChanged);
     }
     if old.rx.counter_exhausted || new.rx.counter_exhausted
         || old.audit.counter_exhausted || new.audit.counter_exhausted
@@ -393,6 +401,7 @@ impl InfoHistory {
             }
             Err(error @ (ComparisonError::DifferentInstance
                 | ComparisonError::DifferentRegistration
+                | ComparisonError::SchemaChanged
                 | ComparisonError::CounterDecreased(_))) => {
                 // Discontinuity, not a zero interval or an unsigned wrap.
                 // The current independently validated sample starts a new scope.
@@ -439,6 +448,7 @@ mod tests {
                 ticket_consumed: kernel_counts(800),
                 ticket_expired: kernel_counts(25),
                 epoch_mismatch: kernel_counts(1),
+                rim_final: None,
             }),
             rx: RxProgress::default(), audit: InfoAuditProgress::default(),
             evidence: Ok(InfoEvidenceProgress::default()),
@@ -631,8 +641,55 @@ mod tests {
         b.kernel.as_mut().unwrap().begin_ns = 9;
         assert_eq!(compare(&a, &b), Err(ComparisonError::InvalidInterval));
         let (a, mut b) = pair();
+        b.kernel.as_mut().unwrap().schema_version = 3;
+        assert_eq!(compare(&a, &b), Err(ComparisonError::UnsupportedSchema));
+    }
+
+    #[test]
+    fn c6a3c3c3a_schema_shape_and_legacy_interval_compatibility() {
+        let (mut a, mut b) = pair();
+        let legacy = compare(&a, &b).unwrap();
         b.kernel.as_mut().unwrap().schema_version = 2;
         assert_eq!(compare(&a, &b), Err(ComparisonError::UnsupportedSchema));
+        b.kernel.as_mut().unwrap().rim_final = Some(kernel_counts(3));
+        assert_eq!(compare(&a, &b), Err(ComparisonError::SchemaChanged));
+        a.kernel.as_mut().unwrap().rim_final = Some(kernel_counts(2));
+        assert_eq!(compare(&a, &b), Err(ComparisonError::UnsupportedSchema));
+        a.kernel.as_mut().unwrap().schema_version = 2;
+        assert_eq!(compare(&a, &b).unwrap(), legacy);
+    }
+
+    #[test]
+    fn c6a3c3c3a_schema_change_rebases_without_fabricating_rim_deltas() {
+        let (a, _) = pair();
+        let b = next_sample(&a, 801);
+        let mut c = next_sample(&b, 802);
+        c.kernel.as_mut().unwrap().schema_version = 2;
+        c.kernel.as_mut().unwrap().rim_final = Some(kernel_counts(0));
+        let mut view = InfoHealthView::default();
+        assert_eq!(view.history.observe(a), SamplingStatus::Baseline);
+        assert_eq!(view.history.observe(b), SamplingStatus::Interval);
+        assert_eq!(view.history.observe(c.clone()),
+            SamplingStatus::Rebased(ComparisonError::SchemaChanged));
+        let r = health_json(&view, c.finished_at, 3);
+        assert!(r["interval"].is_null() && r["since_baseline"].is_null());
+        assert_eq!(r["baseline"]["kernel"]["schema_version"], 2);
+        assert_eq!(r["baseline"]["kernel"]["rim_final"]["eligible"], 0);
+        let mut d = next_sample(&c, 803);
+        d.kernel.as_mut().unwrap().rim_final = Some(kernel_counts(1));
+        assert_eq!(view.history.observe(d.clone()), SamplingStatus::Interval);
+        let r = health_json(&view, d.finished_at, 3);
+        assert_eq!(r["latest_valid"]["kernel"]["rim_final"]["eligible"], 1);
+        assert_eq!(r["interval"]["ticket_consumed"]["kernel"]["sent_ok"], 1);
+        assert!(r["interval"].get("rim_final").is_none());
+        let mut e = next_sample(&d, 804);
+        e.kernel.as_mut().unwrap().schema_version = 1;
+        e.kernel.as_mut().unwrap().rim_final = None;
+        assert_eq!(view.history.observe(e.clone()),
+            SamplingStatus::Rebased(ComparisonError::SchemaChanged));
+        let r = health_json(&view, e.finished_at, 3);
+        assert!(r["baseline"]["kernel"]["rim_final"].is_null());
+        assert!(r["interval"].is_null());
     }
 
     #[test]

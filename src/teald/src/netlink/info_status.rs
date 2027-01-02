@@ -4,7 +4,7 @@
  * Copyright (c) 2026 Toshiyuki Igarashi
  */
 
-//! C5e4a: optional INFO_STATUS v1 read-only query on registered TX.
+//! Optional INFO_STATUS v1/v2 read-only query on registered TX.
 //! Counter values are boot-lifetime, independently sampled u64 values.
 //! Do not infer loss from arithmetic on a single live snapshot.
 
@@ -14,7 +14,8 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
-pub const INFO_STATUS_SCHEMA_VERSION: u16 = 1;
+pub const INFO_STATUS_SCHEMA_V1: u16 = 1;
+pub const INFO_STATUS_SCHEMA_V2: u16 = 2;
 pub(super) const QUERY_BUDGET: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -41,6 +42,16 @@ pub struct KernelInfoStatus {
     pub ticket_consumed: KernelInfoCounts,
     pub ticket_expired: KernelInfoCounts,
     pub epoch_mismatch: KernelInfoCounts,
+    /// None means the v1 kernel has no RIM_FINAL accounting interface.
+    /// Some(zero counts) is a valid v2 observation, not unavailability.
+    pub rim_final: Option<KernelInfoCounts>,
+}
+
+impl KernelInfoStatus {
+    pub(super) fn has_supported_schema(&self) -> bool {
+        matches!((self.schema_version, self.rim_final),
+            (INFO_STATUS_SCHEMA_V1, None) | (INFO_STATUS_SCHEMA_V2, Some(_)))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,9 +93,10 @@ fn parse_response(
         && buf[16] == 16 && buf[17] == 1 && buf[18..20] == [0, 0],
         "unexpected INFO_STATUS reply family/command/version/flags");
 
-    // Schema v1 has 28 required scalar fields. Repeated empty UNSPEC
-    // attributes are legitimate nla_put_u64_64bit padding, not duplicates.
-    let mut attrs = [None; 89];
+    // v1: 28 required scalar fields; v2: 35. Version may occur anywhere
+    // in the reply. Keep 89/90 (RIM authorization) and 98+ (RIM_FINAL
+    // event payload) out of both schemas. Empty UNSPEC is alignment padding.
+    let mut attrs = [None; 98];
     let mut unknown = false;
     let mut offset = 20;
     while offset < buf.len() {
@@ -97,7 +109,7 @@ fn parse_response(
         anyhow::ensure!(key & 0xc000 == 0, "unexpected INFO_STATUS attribute flags");
         if key == 0 {
             anyhow::ensure!(len == 4, "invalid INFO_STATUS padding attribute");
-        } else if matches!(key, 26 | 58 | 63..=88) {
+        } else if matches!(key, 26 | 58 | 63..=88 | 91..=97) {
             anyhow::ensure!(attrs[key as usize].replace(&tail[4..len]).is_none(),
                 "duplicate INFO_STATUS attribute {key}");
         } else {
@@ -106,15 +118,19 @@ fn parse_response(
         offset += aligned;
     }
 
-    fn get<const N: usize>(attrs: &[Option<&[u8]>; 89], key: usize) -> Result<[u8; N]> {
+    fn get<const N: usize>(attrs: &[Option<&[u8]>; 98], key: usize) -> Result<[u8; N]> {
         attrs[key].with_context(|| format!("missing INFO_STATUS attribute {key}"))?
             .try_into().map_err(|_| anyhow::anyhow!("invalid INFO_STATUS attribute {key} width"))
     }
     let version = u16::from_ne_bytes(get(&attrs, 63)?);
-    if version != INFO_STATUS_SCHEMA_VERSION {
+    if !matches!(version, INFO_STATUS_SCHEMA_V1 | INFO_STATUS_SCHEMA_V2) {
         return Err(InfoStatusError::UnsupportedSchema(version).into());
     }
-    anyhow::ensure!(!unknown, "unknown INFO_STATUS v1 attribute");
+    anyhow::ensure!(!unknown, "unknown INFO_STATUS v{version} attribute");
+    if version == INFO_STATUS_SCHEMA_V1 {
+        anyhow::ensure!(attrs[91..=97].iter().all(Option::is_none),
+            "unexpected RIM_FINAL counter in INFO_STATUS v1");
+    }
     let epoch = u32::from_ne_bytes(get(&attrs, 26)?);
     let daemon_ready = match get::<1>(&attrs, 58)?[0] {
         0 => false,
@@ -147,6 +163,7 @@ fn parse_response(
         ticket_consumed: counts(68)?,
         ticket_expired: counts(75)?,
         epoch_mismatch: counts(82)?,
+        rim_final: if version == INFO_STATUS_SCHEMA_V2 { Some(counts(91)?) } else { None },
     }))
 }
 
@@ -257,6 +274,9 @@ mod tests {
         while buf.len() % 4 != 0 { buf.push(0); }
     }
     fn packet(omit: Option<u16>, replace: Option<(u16, &[u8])>) -> Vec<u8> {
+        packet_version(INFO_STATUS_SCHEMA_V1, omit, replace)
+    }
+    fn packet_version(version: u16, omit: Option<u16>, replace: Option<(u16, &[u8])>) -> Vec<u8> {
         let mut buf = vec![0; 20];
         buf[4..6].copy_from_slice(&FAMILY.to_ne_bytes());
         buf[8..12].copy_from_slice(&SEQ.to_ne_bytes());
@@ -271,7 +291,7 @@ mod tests {
             }
             attr(&mut buf, key, bytes);
         };
-        put(63, &1u16.to_ne_bytes());
+        put(63, &version.to_ne_bytes());
         put(26, &9u32.to_ne_bytes());
         put(58, &[1]);
         put(64, &PORT.to_ne_bytes());
@@ -282,6 +302,12 @@ mod tests {
         put(67, &110u64.to_ne_bytes());
         for key in 68..=88 {
             put(key, &u64::from(key).to_ne_bytes());
+        }
+        if version == INFO_STATUS_SCHEMA_V2 {
+            for key in 91..=97 {
+                put(0, &[]);
+                put(key, &u64::from(key).to_ne_bytes());
+            }
         }
         fix_len(&mut buf);
         buf
@@ -308,6 +334,8 @@ mod tests {
     #[test]
     fn c5e4a_decode_all_v1_fields_and_padding() {
         let s = parse(&packet(None, None)).unwrap().unwrap();
+        assert_eq!(s.rim_final, None);
+        assert!(s.has_supported_schema());
         assert_eq!((s.schema_version, s.epoch, s.daemon_ready, s.rx_portid, s.generation, s.begin_ns, s.end_ns),
             (1, 9, true, PORT, 7, 100, 110));
         for (c, base) in [(s.ticket_consumed, 68), (s.ticket_expired, 75), (s.epoch_mismatch, 82)] {
@@ -354,8 +382,116 @@ mod tests {
         recover[32..36].copy_from_slice(&0u32.to_ne_bytes());
         let s = parse(&recover).unwrap().unwrap();
         assert!(!s.daemon_ready && s.epoch == 0);
-        let err = parse(&packet(None, Some((63, &2u16.to_ne_bytes())))).unwrap_err();
-        assert!(matches!(err.downcast_ref::<InfoStatusError>(), Some(InfoStatusError::UnsupportedSchema(2))));
+        let err = parse(&packet(None, Some((63, &3u16.to_ne_bytes())))).unwrap_err();
+        assert!(matches!(err.downcast_ref::<InfoStatusError>(), Some(InfoStatusError::UnsupportedSchema(3))));
+    }
+
+    #[test]
+    fn c6a3c3c3a_v2_decodes_all_classes_and_preserves_v1_values() {
+        let v1 = parse(&packet(None, None)).unwrap().unwrap();
+        let v2 = parse(&packet_version(INFO_STATUS_SCHEMA_V2, None, None)).unwrap().unwrap();
+        assert_eq!(v2.schema_version, 2);
+        assert!(v2.has_supported_schema());
+        assert_eq!((v2.epoch, v2.daemon_ready, v2.rx_portid, v2.generation, v2.begin_ns, v2.end_ns),
+            (v1.epoch, v1.daemon_ready, v1.rx_portid, v1.generation, v1.begin_ns, v1.end_ns));
+        assert_eq!(v2.ticket_consumed, v1.ticket_consumed);
+        assert_eq!(v2.ticket_expired, v1.ticket_expired);
+        assert_eq!(v2.epoch_mismatch, v1.epoch_mismatch);
+        let counts = v2.rim_final.unwrap();
+        assert_eq!([counts.eligible, counts.sent_ok, counts.context_alloc_failed,
+            counts.no_receiver, counts.skb_alloc_failed, counts.encode_failed,
+            counts.unicast_failed], [91, 92, 93, 94, 95, 96, 97]);
+        let max = parse(&packet_version(2, None, Some((97, &u64::MAX.to_ne_bytes()))))
+            .unwrap().unwrap();
+        assert_eq!(max.rim_final.unwrap().unicast_failed, u64::MAX);
+    }
+
+    #[test]
+    fn c6a3c3c3a_unavailable_is_distinct_from_valid_zero() {
+        let v1 = parse(&packet(None, None)).unwrap().unwrap();
+        let mut v2 = packet_version(2, None, None);
+        // Replace all seven payloads while retaining padding and widths.
+        let mut offset = 20;
+        while offset < v2.len() {
+            let len = u16::from_ne_bytes(v2[offset..offset+2].try_into().unwrap()) as usize;
+            let key = u16::from_ne_bytes(v2[offset+2..offset+4].try_into().unwrap());
+            if (91..=97).contains(&key) {
+                v2[offset+4..offset+len].copy_from_slice(&0u64.to_ne_bytes());
+            }
+            offset += (len + 3) & !3;
+        }
+        let v2 = parse(&v2).unwrap().unwrap();
+        assert!(v1.rim_final.is_none());
+        assert_eq!(v2.rim_final.unwrap(), KernelInfoCounts {
+            eligible: 0, sent_ok: 0, context_alloc_failed: 0, no_receiver: 0,
+            skb_alloc_failed: 0, encode_failed: 0, unicast_failed: 0,
+        });
+        assert!(serde_json::to_value(v1).unwrap()["rim_final"].is_null());
+        assert_eq!(serde_json::to_value(v2).unwrap()["rim_final"]["eligible"], 0);
+    }
+
+    #[test]
+    fn c6a3c3c3a_v2_rejects_missing_duplicate_width_flags_and_foreign_attrs() {
+        for key in [26, 58].into_iter().chain(63..=88).chain(91..=97) {
+            assert!(parse(&packet_version(2, Some(key), None)).is_err(), "missing {key}");
+            assert!(parse(&packet_version(2, None, Some((key, &[])))).is_err(), "width {key}");
+            let mut duplicate = packet_version(2, None, None);
+            attr(&mut duplicate, key, &0u64.to_ne_bytes());
+            fix_len(&mut duplicate);
+            assert!(parse(&duplicate).is_err(), "duplicate {key}");
+        }
+        for key in [89, 90, 98, 121, 0x4000 | 91, 0x8000 | 97] {
+            let mut invalid = packet_version(2, None, None);
+            attr(&mut invalid, key, &0u64.to_ne_bytes());
+            fix_len(&mut invalid);
+            assert!(parse(&invalid).is_err(), "unexpected {key}");
+        }
+        for width in [1, 2, 4, 7, 9, 16] {
+            assert!(parse(&packet_version(2, None, Some((91, &vec![0; width])))).is_err());
+        }
+        let mut invalid = packet_version(2, None, None);
+        attr(&mut invalid, 0, &[1]);
+        fix_len(&mut invalid);
+        assert!(parse(&invalid).is_err());
+        assert!(parse(&invalid[..invalid.len()-1]).is_err());
+    }
+
+    #[test]
+    fn c6a3c3c3a_schema_is_strict_and_attribute_order_is_independent() {
+        for key in 91..=97 {
+            let mut v1 = packet(None, None);
+            attr(&mut v1, key, &0u64.to_ne_bytes());
+            fix_len(&mut v1);
+            assert!(parse(&v1).is_err());
+        }
+        // A version-only update is not a v2 response.
+        assert!(parse(&packet(None, Some((63, &2u16.to_ne_bytes())))).is_err());
+        for version in [0u16, 3, u16::MAX] {
+            let err = parse(&packet(None, Some((63, &version.to_ne_bytes())))).unwrap_err();
+            assert!(matches!(err.downcast_ref::<InfoStatusError>(),
+                Some(InfoStatusError::UnsupportedSchema(v)) if *v == version));
+        }
+        let mut reordered = packet_version(2, None, None);
+        let version_attr: Vec<_> = reordered.drain(20..28).collect();
+        reordered.extend_from_slice(&version_attr);
+        assert_eq!(parse(&reordered).unwrap().unwrap(),
+            parse(&packet_version(2, None, None)).unwrap().unwrap());
+        let mut duplicate = reordered.clone();
+        duplicate.extend_from_slice(&reordered);
+        assert!(parse(&duplicate).is_err());
+    }
+
+    #[test]
+    fn c6a3c3c3a_v2_preserves_registration_and_recovery_checks() {
+        for (key, bytes) in [(58, vec![2]), (26, vec![0;4]),
+            (64, 901u32.to_ne_bytes().to_vec()), (65, vec![0;8]),
+            (67, 99u64.to_ne_bytes().to_vec())] {
+            assert!(parse(&packet_version(2, None, Some((key, &bytes)))).is_err());
+        }
+        let mut recover = packet_version(2, None, Some((58, &[0])));
+        recover[32..36].copy_from_slice(&0u32.to_ne_bytes());
+        let s = parse(&recover).unwrap().unwrap();
+        assert!(!s.daemon_ready && s.epoch == 0 && s.rim_final.is_some());
     }
 
     #[test]
