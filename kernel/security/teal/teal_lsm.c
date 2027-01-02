@@ -324,6 +324,14 @@ enum teal_rim_final_attr {
     TEAL_ATTR_RIM_FINAL_THREAD_PID = 121, /* u32 */
 };
 
+/* REGISTER RX reply-only extension. Do not widen incoming policy/maxattr:
+ * these observations are not supplied by the registering daemon.
+ */
+enum teal_register_reply_attr {
+    TEAL_ATTR_REGISTER_GENERATION = 122, /* u64 */
+    TEAL_ATTR_REGISTER_RX_PORTID = 123, /* u32 */
+};
+
 /*
  * 3. 属性のバリデーションポリシー (受信時の安全保証)
  * カーネルがパニックを起こさないよう、受信するデータの型と長さをカーネル側で厳格にチェックします。
@@ -1032,6 +1040,42 @@ static DEFINE_MUTEX(teal_guard_update_mutex);
 static struct teal_guard_staging *teal_guard_staging;
 static struct teal_mpa_guard_snapshot __rcu *teal_guard_active;
 static atomic64_t teal_guard_daemon_generation = ATOMIC64_INIT(0);
+
+/* Called by the RX REGISTER path under the lifecycle mutex. Zero is
+ * reserved for "no registration"; do not recycle a boot-lifetime identity.
+ */
+static int teal_register_next_generation(u64 previous, u64 *generation)
+{
+    if (previous == U64_MAX)
+        return -EOVERFLOW;
+
+    *generation = previous + 1;
+    return 0;
+}
+
+/* Encode only the immutable registration values assigned by RX REGISTER.
+ * The caller owns the reply and discards it in its entirety on failure.
+ */
+static int teal_register_put_reply(struct sk_buff *reply, u32 next_epoch,
+                                  u32 runtime_mode, u64 generation,
+                                  u32 rx_portid)
+{
+    if (!next_epoch || !generation || !rx_portid)
+        return -EINVAL;
+
+    if (nla_put_u32(reply, TEAL_ATTR_EPOCH, next_epoch) ||
+        nla_put_u16(reply, TEAL_ATTR_GUARD_FORMAT_VERSION,
+                    TEAL_GUARD_FORMAT_VERSION) ||
+        nla_put_u16(reply, TEAL_ATTR_GUARD_COMMIT_VERSION, 1) ||
+        nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE, runtime_mode) ||
+        nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 8) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_REGISTER_GENERATION,
+                          generation, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(reply, TEAL_ATTR_REGISTER_RX_PORTID, rx_portid))
+        return -EMSGSIZE;
+
+    return 0;
+}
 static void teal_guard_expiry_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(teal_guard_expiry_work, teal_guard_expiry_workfn);
 
@@ -5556,7 +5600,82 @@ static void teal_c6a3c3c2b_wire_kunit(struct kunit *test)
 #undef RIM_ATTR
 }
 
+static void teal_c6a3c3c3e1b1_register_identity_kunit(struct kunit *test)
+{
+    u64 generation = 0;
+
+    KUNIT_EXPECT_EQ(test, teal_register_next_generation(0, &generation), 0);
+    KUNIT_EXPECT_EQ(test, generation, (u64)1);
+    KUNIT_EXPECT_EQ(test, teal_register_next_generation(1, &generation), 0);
+    KUNIT_EXPECT_EQ(test, generation, (u64)2);
+    KUNIT_EXPECT_EQ(test, teal_register_next_generation(U64_MAX - 1,
+                                                        &generation), 0);
+    KUNIT_EXPECT_EQ(test, generation, (u64)U64_MAX);
+    KUNIT_EXPECT_EQ(test, teal_register_next_generation(U64_MAX,
+                                             &generation), -EOVERFLOW);
+    KUNIT_EXPECT_EQ(test, generation, (u64)U64_MAX);
+}
+
+static void teal_c6a3c3c3e1b1_register_wire_kunit(struct kunit *test)
+{
+    const u64 generation = (1ULL << 40) + 13;
+    struct sk_buff *skb;
+    struct nlattr *attr;
+
+    KUNIT_EXPECT_EQ(test, (int)TEAL_ATTR_REGISTER_GENERATION, 122);
+    KUNIT_EXPECT_EQ(test, (int)TEAL_ATTR_REGISTER_RX_PORTID, 123);
+    KUNIT_EXPECT_EQ(test, (int)TEAL_ATTR_MAX, 90);
+
+    skb = alloc_skb(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, skb);
+    KUNIT_EXPECT_EQ(test, teal_register_put_reply(skb, 17, 1, 0, 42),
+                    -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_register_put_reply(skb, 17, 1, generation, 0),
+                    -EINVAL);
+    KUNIT_EXPECT_EQ(test, teal_register_put_reply(skb, 0, 1, generation, 42),
+                    -EINVAL);
+    KUNIT_EXPECT_EQ(test, skb->len, (unsigned int)0);
+    KUNIT_EXPECT_EQ(test, teal_register_put_reply(skb, 17, 1, generation, 42),
+                    0);
+#define REGISTER_ATTR(id) nla_find((const struct nlattr *)skb->data, skb->len, id)
+    attr = REGISTER_ATTR(TEAL_ATTR_REGISTER_GENERATION);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr) {
+        KUNIT_EXPECT_EQ(test, nla_len(attr), (int)sizeof(u64));
+        KUNIT_EXPECT_EQ(test, nla_get_u64(attr), generation);
+    }
+    attr = REGISTER_ATTR(TEAL_ATTR_REGISTER_RX_PORTID);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr) {
+        KUNIT_EXPECT_EQ(test, nla_len(attr), (int)sizeof(u32));
+        KUNIT_EXPECT_EQ(test, nla_get_u32(attr), (u32)42);
+    }
+    attr = REGISTER_ATTR(TEAL_ATTR_EPOCH);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr)
+        KUNIT_EXPECT_EQ(test, nla_get_u32(attr), (u32)17);
+    attr = REGISTER_ATTR(TEAL_ATTR_READY_VERSION);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr)
+        KUNIT_EXPECT_EQ(test, nla_get_u16(attr), (u16)8);
+    attr = REGISTER_ATTR(TEAL_ATTR_RUNTIME_MODE);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr)
+        KUNIT_EXPECT_EQ(test, nla_get_u32(attr), (u32)1);
+    KUNIT_EXPECT_NOT_NULL(test, REGISTER_ATTR(TEAL_ATTR_GUARD_FORMAT_VERSION));
+    KUNIT_EXPECT_NOT_NULL(test, REGISTER_ATTR(TEAL_ATTR_GUARD_COMMIT_VERSION));
+    KUNIT_EXPECT_NULL(test, REGISTER_ATTR(TEAL_ATTR_RIM_GENERATION));
+    skb_trim(skb, 0);
+    skb_put(skb, skb_tailroom(skb));
+    KUNIT_EXPECT_EQ(test, teal_register_put_reply(skb, 17, 1, generation, 42),
+                    -EMSGSIZE);
+    kfree_skb(skb);
+#undef REGISTER_ATTR
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c3c3e1b1_register_identity_kunit),
+    KUNIT_CASE(teal_c6a3c3c3e1b1_register_wire_kunit),
     KUNIT_CASE(teal_c6a3c3c2b_event_id_kunit),
     KUNIT_CASE(teal_c6a3c3c2b_wire_kunit),
     KUNIT_CASE(teal_c6a3c3c2a_final_snapshot_kunit),
@@ -6140,7 +6259,8 @@ out_ready:
 }
 
 /* REGISTERへの通常応答。TEAL_ATTR_EPOCHは次に使用すべきEpoch。 */
-static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch)
+static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch,
+                                       u64 generation, u32 rx_portid)
 {
     struct sk_buff *reply;
     void *hdr;
@@ -6157,17 +6277,8 @@ static int teal_nl_send_register_reply(struct genl_info *info, u32 next_epoch)
         return -EMSGSIZE;
     }
 
-    ret = nla_put_u32(reply, TEAL_ATTR_EPOCH, next_epoch);
-    if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_GUARD_FORMAT_VERSION,
-                          TEAL_GUARD_FORMAT_VERSION);
-    if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_GUARD_COMMIT_VERSION, 1);
-    if (!ret)
-        ret = nla_put_u32(reply, TEAL_ATTR_RUNTIME_MODE,
-                          (u32)atomic_read(&teal_runtime_mode));
-    if (!ret)
-        ret = nla_put_u16(reply, TEAL_ATTR_READY_VERSION, 8);
+    ret = teal_register_put_reply(reply, next_epoch,
+                    (u32)atomic_read(&teal_runtime_mode), generation, rx_portid);
     if (ret) {
         genlmsg_cancel(reply, hdr);
         nlmsg_free(reply);
@@ -6209,6 +6320,7 @@ static int teal_nl_recv_register(struct sk_buff *skb,
 {
     unsigned long flags;
     u32 portid, lane, next_epoch = 0;
+    u64 registration_generation = 0;
     struct teal_daemon_owner *new_owner = NULL, *old_owner = NULL;
     struct teal_daemon_owner *bound_owner;
     int ret = 0;
@@ -6254,6 +6366,11 @@ static int teal_nl_recv_register(struct sk_buff *skb,
         }
 
         next_epoch = teal_last_epoch + 1;
+        ret = teal_register_next_generation(
+                    (u64)atomic64_read(&teal_guard_daemon_generation),
+                    &registration_generation);
+        if (ret)
+            goto out_ticket_unlock;
 
         /* Allocate before destructive session reset: allocation failure
          * must not disturb an existing committed Guard or epoch.
@@ -6267,8 +6384,8 @@ static int teal_nl_recv_register(struct sk_buff *skb,
 
         /* Staged updates belong to the prior daemon generation only. */
         teal_guard_discard_staging();
-        new_owner->generation =
-            atomic64_inc_return(&teal_guard_daemon_generation);
+        new_owner->generation = registration_generation;
+        atomic64_set(&teal_guard_daemon_generation, (s64)registration_generation);
         /* Close READY before invalidating the old Epoch and tickets.
          * All runtime epoch/READY writes use daemon_state_lock.
          */
@@ -6292,8 +6409,14 @@ out_ticket_unlock:
         if (ret)
             goto out_lifecycle_unlock;
 
-        /* RX REGISTERだけEpochを返す */
-        ret = teal_nl_send_register_reply(info, next_epoch);
+        /* The lifecycle mutex excludes replacement registration. A socket
+         * disconnect may still invalidate the owner while replying; never
+         * reread the owner or counter to construct a different identity.
+         * The receiver must bind this observation to its own RX socket and
+         * complete the existing TX REGISTER/READY checks.
+         */
+        ret = teal_nl_send_register_reply(info, next_epoch,
+                                          registration_generation, portid);
 
         if (ret) {
             spin_lock_irqsave(&teal_daemon_state_lock, flags);
