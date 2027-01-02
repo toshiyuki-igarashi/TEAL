@@ -788,6 +788,8 @@ async fn c6a3b2c_rim_notification_failure_preserves_evidence() {
 // Real managed RX/Audit/Evidence lifecycle, isolated transport and storage.
 // RIM_FINAL cannot produce TX, policy evaluation or ticket correlation.
 async fn rim_final_evidence_case(fail_write: bool, fail_sync: bool) {
+    use super::info_health::{InfoHealthView, InfoIdentity, InfoSnapshot, SamplingStatus};
+    use super::info_status::{KernelInfoCounts, KernelInfoStatus, INFO_STATUS_SCHEMA_V2};
     use crate::evidence::{EvidenceStorage, schema::AuthInfo};
     use crate::netlink::rim_final::{Origin, Outcome, Reason, RimFinalRoleValue, Route, Stage};
     use std::io::{self, Write};
@@ -851,6 +853,35 @@ async fn rim_final_evidence_case(fail_write: bool, fail_sync: bool) {
         |_| std::future::ready(AuditOutcome::UnexpectedMessage),
     ));
 
+    // Kernel counts are synthetic; all user-space endpoints are real worker
+    // snapshots, including the deterministic blocked write below.
+    let identity = InfoIdentity {
+        boot_id: uuid::Uuid::new_v4(), daemon_instance: uuid::Uuid::new_v4(),
+    };
+    let counts = |sent_ok| KernelInfoCounts {
+        eligible: sent_ok, sent_ok, context_alloc_failed: 0, no_receiver: 0,
+        skb_alloc_failed: 0, encode_failed: 0, unicast_failed: 0,
+    };
+    let capture = |session: &NetlinkSession<(), ()>, sent: u64, stamp: u64| {
+        let started_at = Instant::now();
+        let rx = session.progress().rx;
+        let audit = monitor.snapshot().info_counts;
+        let evidence = manager.info_progress().map_err(|e| e.to_string());
+        InfoSnapshot {
+            identity, started_at, finished_at: Instant::now(),
+            finished_at_utc: chrono::Utc::now(),
+            kernel: Ok(KernelInfoStatus {
+                schema_version: INFO_STATUS_SCHEMA_V2, epoch: 6, daemon_ready: true,
+                rx_portid: 50, generation: 1, begin_ns: stamp, end_ns: stamp + 1,
+                ticket_consumed: counts(0), ticket_expired: counts(0),
+                epoch_mismatch: counts(0), rim_final: Some(counts(sent)),
+            }),
+            rx, audit, evidence,
+        }
+    };
+    let mut view = InfoHealthView::default();
+    assert_eq!(view.history.observe(capture(&session, 0, 10)), SamplingStatus::Baseline);
+
     let mut explicit = rim_final::test_event();
     explicit.event_id = 1;
     let mut owner = explicit.clone();
@@ -885,13 +916,61 @@ async fn rim_final_evidence_case(fail_write: bool, fail_sync: bool) {
             && e.admitted == 3 && e.queued == 2 && e.written == 0
     }).await;
 
+    let stalled_sample = capture(&session, 3, 20);
+    let now = stalled_sample.finished_at;
+    assert_eq!(view.history.observe(stalled_sample), SamplingStatus::Interval);
+    let stalled = view.history.interval.unwrap().rim_final.unwrap();
+    assert_eq!(stalled.kernel.sent_ok, 3);
+    assert_eq!(stalled.rx.completed, 3);
+    assert_eq!(stalled.receive_unconfirmed, 0);
+    assert_eq!(stalled.pending_after.rx, 0);
+    assert_eq!(stalled.pending_after.audit, 1);
+    assert_eq!(stalled.pending_after.evidence_admission, 1);
+    assert_eq!(stalled.pending_after.evidence_write, 2);
+    assert_eq!(stalled.evidence.written, 0);
+    assert_eq!(stalled.evidence.write_failed, 0);
+    let json: serde_json::Value = serde_json::from_str(&view.render(now, 6).unwrap()).unwrap();
+    assert_eq!(json["fresh"], true);
+    assert_eq!(json["interval"]["rim_final"]["pending_after"]["evidence_write"], 2);
+
     // The third handoff is pending, not lost or written. Release only after
     // the bounded queue is full; no further events are required for recovery.
     release.send(()).unwrap();
     until(deadline, || {
         let e = manager.info_progress().unwrap().rim_final;
-        e.written + e.write_failed == 3
+        let a = monitor.snapshot().info_counts.rim_final;
+        e.written + e.write_failed == 3 && a.evidence_queued == 3
     }).await;
+    let recovered = capture(&session, 3, 30);
+    let now = recovered.finished_at;
+    assert_eq!(view.history.observe(recovered), SamplingStatus::Interval);
+    let delta = view.history.interval.unwrap().rim_final.unwrap();
+    assert_eq!(delta.kernel.sent_ok, 0);
+    assert_eq!(delta.pending_before, stalled.pending_after);
+    assert_eq!(delta.audit_pending_change, -1);
+    assert_eq!(delta.evidence_admission_pending_change, -1);
+    assert_eq!(delta.evidence_write_pending_change, -2);
+    assert_eq!(delta.evidence.written, 3 - u64::from(fail_write));
+    assert_eq!(delta.evidence.write_failed, u64::from(fail_write));
+    let total = view.history.since_baseline.unwrap().rim_final.unwrap();
+    assert_eq!(total.kernel.sent_ok, 3);
+    assert_eq!(total.rx.observed, 3);
+    assert_eq!(total.audit.evidence_queued, 3);
+    assert_eq!(total.evidence.queued, 3);
+    assert_eq!(total.evidence.written + total.evidence.write_failed, 3);
+    assert_eq!(total.audit.correlation_matched + total.audit.correlation_missing, 0);
+    for n in [total.kernel_unresolved_change, total.receive_unconfirmed,
+        total.rx_pending_change, total.audit_handoff_difference, total.audit_pending_change,
+        total.evidence_handoff_difference, total.evidence_admission_pending_change,
+        total.evidence_write_pending_change, total.pending_after.rx, total.pending_after.audit,
+        total.pending_after.evidence_admission, total.pending_after.evidence_write] {
+        assert_eq!(n, 0);
+    }
+    let json: serde_json::Value = serde_json::from_str(&view.render(now, 6).unwrap()).unwrap();
+    assert_eq!(json["since_baseline"]["rim_final"]["evidence"]["written"], 3 - u64::from(fail_write));
+    assert_eq!(json["since_baseline"]["rim_final"]["evidence"]["write_failed"], u64::from(fail_write));
+    assert_eq!(json["since_baseline"]["ticket_consumed"]["kernel"]["sent_ok"], 0);
+
 
     session.begin_shutdown(deadline).unwrap();
     until(deadline, || session.poll().rx.requests.is_drained()).await;

@@ -95,6 +95,7 @@ struct HealthReport<'a> {
     since_baseline_endpoint_gap_ms: Option<u128>,
     counter_scopes: &'static str,
     accounting_limitations: &'static str,
+    rim_final_correlation: &'static str,
 }
 
 impl InfoHealthView {
@@ -156,7 +157,8 @@ impl InfoHealthView {
                 .and_then(|_| history.baseline.as_ref())
                 .and_then(|s| gap(s.finished_at)),
             counter_scopes: "Kernel counters are boot-lifetime; RX, Audit and Evidence counters are daemon-worker lifetime. Deltas compare validated endpoints within one boot, daemon instance and registration.",
-            accounting_limitations: "Live snapshots are not atomic across stages. Signed residuals are unconfirmed differences, not loss counts. Do not sum failures across stages. Correlation misses are not evidence loss. Evidence written is not fsync confirmation.",
+            accounting_limitations: "Live snapshots are not atomic across stages. Signed residuals are unconfirmed differences, not loss counts. Do not sum failures across stages. Correlation misses are not evidence loss. Evidence written is not fsync confirmation. RIM_FINAL interval is null with INFO_STATUS v1; local counters alone do not establish Kernel delivery. The RIM_FINAL counters do not establish per-event or policy/final correlation.",
+            rim_final_correlation: "not_applicable_online",
         })
     }
 }

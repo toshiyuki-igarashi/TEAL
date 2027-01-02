@@ -178,6 +178,9 @@ pub struct InfoInterval {
     pub ticket_consumed: InfoClassDelta,
     pub ticket_expired: InfoClassDelta,
     pub epoch_mismatch: InfoClassDelta,
+    /// None on INFO_STATUS v1: Kernel RIM_FINAL counters are unavailable.
+    /// Online ticket correlation is not applicable to this class.
+    pub rim_final: Option<InfoClassDelta>,
     /// Recognized but unclassifiable INFO. Separate from subtype residuals.
     pub malformed: InfoRxCounts,
     pub unexpected_family: u64,
@@ -289,8 +292,7 @@ fn compare_inner(
         return Err(NotReady);
     }
     // Preserve the existing three-class interval math on both schemas.
-    // Do not compare endpoints across a schema boundary, or derive any
-    // RIM_FINAL delta until its RX/Audit/Evidence accounting is integrated.
+    // RIM_FINAL requires two v2 endpoints; never compare across schemas.
     if k0.schema_version != k1.schema_version {
         return Err(SchemaChanged);
     }
@@ -312,12 +314,26 @@ fn compare_inner(
             )
         };
     }
+    let rim_final = match (k0.rim_final, k1.rim_final) {
+        (Some(before), Some(after)) => Some(class_delta(
+            kernel_delta(before, after)?,
+            rx_delta(old.rx.info_counts.rim_final, new.rx.info_counts.rim_final)?,
+            audit_delta(old.audit.rim_final, new.audit.rim_final)?,
+            evidence_delta(e0.rim_final, e1.rim_final)?,
+            local_pending(old.rx.info_counts.rim_final, old.audit.rim_final, e0.rim_final),
+            local_pending(new.rx.info_counts.rim_final, new.audit.rim_final, e1.rim_final),
+        )),
+        (None, None) => None,
+        // The schema checks above normally reject this combination.
+        _ => return Err(UnsupportedSchema),
+    };
     Ok(InfoInterval {
         identity: old.identity, generation: k0.generation, rx_portid: k0.rx_portid,
         start_epoch: k0.epoch, end_epoch: k1.epoch,
         ticket_consumed: class!(ticket_consumed),
         ticket_expired: class!(ticket_expired),
         epoch_mismatch: class!(epoch_mismatch),
+        rim_final,
         malformed: rx_delta(old.rx.info_counts.malformed, new.rx.info_counts.malformed)?,
         unexpected_family: difference(old.rx.info_counts.unexpected_family,
             new.rx.info_counts.unexpected_family, "unexpected_family")?,
@@ -656,7 +672,10 @@ mod tests {
         a.kernel.as_mut().unwrap().rim_final = Some(kernel_counts(2));
         assert_eq!(compare(&a, &b), Err(ComparisonError::UnsupportedSchema));
         a.kernel.as_mut().unwrap().schema_version = 2;
-        assert_eq!(compare(&a, &b).unwrap(), legacy);
+        let mut extended = compare(&a, &b).unwrap();
+        assert_eq!(extended.rim_final.take().unwrap().kernel.sent_ok, 1);
+        assert!(legacy.rim_final.is_none());
+        assert_eq!(extended, legacy);
     }
 
     #[test]
@@ -681,7 +700,8 @@ mod tests {
         let r = health_json(&view, d.finished_at, 3);
         assert_eq!(r["latest_valid"]["kernel"]["rim_final"]["eligible"], 1);
         assert_eq!(r["interval"]["ticket_consumed"]["kernel"]["sent_ok"], 1);
-        assert!(r["interval"].get("rim_final").is_none());
+        assert_eq!(r["interval"]["rim_final"]["kernel"]["sent_ok"], 1);
+        assert_eq!(r["since_baseline"]["rim_final"]["kernel"]["sent_ok"], 1);
         let mut e = next_sample(&d, 804);
         e.kernel.as_mut().unwrap().schema_version = 1;
         e.kernel.as_mut().unwrap().rim_final = None;
@@ -690,6 +710,186 @@ mod tests {
         let r = health_json(&view, e.finished_at, 3);
         assert!(r["baseline"]["kernel"]["rim_final"].is_null());
         assert!(r["interval"].is_null());
+    }
+
+    fn rim_pair() -> (InfoSnapshot, InfoSnapshot) {
+        let (mut a, mut b) = pair();
+        for snapshot in [&mut a, &mut b] {
+            let kernel = snapshot.kernel.as_mut().unwrap();
+            kernel.schema_version = 2;
+            kernel.rim_final = Some(kernel_counts(0));
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn c6a3c3c3d_v1_unavailable_differs_from_v2_zero_in_report() {
+        let (a, b) = pair();
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        assert_eq!(view.history.observe(b.clone()), SamplingStatus::Interval);
+        let legacy = health_json(&view, b.finished_at, 3);
+        assert_eq!(legacy["schema_version"], 1);
+        assert!(legacy["latest_valid"]["kernel"]["rim_final"].is_null());
+        assert_eq!(legacy["latest_valid"]["rx"]["rim_final"]["observed"], 0);
+        assert!(legacy["interval"]["rim_final"].is_null());
+        assert!(legacy["since_baseline"]["rim_final"].is_null());
+
+        let (a, b) = rim_pair();
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        assert_eq!(view.history.observe(b.clone()), SamplingStatus::Interval);
+        let v2 = health_json(&view, b.finished_at, 3);
+        assert_eq!(v2["schema_version"], 1);
+        assert_eq!(v2["rim_final_correlation"], "not_applicable_online");
+        assert_eq!(v2["latest_valid"]["kernel"]["rim_final"]["eligible"], 0);
+        assert_eq!(v2["interval"]["rim_final"]["kernel"]["sent_ok"], 0);
+        assert_eq!(v2["since_baseline"]["rim_final"]["evidence"]["written"], 0);
+    }
+
+    #[test]
+    fn c6a3c3c3d_failures_separate_from_pending_and_unconfirmed_delivery() {
+        let (a, mut b) = rim_pair();
+        b.kernel.as_mut().unwrap().rim_final = Some(KernelInfoCounts {
+            eligible: 15, sent_ok: 10, context_alloc_failed: 1, no_receiver: 1,
+            skb_alloc_failed: 1, encode_failed: 1, unicast_failed: 1,
+        });
+        b.rx.info_counts.rim_final = InfoRxCounts {
+            observed: 9, admitted: 7, completed: 5, failed: 1, abandoned: 1,
+            after_boundary: 1, admission_failed: 1,
+        };
+        b.audit.rim_final = InfoAuditCounts {
+            admitted: 5, evidence_queued: 3, failed: 1, abandoned: 1,
+            ..Default::default()
+        };
+        b.evidence.as_mut().unwrap().rim_final = InfoEvidenceCounts {
+            admitted: 4, queued: 3, written: 1, queue_failed: 1, write_failed: 1,
+            abandoned_before_queue: 0, abandoned_after_queue: 1,
+        };
+        b.rx.info_counts.malformed.observed = 1;
+        b.rx.overrun_events = 1;
+        let interval = compare(&a, &b).unwrap();
+        let d = interval.rim_final.unwrap();
+        assert_eq!(d.kernel, b.kernel.as_ref().unwrap().rim_final.unwrap());
+        assert_eq!(d.rx, b.rx.info_counts.rim_final);
+        assert_eq!(d.audit, b.audit.rim_final);
+        assert_eq!(d.evidence, b.evidence.as_ref().unwrap().rim_final);
+        assert_eq!(d.kernel_known_failed, 5);
+        assert_eq!(d.receive_unconfirmed, 1);
+        assert_eq!(d.audit.correlation_matched + d.audit.correlation_missing, 0);
+        for n in [d.kernel_unresolved_change, d.rx_pending_change,
+            d.audit_handoff_difference, d.audit_pending_change,
+            d.evidence_handoff_difference, d.evidence_admission_pending_change,
+            d.evidence_write_pending_change, d.pending_after.rx, d.pending_after.audit,
+            d.pending_after.evidence_admission, d.pending_after.evidence_write] {
+            assert_eq!(n, 0);
+        }
+        assert_eq!(interval.malformed.observed, 1);
+        assert_eq!(interval.overrun_events, 1);
+        assert_eq!(interval.ticket_consumed.kernel.sent_ok, 0);
+        assert_eq!(interval.ticket_expired.rx.observed, 0);
+        assert_eq!(interval.epoch_mismatch.evidence.written, 0);
+    }
+
+    #[test]
+    fn c6a3c3c3d_rim_counter_decreases_rebase_every_stage() {
+        for stage in 0..4 {
+            let (mut a, b) = rim_pair();
+            let field = match stage {
+                0 => {
+                    a.kernel.as_mut().unwrap().rim_final.as_mut().unwrap().sent_ok = 1;
+                    "KernelInfoCounts.sent_ok"
+                }
+                1 => {
+                    a.rx.info_counts.rim_final.admission_failed = 1;
+                    "InfoRxCounts.admission_failed"
+                }
+                2 => {
+                    a.audit.rim_final.abandoned = 1;
+                    "InfoAuditCounts.abandoned"
+                }
+                _ => {
+                    a.evidence.as_mut().unwrap().rim_final.write_failed = 1;
+                    "InfoEvidenceCounts.write_failed"
+                }
+            };
+            let mut history = InfoHistory::default();
+            assert_eq!(history.observe(a), SamplingStatus::Baseline);
+            assert_eq!(history.observe(b), SamplingStatus::Rebased(
+                ComparisonError::CounterDecreased(field)));
+            assert!(history.interval.is_none() && history.since_baseline.is_none());
+        }
+    }
+
+    #[test]
+    fn c6a3c3c3d_rim_counter_saturation_rejects_endpoint_every_stage() {
+        for stage in 0..4 {
+            let (a, mut b) = rim_pair();
+            match stage {
+                0 => b.kernel.as_mut().unwrap().rim_final.as_mut().unwrap().eligible = u64::MAX,
+                1 => b.rx.info_counts.rim_final.completed = u64::MAX,
+                2 => b.audit.rim_final.failed = u64::MAX,
+                _ => b.evidence.as_mut().unwrap().rim_final.written = u64::MAX,
+            }
+            let mut history = InfoHistory::default();
+            assert_eq!(history.observe(a.clone()), SamplingStatus::Baseline);
+            assert_eq!(history.observe(b),
+                SamplingStatus::Unavailable(ComparisonError::CounterExhausted));
+            assert_eq!(history.last_valid.as_ref().unwrap().finished_at, a.finished_at);
+            assert!(history.interval.is_none());
+        }
+    }
+
+    #[test]
+    fn c6a3c3c3d_rim_history_epoch_and_registration_boundaries() {
+        let (a, mut b) = rim_pair();
+        b.kernel.as_mut().unwrap().epoch = 4;
+        b.kernel.as_mut().unwrap().rim_final = Some(kernel_counts(5));
+        let mut view = InfoHealthView::default();
+        view.history.observe(a);
+        assert_eq!(view.history.observe(b.clone()), SamplingStatus::Interval);
+        let d = view.history.interval.unwrap();
+        assert_eq!((d.start_epoch, d.end_epoch), (3, 4));
+        assert_eq!(d.rim_final.unwrap().receive_unconfirmed, 5);
+        let mut failed = next_sample(&b, 800);
+        failed.kernel = Err("injected timeout".into());
+        assert_eq!(view.history.observe(failed.clone()),
+            SamplingStatus::Unavailable(ComparisonError::KernelUnavailable));
+        let r = health_json(&view, failed.finished_at, 4);
+        assert_eq!(r["fresh"], false);
+        assert_eq!(r["interval"]["rim_final"]["receive_unconfirmed"], 5);
+
+        let mut c = next_sample(&b, 800);
+        c.started_at += Duration::from_millis(20);
+        c.finished_at += Duration::from_millis(20);
+        c.kernel.as_mut().unwrap().begin_ns += 20;
+        c.kernel.as_mut().unwrap().end_ns += 20;
+        c.rx.info_counts.rim_final = InfoRxCounts {
+            observed: 5, admitted: 5, completed: 5, ..Default::default()
+        };
+        c.audit.rim_final = InfoAuditCounts {
+            admitted: 5, evidence_queued: 5, ..Default::default()
+        };
+        c.evidence.as_mut().unwrap().rim_final = InfoEvidenceCounts {
+            admitted: 5, queued: 5, written: 5, ..Default::default()
+        };
+        assert_eq!(view.history.observe(c.clone()), SamplingStatus::Interval);
+        let r = health_json(&view, c.finished_at, 4);
+        assert_eq!(r["fresh"], true);
+        assert_eq!(r["interval"]["rim_final"]["receive_unconfirmed"], -5);
+        assert_eq!(r["since_baseline"]["rim_final"]["receive_unconfirmed"], 0);
+        assert_eq!(r["since_baseline"]["rim_final"]["evidence"]["written"], 5);
+
+        let mut d = next_sample(&c, 800);
+        d.kernel.as_mut().unwrap().generation += 1;
+        assert_eq!(view.history.observe(d.clone()),
+            SamplingStatus::Rebased(ComparisonError::DifferentRegistration));
+        let r = health_json(&view, d.finished_at, 4);
+        assert!(r["interval"].is_null() && r["since_baseline"].is_null());
+        let mut e = next_sample(&d, 800);
+        e.identity.daemon_instance = Uuid::new_v4();
+        assert_eq!(view.history.observe(e),
+            SamplingStatus::Rebased(ComparisonError::DifferentInstance));
     }
 
     #[test]
