@@ -1,0 +1,14 @@
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+index c783207..3e47018 100644
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -1592,6 +1592,9 @@ restart:
+ 	}
+ 
+ 	err = security_unix_stream_connect(sk, other, newsk);
++	/* The same invocation owns scope; both UNIX state locks are held. */
++	if (!err)
++		err = teal_rim_scope_commit(scope, sk, other);
+ 	if (err) {
+ 		unix_state_unlock(sk);
+ 		goto out_unlock;

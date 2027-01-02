@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct socket;
+struct sock;
 struct sockaddr;
 struct teal_rim_proof;
 
@@ -24,6 +25,9 @@ struct teal_rim_connect_scope {
 void teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
 			  const struct socket *sock,
 			  const struct sockaddr *address, int addrlen);
+/* Called after standard LSM approval with both UNIX state locks held. */
+int teal_rim_scope_commit(struct teal_rim_connect_scope *scope,
+                          struct sock *client, struct sock *other);
 void teal_rim_scope_end(struct teal_rim_connect_scope *scope);
 #else
 static inline void
@@ -31,6 +35,12 @@ teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
 		     const struct socket *sock,
 		     const struct sockaddr *address, int addrlen)
 {
+}
+static inline int
+teal_rim_scope_commit(struct teal_rim_connect_scope *scope,
+                      struct sock *client, struct sock *other)
+{
+	return 0;
 }
 static inline void teal_rim_scope_end(struct teal_rim_connect_scope *scope)
 {

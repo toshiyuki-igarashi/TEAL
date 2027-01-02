@@ -27,3 +27,29 @@ Patch files retain unified-diff context whitespace. The local
 `.gitattributes` excludes patch text from ordinary repository whitespace
 checks; the applied Linux source delta must still pass its own checks.
 Do not use whitespace-fixing options that modify the nested patch.
+
+## 0002: CONNECT invocation-local final commit (C6a3c2c)
+
+Apply only after 0001, in numeric order:
+
+- Base (0001-applied) `net/unix/af_unix.c` SHA-256:
+  `928976d33091dee47dea7ec1dba661ed4fe20f54570d76957748b9ade10cd1bf`
+- Patched `net/unix/af_unix.c` SHA-256:
+  `c33f1bb35b961ad4516807a04c51a26462c7108c38db7f760f816282d4daa213`
+
+Copy the matching TEAL header and LSM source. The three-line addition
+passes the actual client, listener and owning invocation to TEAL after
+the existing LSM hook succeeds, before the original connection state
+updates. The same error path releases the UNIX state locks and performs
+normal Linux cleanup. Neither the standard LSM interface nor shared
+kernel structures change. TEAL-disabled builds use a no-op inline stub.
+
+The final check nests daemon_state_lock inside the existing listener and
+client UNIX state locks. It does not allocate, perform VFS lookup, wait,
+send Netlink messages, log or release references. References are released
+by the 0001 wrapper after all UNIX state locks are released.
+
+C6a3c2c intentionally leaves the live bridge inactive in the TEAL source.
+Enable only with dedicated early authorization, ordinary-route exclusion,
+notification-owner handling and compatibility validation in C6a3c3.
+This patch alone does not close the management socket alias gap.

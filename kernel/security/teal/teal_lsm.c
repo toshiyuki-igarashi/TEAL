@@ -2328,7 +2328,7 @@ struct teal_rim_peer {
     const struct inode *inode;
 };
 
-/* Future late-hook helper. Caller must hold the live listener reference
+/* Late-hook helper. Caller must hold the live listener reference
  * and its state lock. It borrows the path's inode; the returned pointer
  * must not escape that lifetime without a separate reference.
  *
@@ -2336,8 +2336,8 @@ struct teal_rim_peer {
  * A recognized management role with a missing/invalid inode is kept
  * distinct from an ordinary peer.
  *
- * C6a3a does NOT register the late hook: this helper is exercised by KUnit
- * only until the request binding and explicit approval are integrated.
+ * The invocation-local commit bridge uses this while AF_UNIX owns
+ * both state locks. No shared task or socket blob is needed.
  */
 static inline struct teal_rim_peer
 teal_rim_peer_identity(const struct sock *other)
@@ -2652,7 +2652,8 @@ teal_rim_proof_consume(struct teal_rim_proof *proof, const void *scope,
 }
 
 /* Sample the existing runtime latch under its publication lock.
- * A future late-hook caller must establish lock ordering before use.
+ * The late commit nests this lock inside the two UNIX state locks.
+ * No daemon-state locked path may acquire UNIX state locks.
  */
 static inline struct teal_rim_runtime teal_rim_runtime_locked(void)
 {
@@ -2996,6 +2997,135 @@ out_fail:
     kfree(req);
     return rc;
 }
+
+/* Explicit commit outcomes, distinct from the earlier policy decision.
+ * A later diagnostic stage can retain the result in the invocation
+ * for reporting after the locks are released. No INFO, allocation,
+ * VFS lookup or logging here.
+ */
+enum teal_rim_commit_result {
+    TEAL_RIM_COMMIT_BYPASS,
+    TEAL_RIM_COMMIT_ALLOW,
+    TEAL_RIM_COMMIT_DENY_UNKNOWN,
+    TEAL_RIM_COMMIT_DENY_RUNTIME,
+    TEAL_RIM_COMMIT_DENY_ROLE,
+    TEAL_RIM_COMMIT_DENY_PROOF,
+    TEAL_RIM_COMMIT_DENY_IDENTITY,
+};
+
+static bool teal_rim_commit_needed(const struct teal_rim_connect_scope *scope,
+                                   struct teal_rim_peer peer)
+{
+    /* Only a positively identified non-management peer, with no
+     * management request or proof, can take the ordinary path.
+     */
+    return peer.role != TEAL_RIM_NONE ||
+           (scope && (teal_rim_is_management(scope->requested_role) ||
+                      scope->proof));
+}
+
+/* Pure final gate: caller owns the invocation and holds daemon_state_lock
+ * plus both UNIX state locks; peer.inode is borrowed from the live peer.
+ * Every attempted protected commit invalidates any attached proof.
+ * Stable AUDIT and explicit TEAL disable preserve non-enforcement, but
+ * cannot preserve a proof. A transition is not a stable AUDIT state.
+ */
+static enum teal_rim_commit_result
+teal_rim_commit_peer(struct teal_rim_connect_scope *scope,
+                      const struct task_struct *task,
+                      const struct sock *client, const struct cred *cred,
+                      struct teal_rim_peer peer,
+                      const struct teal_rim_runtime *runtime,
+                      bool available, bool disabled)
+{
+    enum teal_rim_commit_result result;
+
+    if (!teal_rim_commit_needed(scope, peer))
+        return TEAL_RIM_COMMIT_BYPASS;
+
+    if (disabled || (!runtime->enforce && !runtime->transitioning))
+        result = TEAL_RIM_COMMIT_BYPASS;
+    else if (peer.role == TEAL_RIM_UNKNOWN ||
+             (teal_rim_is_management(peer.role) && !peer.inode))
+        result = TEAL_RIM_COMMIT_DENY_UNKNOWN;
+    else if (!available || !teal_rim_runtime_stable(runtime))
+        result = TEAL_RIM_COMMIT_DENY_RUNTIME;
+    else if (!scope || !teal_rim_is_management(peer.role) ||
+             scope->requested_role != peer.role)
+        result = TEAL_RIM_COMMIT_DENY_ROLE;
+    else if (!teal_rim_scope_context_matches(scope, client, task, cred))
+        result = TEAL_RIM_COMMIT_DENY_PROOF;
+    else if (scope->proof->inode != peer.inode)
+        result = TEAL_RIM_COMMIT_DENY_IDENTITY;
+    else if (teal_rim_proof_consume(scope->proof, scope, task, client, cred,
+                                     peer, runtime))
+        result = TEAL_RIM_COMMIT_ALLOW;
+    else
+        result = TEAL_RIM_COMMIT_DENY_PROOF;
+
+    teal_rim_scope_spend(scope);
+    return result;
+}
+
+static int teal_rim_commit_to_rc(enum teal_rim_commit_result result)
+{
+    return result == TEAL_RIM_COMMIT_BYPASS ||
+           result == TEAL_RIM_COMMIT_ALLOW ? 0 : -EACCES;
+}
+
+/* AF_UNIX holds other then client state locks, as well as a live reference
+ * to other, immediately after security_unix_stream_connect succeeds.
+ * Take the daemon state lock only for protected/unknown peers or when an
+ * invocation has a management candidate. No ctl, ticket or Guard lock.
+ * The commit linearizes before a subsequent runtime publication, just
+ * like the existing ticket commit. Reference cleanup stays in scope_end.
+ */
+static int teal_rim_scope_commit_live(struct teal_rim_connect_scope *scope,
+                                      struct sock *client, struct sock *other)
+{
+    struct teal_rim_peer peer;
+    struct teal_rim_runtime runtime;
+    enum teal_rim_commit_result result;
+    unsigned long flags;
+
+    /* unix_stream_connect also serves SOCK_SEQPACKET; this RIM scope is
+     * strictly AF_UNIX STREAM. Preserve other socket types.
+     */
+    if (!client || !other)
+        return -EACCES;
+    if (client->sk_family != AF_UNIX || client->sk_type != SOCK_STREAM)
+        return 0;
+
+    lockdep_assert_held(&unix_sk(other)->lock);
+    lockdep_assert_held(&unix_sk(client)->lock);
+    peer = teal_rim_peer_identity(other);
+    if (!teal_rim_commit_needed(scope, peer))
+        return 0;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    result = teal_rim_commit_peer(scope, current, client, current_cred(),
+                                  peer, &runtime, teal_rim_available_locked(),
+                                  teal_is_disabled());
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    return teal_rim_commit_to_rc(result);
+}
+
+/* C6a3c2c installs the final invocation-local bridge but leaves it dormant.
+ * C6a3c3 must enable this as a single change with dedicated early request
+ * issuance, ordinary-route exclusion, and the authenticated NOTIFY owner
+ * path. This is a source-level staging constant, not a runtime bypass.
+ */
+#define TEAL_RIM_ENFORCEMENT_ACTIVE 0
+
+int teal_rim_scope_commit(struct teal_rim_connect_scope *scope,
+                          struct sock *client, struct sock *other)
+{
+    if (!TEAL_RIM_ENFORCEMENT_ACTIVE)
+        return 0;
+    return teal_rim_scope_commit_live(scope, client, other);
+}
+EXPORT_SYMBOL_GPL(teal_rim_scope_commit);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 static void teal_approve_epoch_status_kunit(struct kunit *test)
@@ -3947,7 +4077,154 @@ static void teal_c6a3c2b_rim_request_kunit(struct kunit *test)
     }
 }
 
+static void teal_c6a3c2c_rim_commit_kunit(struct kunit *test)
+{
+    struct teal_rim_connect_scope scope = { }, *actual_scope;
+    const struct teal_rim_runtime ready = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+    };
+    struct teal_rim_runtime runtime;
+    struct teal_rim_proof proof, candidate;
+    struct teal_rim_peer peer;
+    struct inode *inode, *replacement;
+    struct super_block *sb;
+    struct sock *client, *different_client;
+    const struct task_struct *actual_task;
+    const struct cred *actual_cred;
+    bool available, disabled;
+    enum teal_rim_commit_result result;
+    static const enum teal_rim_commit_result expected[] = {
+        TEAL_RIM_COMMIT_ALLOW,         /* 0 */
+        TEAL_RIM_COMMIT_DENY_IDENTITY, /* same numeric ID, new inode */
+        TEAL_RIM_COMMIT_DENY_ROLE,     /* different managed peer */
+        TEAL_RIM_COMMIT_DENY_ROLE,     /* management request -> ordinary */
+        TEAL_RIM_COMMIT_DENY_UNKNOWN,  /* missing live inode */
+        TEAL_RIM_COMMIT_DENY_UNKNOWN,  /* unknown listener */
+        TEAL_RIM_COMMIT_DENY_ROLE,     /* missing invocation */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* missing proof */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* IDENTIFIED only */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* PREPARED only */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* stale epoch */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* stale generation */
+        TEAL_RIM_COMMIT_DENY_RUNTIME,  /* READY closed */
+        TEAL_RIM_COMMIT_DENY_RUNTIME,  /* transitioning */
+        TEAL_RIM_COMMIT_DENY_RUNTIME,  /* daemon unavailable */
+        TEAL_RIM_COMMIT_BYPASS,        /* stable AUDIT */
+        TEAL_RIM_COMMIT_DENY_RUNTIME,  /* transitioning into AUDIT */
+        TEAL_RIM_COMMIT_BYPASS,        /* explicit disable */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* different client */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* different task */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* different cred */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* scope closed */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* capture failed */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* invalid request ID */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* spent proof */
+        TEAL_RIM_COMMIT_DENY_PROOF,    /* wrong owning scope */
+        TEAL_RIM_COMMIT_DENY_ROLE,     /* alias, no canonical request */
+    };
+    int role;
+    size_t i;
+
+    inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+    replacement = kunit_kzalloc(test, sizeof(*replacement), GFP_KERNEL);
+    sb = kunit_kzalloc(test, sizeof(*sb), GFP_KERNEL);
+    client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+    different_client = kunit_kzalloc(test, sizeof(*different_client), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, inode);
+    KUNIT_ASSERT_NOT_NULL(test, replacement);
+    KUNIT_ASSERT_NOT_NULL(test, sb);
+    KUNIT_ASSERT_NOT_NULL(test, client);
+    KUNIT_ASSERT_NOT_NULL(test, different_client);
+    inode->i_sb = replacement->i_sb = sb;
+    inode->i_ino = replacement->i_ino = 100;
+    inode->i_mode = replacement->i_mode = S_IFSOCK;
+
+    /* All three roles, synthetic private objects: no real reference
+     * ownership, locks or network operations are exercised by this test.
+     */
+    for (role = TEAL_RIM_ADMIN; role <= TEAL_RIM_NOTIFY; role++) {
+        candidate = (struct teal_rim_proof) {
+            .state = TEAL_RIM_PROOF_ARMED, .scope = &scope,
+            .role = role, .task = current, .cred = current_cred(),
+            .client = client, .inode = inode,
+            .stamp = { .request_id = 101, .epoch = 9, .generation = 7 },
+        };
+        for (i = 0; i < ARRAY_SIZE(expected); i++) {
+            scope = (struct teal_rim_connect_scope) {
+                .begun = true, .requested_role = role, .proof = &proof,
+            };
+            actual_scope = &scope;
+            proof = candidate;
+            peer = (struct teal_rim_peer) { .role = role, .inode = inode };
+            runtime = ready;
+            available = true;
+            disabled = false;
+            actual_task = current;
+            actual_cred = current_cred();
+            switch (i) {
+            case 1: peer.inode = replacement; break;
+            case 2: peer.role = role == TEAL_RIM_ADMIN ?
+                                TEAL_RIM_PAM : TEAL_RIM_ADMIN; break;
+            case 3: peer.role = TEAL_RIM_NONE; break;
+            case 4: peer.inode = NULL; break;
+            case 5: peer.role = TEAL_RIM_UNKNOWN; break;
+            case 6: actual_scope = NULL; break;
+            case 7: scope.proof = NULL; break;
+            case 8: proof.state = TEAL_RIM_PROOF_IDENTIFIED; break;
+            case 9: proof.state = TEAL_RIM_PROOF_PREPARED; break;
+            case 10: runtime.epoch++; break;
+            case 11: runtime.generation++; break;
+            case 12: runtime.ready = false; break;
+            case 13: runtime.transitioning = true; break;
+            case 14: available = false; break;
+            case 15: runtime.enforce = false; break;
+            case 16: runtime.enforce = false;
+                     runtime.transitioning = true; break;
+            case 17: disabled = true; break;
+            case 18: proof.client = different_client; break;
+            case 19: actual_task = NULL; break;
+            case 20: actual_cred = NULL; break;
+            case 21: scope.closed = true; break;
+            case 22: scope.capture_status = -ESTALE; break;
+            case 23: proof.stamp.request_id = 0; break;
+            case 24: proof.state = TEAL_RIM_PROOF_SPENT; break;
+            case 25: proof.scope = &candidate; break;
+            case 26: scope.requested_role = TEAL_RIM_NONE;
+                     scope.proof = NULL; break;
+            }
+            result = teal_rim_commit_peer(actual_scope, actual_task,
+                       client, actual_cred, peer, &runtime, available, disabled);
+            KUNIT_EXPECT_EQ(test, result, expected[i]);
+            KUNIT_EXPECT_EQ(test, teal_rim_commit_to_rc(result),
+                     i == 0 || i == 15 || i == 17 ? 0 : -EACCES);
+            if (actual_scope && scope.proof)
+                KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+            if (i == 0)
+                KUNIT_EXPECT_EQ(test,
+                    teal_rim_commit_peer(&scope, current, client, current_cred(),
+                                          peer, &ready, true, false),
+                    TEAL_RIM_COMMIT_DENY_PROOF);
+        }
+    }
+
+    peer = (struct teal_rim_peer) { .role = TEAL_RIM_NONE };
+    scope = (struct teal_rim_connect_scope) { .begun = true };
+    KUNIT_EXPECT_FALSE(test, teal_rim_commit_needed(&scope, peer));
+    runtime = ready;
+    runtime.transitioning = true;
+    KUNIT_EXPECT_EQ(test, teal_rim_commit_peer(&scope, current, client,
+                      current_cred(), peer, &runtime, false, false),
+                    TEAL_RIM_COMMIT_BYPASS);
+    KUNIT_EXPECT_EQ(test, teal_rim_commit_peer(NULL, current, client,
+                      current_cred(), peer, &ready, false, false),
+                    TEAL_RIM_COMMIT_BYPASS);
+
+    /* The production bridge in this phase must not enforce anything. */
+    KUNIT_EXPECT_EQ(test, teal_rim_scope_commit(NULL, NULL, NULL), 0);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c2c_rim_commit_kunit),
     KUNIT_CASE(teal_c6a3c2b_rim_request_kunit),
     KUNIT_CASE(teal_c6a3c2a_candidate_kunit),
     KUNIT_CASE(teal_c6a3c1_scope_kunit),
