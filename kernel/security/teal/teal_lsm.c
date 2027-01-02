@@ -2430,6 +2430,145 @@ struct teal_rim_runtime {
     bool current_owner; /* sampled with generation under daemon_state_lock */
 };
 
+/* C6a3c3c2a: invocation-local observations only. No INFO publication,
+ * counters, allocation or authorization decisions in these helpers.
+ */
+static struct teal_rim_final_runtime
+teal_rim_final_runtime(const struct teal_rim_runtime *runtime, u32 portid,
+                       bool disabled)
+{
+    return (struct teal_rim_final_runtime) {
+        .generation = runtime->generation, .epoch = runtime->epoch,
+        .rx_portid = portid, .enforce = runtime->enforce,
+        .ready = runtime->ready, .transitioning = runtime->transitioning,
+        .disabled = disabled,
+    };
+}
+
+static bool teal_rim_final_select(struct teal_rim_connect_scope *scope,
+                                  const struct teal_rim_runtime *runtime,
+                                  u32 portid, bool disabled,
+                                  bool admission, int route)
+{
+    struct teal_rim_final_snapshot *a;
+
+    if (!scope || !scope->begun || scope->closed || disabled)
+        return false;
+    a = &scope->audit;
+    if (a->selected || a->sealed)
+        return false;
+    a->selected = true;
+    a->requested_role = scope->requested_role;
+    a->selection = teal_rim_final_runtime(runtime, portid, disabled);
+    a->admission_observed = admission;
+    a->route = route; /* meaningful only with admission_observed */
+    return true;
+}
+
+static struct teal_rim_final_inode
+teal_rim_final_inode(const struct inode *inode)
+{
+    if (!inode || !inode->i_sb)
+        return (struct teal_rim_final_inode) { };
+    return (struct teal_rim_final_inode) {
+        .ino = inode->i_ino, .dev = inode->i_sb->s_dev, .observed = true,
+    };
+}
+
+/* Copy once, only after a real successful bind. Keep the stamp even
+ * when publication or arm later fails; never recover it from a spent
+ * or released proof and never manufacture one for a local owner.
+ */
+static void teal_rim_final_bound(struct teal_rim_connect_scope *scope,
+                                 const struct teal_rim_request_stamp *stamp,
+                                 int role)
+{
+    struct teal_rim_final_snapshot *a = &scope->audit;
+
+    if (!a->selected || a->sealed || a->stage || a->request_id ||
+        !stamp->request_id || !stamp->generation || !stamp->epoch ||
+        !teal_rim_is_management(role))
+        return;
+    a->request_id = stamp->request_id;
+    a->request_generation = stamp->generation;
+    a->request_epoch = stamp->epoch;
+    a->request_role = role;
+}
+
+/* First terminal observation wins. Time/credentials are collected only
+ * for selected scopes. Safe while daemon and UNIX state locks are held.
+ * UID uses the initial user namespace; PID and TGID are separate.
+ */
+static bool teal_rim_final_record(struct teal_rim_connect_scope *scope,
+                                  const struct teal_rim_runtime *runtime,
+                                  u32 portid, bool disabled,
+                                  enum teal_rim_final_stage stage,
+                                  enum teal_rim_final_outcome outcome,
+                                  enum teal_rim_final_reason reason, int rc)
+{
+    struct teal_rim_final_snapshot *a;
+
+    if (!scope || scope->closed)
+        return false;
+    a = &scope->audit;
+    if (!a->selected || a->sealed || a->stage)
+        return false;
+    a->terminal = teal_rim_final_runtime(runtime, portid, disabled);
+    a->stage = stage;
+    a->outcome = outcome;
+    a->reason = reason;
+    a->stage_errno = rc;
+    a->event_time_ns = ktime_get_real_ns();
+    a->pid = current->pid;
+    a->tgid = current->tgid;
+    a->uid = from_kuid_munged(&init_user_ns, current_uid());
+    a->euid = from_kuid_munged(&init_user_ns, current_euid());
+    return true;
+}
+
+static inline struct teal_rim_runtime teal_rim_runtime_locked(void);
+
+/* No extra lock on ordinary/inactive invocations. The snapshot is
+ * finalized before references are lost, then retained as scalars only.
+ */
+static void teal_rim_final_end(struct teal_rim_connect_scope *scope)
+{
+    struct teal_rim_final_snapshot *a = &scope->audit;
+    struct teal_rim_runtime runtime;
+    unsigned long flags;
+
+    if (!a->selected || a->sealed)
+        return;
+    if (!a->stage) {
+        spin_lock_irqsave(&teal_daemon_state_lock, flags);
+        runtime = teal_rim_runtime_locked();
+        teal_rim_final_record(scope, &runtime,
+                   (u32)atomic_read(&teal_daemon_rx_portid),
+                   teal_is_disabled(), TEAL_RIM_FINAL_END,
+                   TEAL_RIM_FINAL_NOT_REACHED, TEAL_RIM_FINAL_UNSPECIFIED, 0);
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    }
+    a->sealed = true;
+}
+
+static void teal_rim_final_admission_denied(
+    struct teal_rim_connect_scope *scope,
+    enum teal_rim_final_reason reason, int rc)
+{
+    struct teal_rim_runtime runtime;
+    unsigned long flags;
+
+    if (!scope->audit.selected || scope->audit.stage || scope->audit.sealed)
+        return;
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    teal_rim_final_record(scope, &runtime,
+                (u32)atomic_read(&teal_daemon_rx_portid),
+                teal_is_disabled(), TEAL_RIM_FINAL_ADMISSION,
+                TEAL_RIM_FINAL_DENY, reason, rc);
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+}
+
 struct teal_rim_proof {
     enum teal_rim_proof_state state;
     const void *scope;
@@ -2597,6 +2736,8 @@ teal_rim_scope_identify(struct teal_rim_connect_scope *scope,
         return err;
     }
     scope->proof = proof;
+    if (scope->audit.selected)
+        scope->audit.candidate = teal_rim_final_inode(proof->inode);
     return 0;
 }
 
@@ -2608,6 +2749,9 @@ void teal_rim_scope_end(struct teal_rim_connect_scope *scope)
 {
     struct teal_rim_proof *proof = scope->proof;
 
+    if (scope->closed)
+        return;
+    teal_rim_final_end(scope);
     scope->closed = true;
     scope->proof = NULL;
     scope->requested_role = TEAL_RIM_NONE;
@@ -2952,6 +3096,7 @@ static int teal_rim_request_bind(
         return -EACCES;
     }
     req->rim_generation = stamp.generation;
+    teal_rim_final_bound(scope, &stamp, req->rim_role);
     return 0;
 }
 
@@ -3069,6 +3214,8 @@ teal_rim_scope_authorize(struct teal_rim_connect_scope *scope,
     if (!teal_rim_scope_context_matches(scope, client, current, current_cred()) ||
         scope->proof->state != TEAL_RIM_PROOF_IDENTIFIED) {
         teal_rim_scope_spend(scope);
+        teal_rim_final_admission_denied(scope, TEAL_RIM_FINAL_PROOF_INVALID,
+                                         -EACCES);
         return -EACCES;
     }
 
@@ -3076,22 +3223,41 @@ teal_rim_scope_authorize(struct teal_rim_connect_scope *scope,
                                      scope->proof->inode);
     if (!req) {
         teal_rim_scope_spend(scope);
+        teal_rim_final_admission_denied(scope,
+                            TEAL_RIM_FINAL_REQUEST_BUILD_FAILED, -ENOMEM);
         return -ENOMEM;
     }
     req->rim_role = scope->requested_role;
     rc = teal_req_enqueue_scoped(req, scope, client, false);
-    if (rc < 0)
+    if (rc < 0) {
+        teal_rim_final_admission_denied(scope, scope->audit.request_id ?
+                            TEAL_RIM_FINAL_REQUEST_PUBLICATION_FAILED :
+                            TEAL_RIM_FINAL_REQUEST_ADMISSION_FAILED, rc);
         goto out_fail;
+    }
 
     decision = teal_req_wait_and_detach(req);
     spin_lock_irqsave(&teal_daemon_state_lock, flags);
     runtime = teal_rim_runtime_locked();
     if (teal_rim_available_locked() &&
         teal_rim_request_arm(req, scope, client, current, current_cred(),
-                              decision, &runtime))
+                              decision, &runtime)) {
         rc = 0;
-    else
+        if (scope->audit.selected)
+            scope->audit.origin = TEAL_RIM_FINAL_EXPLICIT;
+    } else {
+        enum teal_rim_final_reason reason;
+
         rc = decision == -EINTR ? -EINTR : -EACCES;
+        reason = decision == -EINTR ? TEAL_RIM_FINAL_RESPONSE_INTERRUPTED :
+                 decision == TEAL_DECISION_RIM_APPROVE ?
+                     TEAL_RIM_FINAL_PROOF_ARM_FAILED :
+                     TEAL_RIM_FINAL_RESPONSE_DENIED_OR_UNAVAILABLE;
+        teal_rim_final_record(scope, &runtime,
+                    (u32)atomic_read(&teal_daemon_rx_portid),
+                    teal_is_disabled(), TEAL_RIM_FINAL_ADMISSION,
+                    TEAL_RIM_FINAL_DENY, reason, rc);
+    }
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 out_fail:
     if (rc)
@@ -3137,16 +3303,22 @@ teal_rim_select_route(const struct teal_rim_runtime *runtime,
  * AUDIT. No pending waiter, proof, ticket request or Guard fallback.
  * Transport failure after AUDIT admission keeps its nonblocking semantics.
  */
-static int teal_rim_audit_connect(enum teal_rim_role role)
+static int teal_rim_audit_connect(struct teal_rim_connect_scope *scope)
 {
-    struct teal_request *req = teal_rim_build_connect_req(role, NULL);
+    struct teal_request *req = teal_rim_build_connect_req(scope->requested_role, NULL);
     int rc;
 
-    if (!req)
+    if (!req) {
+        teal_rim_final_admission_denied(scope,
+                            TEAL_RIM_FINAL_REQUEST_BUILD_FAILED, -ENOMEM);
         return -ENOMEM;
+    }
     rc = teal_req_enqueue_scoped(req, NULL, NULL, true);
     if (req->flags & TEAL_REQ_F_AUDIT)
         rc = 0;
+    if (rc)
+        teal_rim_final_admission_denied(scope,
+                            TEAL_RIM_FINAL_REQUEST_ADMISSION_FAILED, rc);
     kfree(req);
     return rc;
 }
@@ -3170,12 +3342,23 @@ static int teal_rim_scope_authorize_owner(
     spin_lock_irqsave(&teal_daemon_state_lock, flags);
     runtime = teal_rim_runtime_locked();
     if (teal_rim_available_locked() &&
-        teal_rim_proof_arm_owner(scope->proof, scope, admitted, &runtime))
+        teal_rim_proof_arm_owner(scope->proof, scope, admitted, &runtime)) {
         rc = 0;
+        if (scope->audit.selected)
+            scope->audit.origin = TEAL_RIM_FINAL_OWNER;
+    } else {
+        teal_rim_final_record(scope, &runtime,
+                    (u32)atomic_read(&teal_daemon_rx_portid),
+                    teal_is_disabled(), TEAL_RIM_FINAL_ADMISSION,
+                    TEAL_RIM_FINAL_DENY, TEAL_RIM_FINAL_OWNER_ARM_FAILED, rc);
+    }
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 fail:
-    if (rc)
+    if (rc) {
         teal_rim_scope_spend(scope);
+        teal_rim_final_admission_denied(scope,
+                                      TEAL_RIM_FINAL_OWNER_ARM_FAILED, rc);
+    }
     return rc;
 }
 
@@ -3189,12 +3372,23 @@ static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
     struct teal_rim_runtime runtime;
     enum teal_rim_admission_route route;
     unsigned long flags;
-    bool ordinary_bypass, kernel_client;
+    bool ordinary_bypass, kernel_client, disabled;
 
     might_sleep();
-    if (!client || client->sk_family != AF_UNIX ||
-        client->sk_type != SOCK_STREAM)
+    if (!client || client->sk_family != AF_UNIX || client->sk_type != SOCK_STREAM) {
+        spin_lock_irqsave(&teal_daemon_state_lock, flags);
+        runtime = teal_rim_runtime_locked();
+        disabled = teal_is_disabled() || !READ_ONCE(teal_rim_lsm_initialized);
+        teal_rim_final_select(scope, &runtime,
+                    (u32)atomic_read(&teal_daemon_rx_portid), disabled,
+                    true, TEAL_RIM_ROUTE_DENY);
+        teal_rim_final_record(scope, &runtime,
+                    (u32)atomic_read(&teal_daemon_rx_portid), disabled,
+                    TEAL_RIM_FINAL_ADMISSION, TEAL_RIM_FINAL_DENY,
+                    TEAL_RIM_FINAL_ROUTE_DENIED, -EACCES);
+        spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
         return -EACCES;
+    }
 
     /* May acquire/release executable references; never under daemon lock.
      * Kernel-created sockets and kernel threads cannot enter either
@@ -3204,25 +3398,42 @@ static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
     ordinary_bypass = kernel_client || teal_should_bypass_all();
     spin_lock_irqsave(&teal_daemon_state_lock, flags);
     runtime = teal_rim_runtime_locked();
+    disabled = teal_is_disabled() || !READ_ONCE(teal_rim_lsm_initialized);
     route = teal_rim_select_route(&runtime, teal_rim_available_locked(),
-                 teal_is_disabled() || !READ_ONCE(teal_rim_lsm_initialized),
-                 ordinary_bypass, scope->requested_role, kernel_client);
+                 disabled, ordinary_bypass, scope->requested_role, kernel_client);
+    teal_rim_final_select(scope, &runtime,
+                (u32)atomic_read(&teal_daemon_rx_portid), disabled, true, route);
+    if (route == TEAL_RIM_ROUTE_DENY)
+        teal_rim_final_record(scope, &runtime,
+                    (u32)atomic_read(&teal_daemon_rx_portid), disabled,
+                    TEAL_RIM_FINAL_ADMISSION, TEAL_RIM_FINAL_DENY,
+                    TEAL_RIM_FINAL_ROUTE_DENIED, -EACCES);
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
     switch (route) {
     case TEAL_RIM_ROUTE_BYPASS:
         return 0;
     case TEAL_RIM_ROUTE_AUDIT:
-        return teal_rim_audit_connect(scope->requested_role);
+        return teal_rim_audit_connect(scope);
     case TEAL_RIM_ROUTE_OWNER_NOTIFY:
         scope->capture_status = teal_rim_scope_capture(scope, client);
-        if (scope->capture_status)
+        if (scope->capture_status) {
+            if (scope->audit.selected)
+                scope->audit.capture_errno = scope->capture_status;
+            teal_rim_final_admission_denied(scope,
+                                     TEAL_RIM_FINAL_CAPTURE_FAILED, -EACCES);
             return -EACCES;
+        }
         return teal_rim_scope_authorize_owner(scope, client, &runtime);
     case TEAL_RIM_ROUTE_DEDICATED:
         scope->capture_status = teal_rim_scope_capture(scope, client);
-        if (scope->capture_status)
+        if (scope->capture_status) {
+            if (scope->audit.selected)
+                scope->audit.capture_errno = scope->capture_status;
+            teal_rim_final_admission_denied(scope,
+                                     TEAL_RIM_FINAL_CAPTURE_FAILED, -EACCES);
             return -EACCES;
+        }
         /* A successful reply only arms the proof. The actual peer is
          * checked by scope_commit before Linux changes socket state.
          */
@@ -3310,6 +3521,68 @@ static int teal_rim_commit_to_rc(enum teal_rim_commit_result result)
            result == TEAL_RIM_COMMIT_ALLOW ? 0 : -EACCES;
 }
 
+/* Translate the existing gate result; this has no authority over rc.
+ * Late selection covers management listeners and actual unknown-peer
+ * denials. An ordinary unknown peer bypass in AUDIT is not selected.
+ */
+static void teal_rim_final_commit(struct teal_rim_connect_scope *scope,
+                                  struct teal_rim_peer peer,
+                                  const struct teal_rim_runtime *runtime,
+                                  u32 portid, bool disabled,
+                                  enum teal_rim_commit_result result)
+{
+    enum teal_rim_final_outcome outcome = TEAL_RIM_FINAL_DENY;
+    enum teal_rim_final_reason reason = TEAL_RIM_FINAL_UNSPECIFIED;
+
+    if (!scope || scope->closed)
+        return;
+    if (!scope->audit.selected &&
+        (teal_rim_is_management(scope->requested_role) ||
+         teal_rim_is_management(peer.role) ||
+         result == TEAL_RIM_COMMIT_DENY_UNKNOWN))
+        teal_rim_final_select(scope, runtime, portid, disabled,
+                              false, 0);
+    if (!scope->audit.selected || scope->audit.stage || scope->audit.sealed)
+        return;
+
+    switch (result) {
+    case TEAL_RIM_COMMIT_BYPASS:
+        outcome = disabled ? TEAL_RIM_FINAL_BYPASS_DISABLED :
+                             TEAL_RIM_FINAL_BYPASS_AUDIT;
+        break;
+    case TEAL_RIM_COMMIT_ALLOW:
+        outcome = TEAL_RIM_FINAL_ALLOW;
+        reason = scope->audit.origin == TEAL_RIM_FINAL_OWNER ?
+                    TEAL_RIM_FINAL_OWNER_CONSUMED :
+                 scope->audit.origin == TEAL_RIM_FINAL_EXPLICIT ?
+                    TEAL_RIM_FINAL_EXPLICIT_CONSUMED :
+                    TEAL_RIM_FINAL_UNSPECIFIED;
+        break;
+    case TEAL_RIM_COMMIT_DENY_UNKNOWN:
+        reason = TEAL_RIM_FINAL_UNKNOWN_PEER;
+        break;
+    case TEAL_RIM_COMMIT_DENY_RUNTIME:
+        reason = TEAL_RIM_FINAL_RUNTIME_INVALID;
+        break;
+    case TEAL_RIM_COMMIT_DENY_ROLE:
+        reason = TEAL_RIM_FINAL_ROLE_MISMATCH;
+        break;
+    case TEAL_RIM_COMMIT_DENY_PROOF:
+        reason = TEAL_RIM_FINAL_PROOF_INVALID;
+        break;
+    case TEAL_RIM_COMMIT_DENY_IDENTITY:
+        reason = TEAL_RIM_FINAL_IDENTITY_MISMATCH;
+        break;
+    }
+    if (teal_rim_final_record(scope, runtime, portid, disabled,
+                          TEAL_RIM_FINAL_COMMIT, outcome, reason,
+                          teal_rim_commit_to_rc(result))) {
+        scope->audit.peer_observed = true;
+        scope->audit.peer_role = peer.role;
+        scope->audit.peer = teal_rim_final_inode(peer.inode);
+    }
+}
+
 /* AF_UNIX holds other then client state locks, as well as a live reference
  * to other, immediately after security_unix_stream_connect succeeds.
  * Take the daemon state lock only for protected/unknown peers or when an
@@ -3324,6 +3597,7 @@ static int teal_rim_scope_commit_live(struct teal_rim_connect_scope *scope,
     struct teal_rim_runtime runtime;
     enum teal_rim_commit_result result;
     unsigned long flags;
+    bool available, disabled;
 
     /* unix_stream_connect also serves SOCK_SEQPACKET; this RIM scope is
      * strictly AF_UNIX STREAM. Preserve other socket types.
@@ -3341,9 +3615,12 @@ static int teal_rim_scope_commit_live(struct teal_rim_connect_scope *scope,
 
     spin_lock_irqsave(&teal_daemon_state_lock, flags);
     runtime = teal_rim_runtime_locked();
+    available = teal_rim_available_locked();
+    disabled = teal_is_disabled();
     result = teal_rim_commit_peer(scope, current, client, current_cred(),
-                                  peer, &runtime, teal_rim_available_locked(),
-                                  teal_is_disabled());
+                                  peer, &runtime, available, disabled);
+    teal_rim_final_commit(scope, peer, &runtime,
+                     (u32)atomic_read(&teal_daemon_rx_portid), disabled, result);
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
     return teal_rim_commit_to_rc(result);
 }
@@ -4666,7 +4943,173 @@ static void teal_c6a3c3b_owner_notify_kunit(struct kunit *test)
     }
 }
 
+static void teal_c6a3c3c2a_final_snapshot_kunit(struct kunit *test)
+{
+    struct teal_rim_connect_scope scope = { };
+    const struct teal_rim_runtime admitted = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+    };
+    struct teal_rim_runtime terminal = admitted;
+    const struct teal_rim_request_stamp stamp = { 101, 7, 9 };
+    const struct teal_rim_request_stamp other_stamp = { 102, 8, 10 };
+    struct teal_rim_peer peer = { .role = TEAL_RIM_ADMIN };
+    struct inode *inode;
+    struct super_block *sb;
+    u64 time;
+    int i;
+    static const struct {
+        enum teal_rim_commit_result result;
+        enum teal_rim_final_reason reason;
+    } denies[] = {
+        { TEAL_RIM_COMMIT_DENY_UNKNOWN, TEAL_RIM_FINAL_UNKNOWN_PEER },
+        { TEAL_RIM_COMMIT_DENY_RUNTIME, TEAL_RIM_FINAL_RUNTIME_INVALID },
+        { TEAL_RIM_COMMIT_DENY_ROLE, TEAL_RIM_FINAL_ROLE_MISMATCH },
+        { TEAL_RIM_COMMIT_DENY_PROOF, TEAL_RIM_FINAL_PROOF_INVALID },
+        { TEAL_RIM_COMMIT_DENY_IDENTITY, TEAL_RIM_FINAL_IDENTITY_MISMATCH },
+    };
+
+    inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+    sb = kunit_kzalloc(test, sizeof(*sb), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, inode);
+    KUNIT_ASSERT_NOT_NULL(test, sb);
+    sb->s_dev = 23;
+    inode->i_sb = sb;
+    inode->i_ino = 100;
+    peer.inode = inode;
+
+    /* Inactive, pre-begin and ordinary scopes do not yield records. */
+    KUNIT_EXPECT_FALSE(test, teal_rim_final_select(&scope, &admitted,
+                            10, false, true, TEAL_RIM_ROUTE_DEDICATED));
+    teal_rim_scope_end(&scope);
+    KUNIT_EXPECT_FALSE(test, scope.audit.selected);
+    KUNIT_EXPECT_FALSE(test, scope.audit.sealed);
+
+    scope = (struct teal_rim_connect_scope) { .begun = true };
+    peer.role = TEAL_RIM_UNKNOWN;
+    teal_rim_final_commit(&scope, peer, &admitted, 10, true,
+                          TEAL_RIM_COMMIT_BYPASS);
+    KUNIT_EXPECT_FALSE(test, scope.audit.selected);
+    terminal.enforce = false;
+    teal_rim_final_commit(&scope, peer, &terminal, 10, false,
+                          TEAL_RIM_COMMIT_BYPASS);
+    KUNIT_EXPECT_FALSE(test, scope.audit.selected);
+    teal_rim_final_commit(&scope, peer, &admitted, 10, false,
+                          TEAL_RIM_COMMIT_DENY_UNKNOWN);
+    KUNIT_EXPECT_TRUE(test, scope.audit.selected);
+    KUNIT_EXPECT_FALSE(test, scope.audit.admission_observed);
+    KUNIT_EXPECT_EQ(test, scope.audit.reason, TEAL_RIM_FINAL_UNKNOWN_PEER);
+    KUNIT_EXPECT_EQ(test, scope.audit.request_id, (u64)0);
+    teal_rim_scope_end(&scope);
+
+    /* A successful bind is immutable and survives a failed final gate,
+     * runtime changes and repeated completion/cleanup. */
+    scope = (struct teal_rim_connect_scope) {
+        .begun = true, .requested_role = TEAL_RIM_ADMIN,
+    };
+    KUNIT_ASSERT_TRUE(test, teal_rim_final_select(&scope, &admitted,
+                            10, false, true, TEAL_RIM_ROUTE_DEDICATED));
+    teal_rim_final_bound(&scope, &stamp, TEAL_RIM_ADMIN);
+    teal_rim_final_bound(&scope, &other_stamp, TEAL_RIM_PAM);
+    terminal = admitted;
+    terminal.generation++;
+    terminal.epoch++;
+    peer.role = TEAL_RIM_ADMIN;
+    scope.audit.candidate = teal_rim_final_inode(inode);
+    scope.audit.origin = TEAL_RIM_FINAL_EXPLICIT;
+    teal_rim_final_commit(&scope, peer, &terminal, 11, false,
+                          TEAL_RIM_COMMIT_DENY_RUNTIME);
+    KUNIT_EXPECT_EQ(test, scope.audit.request_id, stamp.request_id);
+    KUNIT_EXPECT_EQ(test, scope.audit.request_generation, stamp.generation);
+    KUNIT_EXPECT_EQ(test, scope.audit.request_epoch, stamp.epoch);
+    KUNIT_EXPECT_EQ(test, scope.audit.request_role, (int)TEAL_RIM_ADMIN);
+    KUNIT_EXPECT_EQ(test, scope.audit.selection.rx_portid, (u32)10);
+    KUNIT_EXPECT_EQ(test, scope.audit.selection.generation, admitted.generation);
+    KUNIT_EXPECT_EQ(test, scope.audit.terminal.generation, terminal.generation);
+    KUNIT_EXPECT_EQ(test, scope.audit.terminal.epoch, terminal.epoch);
+    KUNIT_EXPECT_EQ(test, scope.audit.terminal.rx_portid, (u32)11);
+    KUNIT_EXPECT_EQ(test, scope.audit.candidate.ino, (u64)100);
+    KUNIT_EXPECT_TRUE(test, scope.audit.peer_observed);
+    KUNIT_EXPECT_TRUE(test, scope.audit.peer.observed);
+    KUNIT_EXPECT_EQ(test, scope.audit.peer.dev, (u32)23);
+    KUNIT_EXPECT_EQ(test, scope.audit.stage_errno, -EACCES);
+    time = scope.audit.event_time_ns;
+    teal_rim_final_commit(&scope, peer, &admitted, 10, false,
+                          TEAL_RIM_COMMIT_ALLOW);
+    teal_rim_scope_end(&scope);
+    teal_rim_scope_end(&scope);
+    KUNIT_EXPECT_TRUE(test, scope.audit.sealed);
+    KUNIT_EXPECT_EQ(test, scope.audit.outcome, TEAL_RIM_FINAL_DENY);
+    KUNIT_EXPECT_EQ(test, scope.audit.event_time_ns, time);
+
+    /* Before-commit errors and NOT_REACHED have no peer observation. */
+    scope = (struct teal_rim_connect_scope) {
+        .begun = true, .requested_role = TEAL_RIM_ADMIN,
+    };
+    KUNIT_ASSERT_TRUE(test, teal_rim_final_select(&scope, &admitted,
+                            10, false, true, TEAL_RIM_ROUTE_DEDICATED));
+    teal_rim_final_bound(&scope, &stamp, TEAL_RIM_ADMIN);
+    KUNIT_ASSERT_TRUE(test, teal_rim_final_record(&scope, &admitted, 10,
+                   false, TEAL_RIM_FINAL_ADMISSION, TEAL_RIM_FINAL_DENY,
+                   TEAL_RIM_FINAL_REQUEST_PUBLICATION_FAILED, -ENOBUFS));
+    teal_rim_scope_end(&scope);
+    KUNIT_EXPECT_FALSE(test, scope.audit.peer_observed);
+    KUNIT_EXPECT_EQ(test, scope.audit.request_id, stamp.request_id);
+    KUNIT_EXPECT_EQ(test, scope.audit.stage_errno, -ENOBUFS);
+
+    scope = (struct teal_rim_connect_scope) {
+        .begun = true, .requested_role = TEAL_RIM_ADMIN,
+    };
+    KUNIT_ASSERT_TRUE(test, teal_rim_final_select(&scope, &admitted,
+                            10, false, true, TEAL_RIM_ROUTE_DEDICATED));
+    teal_rim_scope_end(&scope);
+    KUNIT_EXPECT_TRUE(test, scope.audit.sealed);
+    KUNIT_EXPECT_EQ(test, scope.audit.stage, TEAL_RIM_FINAL_END);
+    KUNIT_EXPECT_EQ(test, scope.audit.outcome, TEAL_RIM_FINAL_NOT_REACHED);
+    KUNIT_EXPECT_FALSE(test, scope.audit.peer_observed);
+
+    for (i = 0; i < ARRAY_SIZE(denies); i++) {
+        scope = (struct teal_rim_connect_scope) { .begun = true };
+        teal_rim_final_commit(&scope, peer, &admitted, 10, false,
+                               denies[i].result);
+        KUNIT_EXPECT_EQ(test, scope.audit.outcome, TEAL_RIM_FINAL_DENY);
+        KUNIT_EXPECT_EQ(test, scope.audit.reason, denies[i].reason);
+        teal_rim_scope_end(&scope);
+    }
+
+    /* Owner and dedicated origins remain distinct. Owner has no stamp. */
+    for (i = 0; i < 4; i++) {
+        scope = (struct teal_rim_connect_scope) {
+            .begun = true, .requested_role = TEAL_RIM_NOTIFY,
+        };
+        KUNIT_ASSERT_TRUE(test, teal_rim_final_select(&scope, &admitted,
+                             10, false, true, TEAL_RIM_ROUTE_OWNER_NOTIFY));
+        scope.audit.origin = TEAL_RIM_FINAL_OWNER;
+        terminal = admitted;
+        if (i == 2)
+            terminal.enforce = false;
+        if (i == 1) {
+            teal_rim_final_bound(&scope, &stamp, TEAL_RIM_NOTIFY);
+            scope.audit.origin = TEAL_RIM_FINAL_EXPLICIT;
+        }
+        peer.role = TEAL_RIM_NOTIFY;
+        teal_rim_final_commit(&scope, peer, &terminal, 10, i == 3,
+                      i < 2 ? TEAL_RIM_COMMIT_ALLOW : TEAL_RIM_COMMIT_BYPASS);
+        KUNIT_EXPECT_EQ(test, scope.audit.outcome,
+                  i < 2 ? TEAL_RIM_FINAL_ALLOW :
+                  i == 2 ? TEAL_RIM_FINAL_BYPASS_AUDIT :
+                           TEAL_RIM_FINAL_BYPASS_DISABLED);
+        KUNIT_EXPECT_EQ(test, scope.audit.reason,
+                  i == 0 ? TEAL_RIM_FINAL_OWNER_CONSUMED :
+                  i == 1 ? TEAL_RIM_FINAL_EXPLICIT_CONSUMED :
+                           TEAL_RIM_FINAL_UNSPECIFIED);
+        KUNIT_EXPECT_EQ(test, scope.audit.request_id,
+                         i == 1 ? stamp.request_id : (u64)0);
+        teal_rim_scope_end(&scope);
+    }
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c3c2a_final_snapshot_kunit),
     KUNIT_CASE(teal_c6a3c3b_owner_notify_kunit),
     KUNIT_CASE(teal_c6a3c3a_rim_routes_kunit),
     KUNIT_CASE(teal_c6a3c2c_rim_commit_kunit),
