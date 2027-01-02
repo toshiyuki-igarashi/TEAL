@@ -109,6 +109,7 @@ enum teal_info_evt {
     TEAL_INFO_TICKET_CONSUMED = 0,
     TEAL_INFO_TICKET_EXPIRED = 1,
     TEAL_INFO_EPOCH_MISMATCH = 2,
+    TEAL_INFO_RIM_FINAL = 3,
     TEAL_INFO_EVT_COUNT,
 };
 
@@ -128,12 +129,15 @@ enum teal_info_counter {
 };
 
 #define TEAL_INFO_STATUS_VERSION 1U
+#define TEAL_INFO_V1_EVT_COUNT 3
+#define TEAL_RIM_FINAL_VERSION 1U
 
 struct teal_info_stats {
     atomic64_t value[TEAL_INFO_COUNTER_COUNT];
 };
 
 static struct teal_info_stats teal_info_stats[TEAL_INFO_EVT_COUNT];
+static atomic64_t teal_rim_final_sequence = ATOMIC64_INIT(0);
 
 static inline void teal_info_count(struct teal_info_stats *stats,
                                    enum teal_info_evt evt,
@@ -276,6 +280,36 @@ enum teal_nl_attrs {
     __TEAL_ATTR_MAX,
 };
 #define TEAL_ATTR_MAX (__TEAL_ATTR_MAX - 1)
+
+/* RIM_FINAL outbound-only attributes. 91..97 are reserved for
+ * INFO_STATUS v2. Keep the incoming family maxattr/policy unchanged.
+ */
+enum teal_rim_final_attr {
+    TEAL_ATTR_RIM_FINAL_VERSION = 98, /* u16 */
+    TEAL_ATTR_RIM_FINAL_EVENT_ID = 99, /* u64 */
+    TEAL_ATTR_RIM_FINAL_STAGE = 100, /* u8 */
+    TEAL_ATTR_RIM_FINAL_OUTCOME = 101, /* u8 */
+    TEAL_ATTR_RIM_FINAL_REASON = 102, /* u8 */
+    TEAL_ATTR_RIM_FINAL_ORIGIN = 103, /* u8 */
+    TEAL_ATTR_RIM_FINAL_REQUESTED_ROLE = 104, /* s32 */
+    TEAL_ATTR_RIM_FINAL_PEER_ROLE = 105, /* optional s32 */
+    TEAL_ATTR_RIM_FINAL_ROUTE = 106, /* optional u8 */
+    TEAL_ATTR_RIM_FINAL_STAGE_ERRNO = 107, /* optional s32 */
+    TEAL_ATTR_RIM_FINAL_CAPTURE_ERRNO = 108, /* optional s32 */
+    TEAL_ATTR_RIM_FINAL_CANDIDATE_DEV = 109, /* optional u32 */
+    TEAL_ATTR_RIM_FINAL_CANDIDATE_INO = 110, /* optional u64 */
+    TEAL_ATTR_RIM_FINAL_PEER_DEV = 111, /* optional u32 */
+    TEAL_ATTR_RIM_FINAL_PEER_INO = 112, /* optional u64 */
+    TEAL_ATTR_RIM_FINAL_SELECTION_EPOCH = 113, /* u32 */
+    TEAL_ATTR_RIM_FINAL_SELECTION_GENERATION = 114, /* u64 */
+    TEAL_ATTR_RIM_FINAL_SELECTION_RX_PORTID = 115, /* u32 */
+    TEAL_ATTR_RIM_FINAL_SELECTION_FLAGS = 116, /* u8 */
+    TEAL_ATTR_RIM_FINAL_TERMINAL_GENERATION = 117, /* u64 */
+    TEAL_ATTR_RIM_FINAL_TERMINAL_RX_PORTID = 118, /* u32 */
+    TEAL_ATTR_RIM_FINAL_TERMINAL_FLAGS = 119, /* u8 */
+    TEAL_ATTR_RIM_FINAL_REAL_UID = 120, /* u32 */
+    TEAL_ATTR_RIM_FINAL_THREAD_PID = 121, /* u32 */
+};
 
 /*
  * 3. 属性のバリデーションポリシー (受信時の安全保証)
@@ -1581,8 +1615,8 @@ static int teal_info_put_counters(
                  TEAL_ATTR_INFO_EXPIRED_ELIGIBLE + TEAL_INFO_COUNTER_COUNT);
     BUILD_BUG_ON(TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED !=
                  TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
-                 TEAL_INFO_EVT_COUNT * TEAL_INFO_COUNTER_COUNT - 1);
-    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++)
+                 TEAL_INFO_V1_EVT_COUNT * TEAL_INFO_COUNTER_COUNT - 1);
+    for (evt = 0; evt < TEAL_INFO_V1_EVT_COUNT; evt++)
         for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
             if (nla_put_u64_64bit(reply, TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
                                  evt * TEAL_INFO_COUNTER_COUNT + counter,
@@ -2430,8 +2464,36 @@ struct teal_rim_runtime {
     bool current_owner; /* sampled with generation under daemon_state_lock */
 };
 
-/* C6a3c3c2a: invocation-local observations only. No INFO publication,
- * counters, allocation or authorization decisions in these helpers.
+/* Boot-local IDs never wrap or reuse zero. No allocation or waiting. */
+static u64 teal_rim_final_allocate_id(atomic64_t *sequence)
+{
+    s64 old = atomic64_read(sequence);
+
+    for (;;) {
+        s64 next, seen;
+
+        if ((u64)old == U64_MAX)
+            return 0;
+        next = (s64)((u64)old + 1);
+        seen = atomic64_cmpxchg(sequence, old, next);
+        if (seen == old)
+            return (u64)next;
+        old = seen;
+    }
+}
+
+static void teal_rim_final_account_selection(
+    struct teal_rim_final_snapshot *a, struct teal_info_stats *stats,
+    atomic64_t *sequence)
+{
+    teal_info_count(stats, TEAL_INFO_RIM_FINAL, TEAL_INFO_ELIGIBLE);
+    a->event_id = teal_rim_final_allocate_id(sequence);
+}
+
+static int teal_genl_send_rim_final(const struct teal_rim_final_snapshot *a);
+
+/* Invocation-local observations; only the production entry enables
+ * accounting. Selection can occur under UNIX locks: atomics only.
  */
 static struct teal_rim_final_runtime
 teal_rim_final_runtime(const struct teal_rim_runtime *runtime, u32 portid,
@@ -2462,6 +2524,9 @@ static bool teal_rim_final_select(struct teal_rim_connect_scope *scope,
     a->selection = teal_rim_final_runtime(runtime, portid, disabled);
     a->admission_observed = admission;
     a->route = route; /* meaningful only with admission_observed */
+    if (scope->publish_audit)
+        teal_rim_final_account_selection(a, teal_info_stats,
+                                         &teal_rim_final_sequence);
     return true;
 }
 
@@ -2760,6 +2825,10 @@ void teal_rim_scope_end(struct teal_rim_connect_scope *scope)
         teal_rim_proof_release(proof);
         kfree(proof);
     }
+    /* The core wrapper has released both UNIX state locks. No result
+     * of observation publication can change the CONNECT return value. */
+    if (scope->publish_audit && scope->audit.selected && scope->audit.sealed)
+        teal_genl_send_rim_final(&scope->audit);
 }
 EXPORT_SYMBOL_GPL(teal_rim_scope_end);
 
@@ -2997,6 +3066,8 @@ int teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
                          const struct socket *sock,
                          const struct sockaddr *address, int addrlen)
 {
+    if (!scope->begun && !scope->closed)
+        scope->publish_audit = TEAL_RIM_ENFORCEMENT_ACTIVE;
     return teal_rim_scope_begin_impl(scope, sock, address, addrlen,
                                       TEAL_RIM_ENFORCEMENT_ACTIVE);
 }
@@ -3266,12 +3337,13 @@ out_fail:
     return rc;
 }
 
+/* Also the RIM_FINAL v1 admission route values. */
 enum teal_rim_admission_route {
-    TEAL_RIM_ROUTE_BYPASS,
-    TEAL_RIM_ROUTE_AUDIT,
-    TEAL_RIM_ROUTE_DEDICATED,
-    TEAL_RIM_ROUTE_OWNER_NOTIFY,
-    TEAL_RIM_ROUTE_DENY,
+    TEAL_RIM_ROUTE_BYPASS = 0,
+    TEAL_RIM_ROUTE_AUDIT = 1,
+    TEAL_RIM_ROUTE_DEDICATED = 2,
+    TEAL_RIM_ROUTE_OWNER_NOTIFY = 3,
+    TEAL_RIM_ROUTE_DENY = 4,
 };
 
 /* Pure lane decision. The ordinary bypass is NOT a RIM grant.
@@ -3639,6 +3711,88 @@ int teal_rim_scope_commit(struct teal_rim_connect_scope *scope,
 }
 EXPORT_SYMBOL_GPL(teal_rim_scope_commit);
 
+/* RIM_FINAL v1 flags: ENFORCE=1, READY=2, transition=4, disabled=8. */
+static u8 teal_rim_final_flags(const struct teal_rim_final_runtime *r)
+{
+    return (r->enforce ? 1 : 0) | (r->ready ? 2 : 0) |
+           (r->transitioning ? 4 : 0) | (r->disabled ? 8 : 0);
+}
+
+static bool teal_rim_final_receiver_matches(
+    const struct teal_rim_final_snapshot *a, u64 generation, u32 portid)
+{
+    return generation && portid &&
+           a->selection.generation == generation &&
+           a->selection.rx_portid == portid &&
+           a->terminal.generation == generation &&
+           a->terminal.rx_portid == portid;
+}
+
+/* Never serialize partial stamps or inode pairs. UID/PID retain the
+ * existing REQ meanings (effective UID and TGID); real UID and thread
+ * PID are separate. Role fields use s32: UNKNOWN=-1, NONE=0, 1..3.
+ */
+static int teal_rim_final_encode(struct sk_buff *skb,
+                                 const struct teal_rim_final_snapshot *a)
+{
+    if (!a->selected || !a->sealed || !a->event_id)
+        return -EINVAL;
+    if (a->request_id ?
+        (!a->request_epoch || !a->request_generation ||
+         !teal_rim_is_management(a->request_role) ||
+         a->origin == TEAL_RIM_FINAL_OWNER) :
+        (a->request_epoch || a->request_generation || a->request_role))
+        return -EINVAL;
+
+    if (nla_put_u8(skb, TEAL_ATTR_INFO_EVT, TEAL_INFO_RIM_FINAL) ||
+        nla_put_u16(skb, TEAL_ATTR_RIM_FINAL_VERSION, TEAL_RIM_FINAL_VERSION) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_RIM_FINAL_EVENT_ID, a->event_id, TEAL_ATTR_UNSPEC) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_EVENT_TIME_NS, a->event_time_ns, TEAL_ATTR_UNSPEC) ||
+        nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_STAGE, a->stage) ||
+        nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_OUTCOME, a->outcome) ||
+        nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_REASON, a->reason) ||
+        nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_ORIGIN, a->origin) ||
+        nla_put_s32(skb, TEAL_ATTR_RIM_FINAL_REQUESTED_ROLE, a->requested_role) ||
+        nla_put_u32(skb, TEAL_ATTR_PID, a->tgid) ||
+        nla_put_u32(skb, TEAL_ATTR_UID, a->euid) ||
+        nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_REAL_UID, a->uid) ||
+        nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_THREAD_PID, a->pid) ||
+        nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_SELECTION_EPOCH, a->selection.epoch) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_RIM_FINAL_SELECTION_GENERATION,
+                         a->selection.generation, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_SELECTION_RX_PORTID, a->selection.rx_portid) ||
+        nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_SELECTION_FLAGS, teal_rim_final_flags(&a->selection)) ||
+        nla_put_u32(skb, TEAL_ATTR_KERNEL_EPOCH, a->terminal.epoch) ||
+        nla_put_u64_64bit(skb, TEAL_ATTR_RIM_FINAL_TERMINAL_GENERATION,
+                         a->terminal.generation, TEAL_ATTR_UNSPEC) ||
+        nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_TERMINAL_RX_PORTID, a->terminal.rx_portid) ||
+        nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_TERMINAL_FLAGS, teal_rim_final_flags(&a->terminal)) ||
+        (a->peer_observed &&
+         nla_put_s32(skb, TEAL_ATTR_RIM_FINAL_PEER_ROLE, a->peer_role)) ||
+        (a->admission_observed &&
+         nla_put_u8(skb, TEAL_ATTR_RIM_FINAL_ROUTE, a->route)) ||
+        (a->stage != TEAL_RIM_FINAL_END &&
+         nla_put_s32(skb, TEAL_ATTR_RIM_FINAL_STAGE_ERRNO, a->stage_errno)) ||
+        (a->capture_errno &&
+         nla_put_s32(skb, TEAL_ATTR_RIM_FINAL_CAPTURE_ERRNO, a->capture_errno)) ||
+        (a->candidate.observed &&
+         (nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_CANDIDATE_DEV, a->candidate.dev) ||
+          nla_put_u64_64bit(skb, TEAL_ATTR_RIM_FINAL_CANDIDATE_INO,
+                           a->candidate.ino, TEAL_ATTR_UNSPEC))) ||
+        (a->peer.observed &&
+         (nla_put_u32(skb, TEAL_ATTR_RIM_FINAL_PEER_DEV, a->peer.dev) ||
+          nla_put_u64_64bit(skb, TEAL_ATTR_RIM_FINAL_PEER_INO,
+                           a->peer.ino, TEAL_ATTR_UNSPEC))) ||
+        (a->request_id &&
+         (nla_put_u64_64bit(skb, TEAL_ATTR_TRANS_ID, a->request_id, TEAL_ATTR_UNSPEC) ||
+          nla_put_u32(skb, TEAL_ATTR_REQ_EPOCH, a->request_epoch) ||
+          nla_put_u64_64bit(skb, TEAL_ATTR_RIM_GENERATION,
+                           a->request_generation, TEAL_ATTR_UNSPEC) ||
+          nla_put_u8(skb, TEAL_ATTR_RIM_ROLE, a->request_role))))
+        return -EMSGSIZE;
+    return 0;
+}
+
 #if IS_ENABLED(CONFIG_KUNIT)
 static void teal_approve_epoch_status_kunit(struct kunit *test)
 {
@@ -4002,7 +4156,7 @@ static void teal_info_wire_kunit(struct kunit *test)
     skb = alloc_skb(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
     KUNIT_ASSERT_NOT_NULL(test, skb);
     KUNIT_EXPECT_EQ(test, teal_info_put_counters(skb, values), 0);
-    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++) {
+    for (evt = 0; evt < TEAL_INFO_V1_EVT_COUNT; evt++) {
         for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++) {
             id = TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
                  evt * TEAL_INFO_COUNTER_COUNT + counter;
@@ -4015,6 +4169,10 @@ static void teal_info_wire_kunit(struct kunit *test)
             }
         }
     }
+    KUNIT_EXPECT_NULL(test, nla_find((const struct nlattr *)skb->data,
+                         skb->len, TEAL_ATTR_RIM_ROLE));
+    KUNIT_EXPECT_NULL(test, nla_find((const struct nlattr *)skb->data,
+                         skb->len, 91));
     kfree_skb(skb);
 
     skb = alloc_skb(0, GFP_KERNEL);
@@ -5108,7 +5266,125 @@ static void teal_c6a3c3c2a_final_snapshot_kunit(struct kunit *test)
     }
 }
 
+static void teal_c6a3c3c2b_event_id_kunit(struct kunit *test)
+{
+    atomic64_t sequence = ATOMIC64_INIT(0);
+    struct teal_info_stats stats[TEAL_INFO_EVT_COUNT] = {};
+    struct teal_rim_final_snapshot a = {};
+    int i;
+
+    teal_rim_final_account_selection(&a, stats, &sequence);
+    KUNIT_EXPECT_EQ(test, a.event_id, (u64)1);
+    teal_rim_final_account_selection(&a, stats, &sequence);
+    KUNIT_EXPECT_EQ(test, a.event_id, (u64)2);
+    atomic64_set(&sequence, -2);
+    teal_rim_final_account_selection(&a, stats, &sequence);
+    KUNIT_EXPECT_EQ(test, a.event_id, (u64)U64_MAX);
+    teal_rim_final_account_selection(&a, stats, &sequence);
+    KUNIT_EXPECT_EQ(test, a.event_id, (u64)0);
+    KUNIT_EXPECT_EQ(test, teal_rim_final_allocate_id(&sequence), (u64)0);
+    KUNIT_EXPECT_EQ(test, atomic64_read(
+                    &stats[TEAL_INFO_RIM_FINAL].value[TEAL_INFO_ELIGIBLE]),
+                    (s64)4);
+    for (i = 0; i < TEAL_INFO_V1_EVT_COUNT; i++)
+        KUNIT_EXPECT_EQ(test, atomic64_read(
+                    &stats[i].value[TEAL_INFO_ELIGIBLE]), (s64)0);
+}
+
+static void teal_c6a3c3c2b_wire_kunit(struct kunit *test)
+{
+    struct teal_rim_final_snapshot a = {
+        .selected = true, .sealed = true, .event_id = 1ULL << 40,
+        .event_time_ns = 123, .stage = TEAL_RIM_FINAL_COMMIT,
+        .outcome = TEAL_RIM_FINAL_ALLOW,
+        .reason = TEAL_RIM_FINAL_EXPLICIT_CONSUMED,
+        .origin = TEAL_RIM_FINAL_EXPLICIT,
+        .requested_role = TEAL_RIM_ADMIN, .peer_role = TEAL_RIM_ADMIN,
+        .admission_observed = true, .peer_observed = true,
+        .route = TEAL_RIM_ROUTE_DEDICATED,
+        .selection = { .epoch = 3, .generation = 7, .rx_portid = 42,
+                       .enforce = true, .ready = true },
+        .terminal = { .epoch = 3, .generation = 7, .rx_portid = 42,
+                      .enforce = true, .ready = true },
+        .candidate = { .observed = true, .ino = 42, .dev = 23 },
+        .peer = { .observed = true, .ino = 42, .dev = 23 },
+        .request_id = 77, .request_epoch = 3, .request_generation = 7,
+        .request_role = TEAL_RIM_ADMIN,
+        .pid = 8, .tgid = 6, .uid = 1000, .euid = 1001,
+    };
+    struct sk_buff *skb;
+    struct nlattr *attr;
+
+    KUNIT_EXPECT_TRUE(test, teal_rim_final_receiver_matches(&a, 7, 42));
+    KUNIT_EXPECT_FALSE(test, teal_rim_final_receiver_matches(&a, 8, 42));
+    KUNIT_EXPECT_FALSE(test, teal_rim_final_receiver_matches(&a, 7, 43));
+    KUNIT_EXPECT_FALSE(test, teal_rim_final_receiver_matches(&a, 7, 0));
+    a.terminal.generation++;
+    KUNIT_EXPECT_FALSE(test, teal_rim_final_receiver_matches(&a, 7, 42));
+    a.terminal.generation--;
+
+    skb = alloc_skb(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, skb);
+    KUNIT_EXPECT_EQ(test, teal_rim_final_encode(skb, &a), 0);
+#define RIM_ATTR(id) nla_find((const struct nlattr *)skb->data, skb->len, id)
+    attr = RIM_ATTR(TEAL_ATTR_RIM_FINAL_EVENT_ID);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr) {
+        KUNIT_EXPECT_EQ(test, nla_len(attr), (int)sizeof(u64));
+        KUNIT_EXPECT_EQ(test, nla_get_u64(attr), a.event_id);
+    }
+    attr = RIM_ATTR(TEAL_ATTR_INFO_EVT);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr)
+        KUNIT_EXPECT_EQ(test, nla_get_u8(attr), (u8)TEAL_INFO_RIM_FINAL);
+    attr = RIM_ATTR(TEAL_ATTR_RIM_FINAL_VERSION);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr)
+        KUNIT_EXPECT_EQ(test, nla_get_u16(attr), (u16)TEAL_RIM_FINAL_VERSION);
+    KUNIT_EXPECT_NOT_NULL(test, RIM_ATTR(TEAL_ATTR_TRANS_ID));
+    KUNIT_EXPECT_NOT_NULL(test, RIM_ATTR(TEAL_ATTR_REQ_EPOCH));
+    KUNIT_EXPECT_NOT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_GENERATION));
+    KUNIT_EXPECT_NOT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_ROLE));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_TICKET_ID));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_FINAL_CAPTURE_ERRNO));
+    skb_trim(skb, 0);
+
+    /* NOT_REACHED owner scope: no request, peer, or stage errno. */
+    a.request_id = 0;
+    a.request_epoch = 0;
+    a.request_generation = 0;
+    a.request_role = TEAL_RIM_NONE;
+    a.origin = TEAL_RIM_FINAL_OWNER;
+    a.requested_role = TEAL_RIM_NOTIFY;
+    a.route = TEAL_RIM_ROUTE_OWNER_NOTIFY;
+    a.stage = TEAL_RIM_FINAL_END;
+    a.outcome = TEAL_RIM_FINAL_NOT_REACHED;
+    a.reason = TEAL_RIM_FINAL_UNSPECIFIED;
+    a.peer_observed = false;
+    a.peer.observed = false;
+    KUNIT_EXPECT_EQ(test, teal_rim_final_encode(skb, &a), 0);
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_TRANS_ID));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_REQ_EPOCH));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_GENERATION));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_ROLE));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_FINAL_PEER_ROLE));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_FINAL_PEER_INO));
+    KUNIT_EXPECT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_FINAL_STAGE_ERRNO));
+    KUNIT_EXPECT_NOT_NULL(test, RIM_ATTR(TEAL_ATTR_RIM_FINAL_CANDIDATE_INO));
+    skb_trim(skb, 0);
+    a.request_id = 1; /* partial stamp must not be emitted */
+    KUNIT_EXPECT_EQ(test, teal_rim_final_encode(skb, &a), -EINVAL);
+    KUNIT_EXPECT_EQ(test, skb->len, (unsigned int)0);
+    a.request_id = 0;
+    skb_put(skb, skb_tailroom(skb));
+    KUNIT_EXPECT_EQ(test, teal_rim_final_encode(skb, &a), -EMSGSIZE);
+    kfree_skb(skb);
+#undef RIM_ATTR
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c3c2b_event_id_kunit),
+    KUNIT_CASE(teal_c6a3c3c2b_wire_kunit),
     KUNIT_CASE(teal_c6a3c3c2a_final_snapshot_kunit),
     KUNIT_CASE(teal_c6a3c3b_owner_notify_kunit),
     KUNIT_CASE(teal_c6a3c3a_rim_routes_kunit),
@@ -6682,6 +6958,67 @@ static int teal_genl_send_info(struct teal_log_entry *log)
     genlmsg_end(skb, hdr);
 
     rc = genlmsg_unicast(&init_net, skb, portid);
+    return teal_info_send_result(teal_info_stats, evt,
+                                 teal_info_unicast_result(rc), rc);
+}
+
+/* No re-routing to a replacement daemon. The lock is released before
+ * allocation/encoding and unicast; a receiver must still verify generation
+ * because a registration can change after the final check.
+ */
+static bool teal_rim_final_receiver_current(
+    const struct teal_rim_final_snapshot *a)
+{
+    unsigned long flags;
+    struct teal_rim_runtime runtime;
+    bool matches;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    matches = teal_rim_final_receiver_matches(a, runtime.generation,
+                            (u32)atomic_read(&teal_daemon_rx_portid));
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+    return matches;
+}
+
+static int teal_genl_send_rim_final(const struct teal_rim_final_snapshot *a)
+{
+    const enum teal_info_evt evt = TEAL_INFO_RIM_FINAL;
+    struct sk_buff *skb;
+    void *hdr;
+    int rc;
+
+    if (!a->event_id)
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_ENCODE_FAILED, -EOVERFLOW);
+    if (!teal_rim_final_receiver_current(a))
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_NO_RECEIVER, -ESRCH);
+    skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
+    if (!skb)
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_SKB_ALLOC_FAILED, -ENOMEM);
+    hdr = genlmsg_put(skb, 0, atomic_inc_return(&teal_nl_seq),
+                      &teal_nl_family, 0, TEAL_CMD_INFO);
+    if (!hdr) {
+        nlmsg_free(skb);
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_ENCODE_FAILED, -EMSGSIZE);
+    }
+    rc = teal_rim_final_encode(skb, a);
+    if (rc) {
+        genlmsg_cancel(skb, hdr);
+        nlmsg_free(skb);
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_ENCODE_FAILED, rc);
+    }
+    genlmsg_end(skb, hdr);
+    if (!teal_rim_final_receiver_current(a)) {
+        nlmsg_free(skb);
+        return teal_info_send_result(teal_info_stats, evt,
+                                     TEAL_INFO_NO_RECEIVER, -ESRCH);
+    }
+    rc = genlmsg_unicast(&init_net, skb, a->selection.rx_portid);
     return teal_info_send_result(teal_info_stats, evt,
                                  teal_info_unicast_result(rc), rc);
 }

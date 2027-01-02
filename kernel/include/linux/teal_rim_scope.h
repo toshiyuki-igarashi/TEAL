@@ -10,46 +10,46 @@ struct sockaddr;
 struct teal_rim_proof;
 
 #ifdef CONFIG_SECURITY_TEAL
-/* Internal observation values, not wire IDs or authorization state. */
+/* Observation values fixed by RIM_FINAL payload v1; not authorization state. */
 enum teal_rim_final_stage {
-	TEAL_RIM_FINAL_NONE,
-	TEAL_RIM_FINAL_ADMISSION,
-	TEAL_RIM_FINAL_COMMIT,
-	TEAL_RIM_FINAL_END,
+	TEAL_RIM_FINAL_NONE = 0,
+	TEAL_RIM_FINAL_ADMISSION = 1,
+	TEAL_RIM_FINAL_COMMIT = 2,
+	TEAL_RIM_FINAL_END = 3,
 };
 
 enum teal_rim_final_outcome {
 	TEAL_RIM_FINAL_DENY = 1,
-	TEAL_RIM_FINAL_ALLOW,
-	TEAL_RIM_FINAL_BYPASS_AUDIT,
-	TEAL_RIM_FINAL_BYPASS_DISABLED,
-	TEAL_RIM_FINAL_NOT_REACHED,
+	TEAL_RIM_FINAL_ALLOW = 2,
+	TEAL_RIM_FINAL_BYPASS_AUDIT = 3,
+	TEAL_RIM_FINAL_BYPASS_DISABLED = 4,
+	TEAL_RIM_FINAL_NOT_REACHED = 5,
 };
 
 enum teal_rim_final_reason {
-	TEAL_RIM_FINAL_UNSPECIFIED,
-	TEAL_RIM_FINAL_ROUTE_DENIED,
-	TEAL_RIM_FINAL_CAPTURE_FAILED,
-	TEAL_RIM_FINAL_REQUEST_BUILD_FAILED,
-	TEAL_RIM_FINAL_REQUEST_ADMISSION_FAILED,
-	TEAL_RIM_FINAL_REQUEST_PUBLICATION_FAILED,
-	TEAL_RIM_FINAL_RESPONSE_DENIED_OR_UNAVAILABLE,
-	TEAL_RIM_FINAL_RESPONSE_INTERRUPTED,
-	TEAL_RIM_FINAL_PROOF_ARM_FAILED,
-	TEAL_RIM_FINAL_OWNER_ARM_FAILED,
-	TEAL_RIM_FINAL_UNKNOWN_PEER,
-	TEAL_RIM_FINAL_RUNTIME_INVALID,
-	TEAL_RIM_FINAL_ROLE_MISMATCH,
-	TEAL_RIM_FINAL_PROOF_INVALID,
-	TEAL_RIM_FINAL_IDENTITY_MISMATCH,
-	TEAL_RIM_FINAL_EXPLICIT_CONSUMED,
-	TEAL_RIM_FINAL_OWNER_CONSUMED,
+	TEAL_RIM_FINAL_UNSPECIFIED = 0,
+	TEAL_RIM_FINAL_ROUTE_DENIED = 1,
+	TEAL_RIM_FINAL_CAPTURE_FAILED = 2,
+	TEAL_RIM_FINAL_REQUEST_BUILD_FAILED = 3,
+	TEAL_RIM_FINAL_REQUEST_ADMISSION_FAILED = 4,
+	TEAL_RIM_FINAL_REQUEST_PUBLICATION_FAILED = 5,
+	TEAL_RIM_FINAL_RESPONSE_DENIED_OR_UNAVAILABLE = 6,
+	TEAL_RIM_FINAL_RESPONSE_INTERRUPTED = 7,
+	TEAL_RIM_FINAL_PROOF_ARM_FAILED = 8,
+	TEAL_RIM_FINAL_OWNER_ARM_FAILED = 9,
+	TEAL_RIM_FINAL_UNKNOWN_PEER = 10,
+	TEAL_RIM_FINAL_RUNTIME_INVALID = 11,
+	TEAL_RIM_FINAL_ROLE_MISMATCH = 12,
+	TEAL_RIM_FINAL_PROOF_INVALID = 13,
+	TEAL_RIM_FINAL_IDENTITY_MISMATCH = 14,
+	TEAL_RIM_FINAL_EXPLICIT_CONSUMED = 15,
+	TEAL_RIM_FINAL_OWNER_CONSUMED = 16,
 };
 
 enum teal_rim_final_origin {
-	TEAL_RIM_FINAL_NO_ARMED_PROOF,
-	TEAL_RIM_FINAL_EXPLICIT,
-	TEAL_RIM_FINAL_OWNER,
+	TEAL_RIM_FINAL_NO_ARMED_PROOF = 0,
+	TEAL_RIM_FINAL_EXPLICIT = 1,
+	TEAL_RIM_FINAL_OWNER = 2,
 };
 
 struct teal_rim_final_runtime {
@@ -71,13 +71,13 @@ struct teal_rim_final_inode {
 /* Pointer-free, fixed-size snapshot. Only the owning invocation writes
  * it; no reference or authorization may be derived from these fields.
  * Zero means absent only for fields with an explicit validity contract.
- * Wire encoding, event IDs and accounting are subsequent phases.
+ * Event IDs identify observations only, never authorization.
  */
 struct teal_rim_final_snapshot {
 	struct teal_rim_final_runtime selection, terminal;
 	struct teal_rim_final_inode candidate, peer;
 	u64 request_id, request_generation;
-	u64 event_time_ns;
+	u64 event_time_ns, event_id;
 	u32 request_epoch;
 	u32 pid, tgid, uid, euid;
 	int requested_role, peer_role, request_role, route;
@@ -101,6 +101,7 @@ struct teal_rim_connect_scope {
 	bool begun;
 	bool closed;
 #ifdef CONFIG_SECURITY_TEAL
+	bool publish_audit; /* set only by the production scope entry */
 	struct teal_rim_final_snapshot audit;
 #endif
 };
