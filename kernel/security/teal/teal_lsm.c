@@ -874,6 +874,12 @@ static atomic_t teal_runtime_mode = ATOMIC_INIT(TEAL_RUNTIME_AUDIT);
 /* Direct AF_UNIX calls also exist when this built-in LSM is not selected. */
 static bool teal_rim_lsm_initialized;
 static inline bool teal_is_disabled(void);
+static inline bool teal_should_bypass_all(void);
+
+/* One source-level switch for early route delegation, scoped admission
+ * and late enforcement. Do not enable before C6a3c3 integration is complete.
+ */
+#define TEAL_RIM_ENFORCEMENT_ACTIVE 0
 
 void teal_register_decision_maker(int (*callback)(int, void*)) {
     teal_decision_maker = callback;
@@ -1432,9 +1438,10 @@ static int teal_rim_admit_locked(struct teal_request *req,
 
 static int teal_req_enqueue_scoped(struct teal_request *req,
                                    struct teal_rim_connect_scope *scope,
-                                   struct sock *client)
+                                   struct sock *client, bool audit_only)
 {
     unsigned long flags;
+    u32 mode;
     int rc;
     req->id = atomic64_inc_return(&teal_next_id);
 
@@ -1448,9 +1455,17 @@ static int teal_req_enqueue_scoped(struct teal_request *req,
                                   (u32)atomic_read(&teal_current_epoch),
                                   atomic_read(&teal_daemon_ready),
                                   req->transition_rejected);
-    rc = teal_req_admission_status((u32)atomic_read(&teal_runtime_mode),
-                                  atomic_read(&teal_daemon_ready),
-                                  req->transition_rejected, &req->flags);
+    mode = (u32)atomic_read(&teal_runtime_mode);
+    /* A scoped AUDIT observation is never converted into an ENFORCE
+     * request by a mode race. Do not even publish a waiter in that case.
+     */
+    if (audit_only && (mode != TEAL_RUNTIME_AUDIT || scope || client ||
+                       req->rim_role != TEAL_RIM_NONE))
+        rc = -EACCES;
+    else
+        rc = teal_req_admission_status(mode,
+                                      atomic_read(&teal_daemon_ready),
+                                      req->transition_rejected, &req->flags);
     /* Bind the invocation proof before publishing the pending request.
      * A marked request without its own scope cannot enter either lane.
      */
@@ -1487,7 +1502,7 @@ static int teal_req_enqueue_scoped(struct teal_request *req,
 
 static int teal_req_enqueue(struct teal_request *req)
 {
-    return teal_req_enqueue_scoped(req, NULL, NULL);
+    return teal_req_enqueue_scoped(req, NULL, NULL, false);
 }
 
 static inline int teal_decision_to_rc(int decision)
@@ -2743,27 +2758,63 @@ static int teal_rim_scope_capture(struct teal_rim_connect_scope *scope,
     return err;
 }
 
-/* C6a3c2a: collect a candidate only for the three canonical STREAM
- * addresses in stable ENFORCE. This is intentionally observational:
- * no dedicated request, arming, consumption or new rejection yet.
- * Existing socket_connect and AF_UNIX return values are unchanged.
+/* A fixed, mode-independent route is essential: the early LSM hook
+ * runs before the AF_UNIX invocation exists. Never choose the route by
+ * a mutable mode/epoch at that hook. Other socket families/types and
+ * non-canonical addresses keep their original early authorization.
  */
-void teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
-                          const struct socket *sock,
-                          const struct sockaddr *address, int addrlen)
+static enum teal_rim_role
+teal_rim_connect_role(const struct socket *sock,
+                      const struct sockaddr *address, int addrlen)
+{
+    if (!sock || sock->type != SOCK_STREAM)
+        return TEAL_RIM_NONE;
+    if (sock->sk && sock->sk->sk_family != AF_UNIX)
+        return TEAL_RIM_NONE;
+    return teal_rim_classify_address(address, addrlen, false);
+}
+
+static bool teal_rim_defer_connect(bool active, const struct socket *sock,
+                                   const struct sockaddr *address, int addrlen)
+{
+    return active && sock && sock->sk &&
+           teal_rim_is_management(teal_rim_connect_role(sock, address,
+                                                        addrlen));
+}
+
+static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
+                                struct sock *client);
+
+/* Scope owns all canonical management authorization when activated.
+ * A denial terminates the core invocation before BPF/peer lookup.
+ * With activation disabled preserve the existing observational capture.
+ */
+static int teal_rim_scope_begin_impl(struct teal_rim_connect_scope *scope,
+                                     const struct socket *sock,
+                                     const struct sockaddr *address,
+                                     int addrlen, bool active)
 {
     if (scope->begun || scope->closed)
-        return;
+        return active ? -EACCES : 0;
 
     scope->begun = true;
     scope->capture_status = -EOPNOTSUPP;
-    if (!sock || sock->type != SOCK_STREAM)
-        return;
+    scope->requested_role = teal_rim_connect_role(sock, address, addrlen);
+    if (!teal_rim_is_management(scope->requested_role))
+        return 0;
 
-    scope->requested_role = teal_rim_classify_address(address,
-                                                      addrlen, false);
-    if (teal_rim_is_management(scope->requested_role))
-        scope->capture_status = teal_rim_scope_capture(scope, sock->sk);
+    if (active)
+        return teal_rim_scope_admit(scope, sock->sk);
+
+    scope->capture_status = teal_rim_scope_capture(scope, sock->sk);
+    return 0;
+}
+int teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
+                         const struct socket *sock,
+                         const struct sockaddr *address, int addrlen)
+{
+    return teal_rim_scope_begin_impl(scope, sock, address, addrlen,
+                                      TEAL_RIM_ENFORCEMENT_ACTIVE);
 }
 EXPORT_SYMBOL_GPL(teal_rim_scope_begin);
 
@@ -2879,7 +2930,10 @@ static int teal_rim_admit_locked(struct teal_request *req,
 {
     struct teal_rim_runtime runtime = teal_rim_runtime_locked();
 
-    if (!teal_rim_available_locked()) {
+    /* Recheck owner under the same lock as binding and publication.
+     * A concurrent REGISTER must not create a self-authorization wait.
+     */
+    if (!teal_rim_available_locked() || teal_daemon_is_current_owner()) {
         teal_rim_scope_spend(scope);
         return -EACCES;
     }
@@ -2930,36 +2984,16 @@ static bool teal_rim_request_arm(
     return teal_rim_proof_arm(scope->proof, scope, &stamp, runtime, true);
 }
 
-/* Sleepable request/response path. A zero return means ARMED only,
- * never permission to proceed without the definitive live-peer check.
- *
- * C6a3c2b deliberately has no live caller. Enable this together with
- * replacement of the ordinary early CONNECT route for this scope and
- * the late peer enforcement hook, never issue two policy requests for
- * the same invocation. No request or proof escapes this call/scope.
+/* Use the same identity and log context builder for both lanes.
+ * The ordinary AUDIT observation keeps the existing zero target dev/ino.
  */
-static __maybe_unused int
-teal_rim_scope_authorize(struct teal_rim_connect_scope *scope,
-                         struct sock *client)
+static struct teal_request *teal_rim_build_connect_req(enum teal_rim_role role,
+                                                        struct inode *inode)
 {
     const char *program = "-", *script = "-", *args = "-";
-    struct teal_rim_runtime runtime;
-    struct teal_task_meta *meta;
-    struct teal_request *req;
-    struct inode *inode;
-    unsigned long flags;
+    struct teal_task_meta *meta = teal_task_meta_current();
     char comm[TASK_COMM_LEN];
-    int rc, decision;
 
-    might_sleep();
-    if (!teal_rim_scope_context_matches(scope, client, current, current_cred()) ||
-        scope->proof->state != TEAL_RIM_PROOF_IDENTIFIED) {
-        teal_rim_scope_spend(scope);
-        return -EACCES;
-    }
-
-    inode = scope->proof->inode;
-    meta = teal_task_meta_current();
     if (meta && meta->magic == TEAL_TASK_META_MAGIC) {
         if (meta->program[0])
             program = meta->program;
@@ -2969,15 +3003,43 @@ teal_rim_scope_authorize(struct teal_rim_connect_scope *scope,
             args = meta->args_head;
     }
     teal_get_current_comm(comm, sizeof(comm));
-    req = teal_req_build("CONNECT", teal_rim_role_path(scope->requested_role),
-                         inode->i_sb->s_dev, inode->i_ino, "-", 0, 0,
-                         program, script, comm, args);
+    return teal_req_build("CONNECT", teal_rim_role_path(role),
+                          inode ? inode->i_sb->s_dev : 0,
+                          inode ? inode->i_ino : 0, "-", 0, 0,
+                          program, script, comm, args);
+}
+
+/* Sleepable request/response path. A zero return means ARMED only,
+ * never permission to proceed without the definitive live-peer check.
+ *
+ * Only the canonical scoped ENFORCE lane can call this function when
+ * the common activation switch is enabled. No generic fallback or
+ * second request is permitted. No request escapes this call.
+ */
+static int
+teal_rim_scope_authorize(struct teal_rim_connect_scope *scope,
+                         struct sock *client)
+{
+    struct teal_rim_runtime runtime;
+    struct teal_request *req;
+    unsigned long flags;
+    int rc, decision;
+
+    might_sleep();
+    if (!teal_rim_scope_context_matches(scope, client, current, current_cred()) ||
+        scope->proof->state != TEAL_RIM_PROOF_IDENTIFIED) {
+        teal_rim_scope_spend(scope);
+        return -EACCES;
+    }
+
+    req = teal_rim_build_connect_req(scope->requested_role,
+                                     scope->proof->inode);
     if (!req) {
         teal_rim_scope_spend(scope);
         return -ENOMEM;
     }
     req->rim_role = scope->requested_role;
-    rc = teal_req_enqueue_scoped(req, scope, client);
+    rc = teal_req_enqueue_scoped(req, scope, client, false);
     if (rc < 0)
         goto out_fail;
 
@@ -2996,6 +3058,98 @@ out_fail:
         teal_rim_scope_spend(scope);
     kfree(req);
     return rc;
+}
+
+enum teal_rim_admission_route {
+    TEAL_RIM_ROUTE_BYPASS,
+    TEAL_RIM_ROUTE_AUDIT,
+    TEAL_RIM_ROUTE_DEDICATED,
+    TEAL_RIM_ROUTE_DENY,
+};
+
+/* Pure lane decision. No generic ENFORCE request can originate here.
+ * Current-owner/no-executable/kernel-thread exemptions of the ordinary
+ * hook are NOT RIM authorization in ENFORCE. NOTIFY owner support is a
+ * separate step; do not synchronously ask teald to authorize itself.
+ */
+static enum teal_rim_admission_route
+teal_rim_select_route(const struct teal_rim_runtime *runtime,
+                      bool available, bool disabled, bool ordinary_bypass)
+{
+    if (disabled)
+        return TEAL_RIM_ROUTE_BYPASS;
+    if (runtime->transitioning)
+        return TEAL_RIM_ROUTE_DENY;
+    if (!runtime->enforce)
+        return ordinary_bypass ? TEAL_RIM_ROUTE_BYPASS : TEAL_RIM_ROUTE_AUDIT;
+    if (!available || !teal_rim_runtime_stable(runtime) || ordinary_bypass)
+        return TEAL_RIM_ROUTE_DENY;
+    return TEAL_RIM_ROUTE_DEDICATED;
+}
+
+/* Send a normal one-way observation only if admission still selects
+ * AUDIT. No pending waiter, proof, ticket request or Guard fallback.
+ * Transport failure after AUDIT admission keeps its nonblocking semantics.
+ */
+static int teal_rim_audit_connect(enum teal_rim_role role)
+{
+    struct teal_request *req = teal_rim_build_connect_req(role, NULL);
+    int rc;
+
+    if (!req)
+        return -ENOMEM;
+    rc = teal_req_enqueue_scoped(req, NULL, NULL, true);
+    if (req->flags & TEAL_REQ_F_AUDIT)
+        rc = 0;
+    kfree(req);
+    return rc;
+}
+
+/* Sleepable; called at most once per owning AF_UNIX invocation.
+ * A retry of Linux peer lookup within the invocation cannot issue
+ * another request. A later syscall/io_uring attempt has a new scope.
+ */
+static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
+                                struct sock *client)
+{
+    struct teal_rim_runtime runtime;
+    enum teal_rim_admission_route route;
+    unsigned long flags;
+    bool ordinary_bypass;
+
+    might_sleep();
+    if (!client || client->sk_family != AF_UNIX ||
+        client->sk_type != SOCK_STREAM)
+        return -EACCES;
+
+    /* May acquire/release executable references; never under daemon lock.
+     * Kernel-created sockets remain non-observed in AUDIT and cannot
+     * acquire a management proof in ENFORCE in this stage.
+     */
+    ordinary_bypass = client->sk_kern_sock || teal_should_bypass_all();
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    route = teal_rim_select_route(&runtime, teal_rim_available_locked(),
+                 teal_is_disabled() || !READ_ONCE(teal_rim_lsm_initialized),
+                 ordinary_bypass || teal_daemon_is_current_owner());
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+
+    switch (route) {
+    case TEAL_RIM_ROUTE_BYPASS:
+        return 0;
+    case TEAL_RIM_ROUTE_AUDIT:
+        return teal_rim_audit_connect(scope->requested_role);
+    case TEAL_RIM_ROUTE_DEDICATED:
+        scope->capture_status = teal_rim_scope_capture(scope, client);
+        if (scope->capture_status)
+            return -EACCES;
+        /* A successful reply only arms the proof. The actual peer is
+         * checked by scope_commit before Linux changes socket state.
+         */
+        return teal_rim_scope_authorize(scope, client);
+    default:
+        return -EACCES;
+    }
 }
 
 /* Explicit commit outcomes, distinct from the earlier policy decision.
@@ -3116,8 +3270,6 @@ static int teal_rim_scope_commit_live(struct teal_rim_connect_scope *scope,
  * issuance, ordinary-route exclusion, and the authenticated NOTIFY owner
  * path. This is a source-level staging constant, not a runtime bypass.
  */
-#define TEAL_RIM_ENFORCEMENT_ACTIVE 0
-
 int teal_rim_scope_commit(struct teal_rim_connect_scope *scope,
                           struct sock *client, struct sock *other)
 {
@@ -4223,7 +4375,83 @@ static void teal_c6a3c2c_rim_commit_kunit(struct kunit *test)
     KUNIT_EXPECT_EQ(test, teal_rim_scope_commit(NULL, NULL, NULL), 0);
 }
 
+static void teal_c6a3c3a_rim_routes_kunit(struct kunit *test)
+{
+    struct teal_rim_runtime runtime = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+    };
+    struct teal_rim_connect_scope scope = { };
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    struct socket sock = { .type = SOCK_STREAM };
+    struct sock *sk;
+    const char *names[] = {
+        "/run/teal/teald.sock", "/run/teal/teal_pam.sock",
+        "/run/teal/teal-notify.sock",
+    };
+    size_t i;
+
+    sk = kunit_kzalloc(test, sizeof(*sk), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, sk);
+    sk->sk_family = AF_UNIX;
+    sk->sk_type = SOCK_STREAM;
+    sock.sk = sk;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++) {
+        strscpy(addr.sun_path, names[i], sizeof(addr.sun_path));
+        KUNIT_EXPECT_TRUE(test, teal_rim_defer_connect(true, &sock,
+                                  (struct sockaddr *)&addr, sizeof(addr)));
+        KUNIT_EXPECT_FALSE(test, teal_rim_defer_connect(false, &sock,
+                                  (struct sockaddr *)&addr, sizeof(addr)));
+    }
+    sock.type = SOCK_SEQPACKET;
+    KUNIT_EXPECT_FALSE(test, teal_rim_defer_connect(true, &sock,
+                              (struct sockaddr *)&addr, sizeof(addr)));
+    sock.type = SOCK_STREAM;
+    sk->sk_family = AF_INET;
+    KUNIT_EXPECT_FALSE(test, teal_rim_defer_connect(true, &sock,
+                              (struct sockaddr *)&addr, sizeof(addr)));
+    sk->sk_family = AF_UNIX;
+    strscpy(addr.sun_path, "/tmp/ordinary.sock", sizeof(addr.sun_path));
+    KUNIT_EXPECT_FALSE(test, teal_rim_defer_connect(true, &sock,
+                              (struct sockaddr *)&addr, sizeof(addr)));
+    memset(addr.sun_path, 0, sizeof(addr.sun_path));
+    addr.sun_path[1] = 'a';
+    KUNIT_EXPECT_FALSE(test, teal_rim_defer_connect(true, &sock,
+                              (struct sockaddr *)&addr, sizeof(addr)));
+
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false),
+                    TEAL_RIM_ROUTE_DEDICATED);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, true),
+                    TEAL_RIM_ROUTE_DENY);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, false),
+                    TEAL_RIM_ROUTE_DENY);
+    runtime.ready = false;
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false),
+                    TEAL_RIM_ROUTE_DENY);
+    runtime.enforce = false;
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, false),
+                    TEAL_RIM_ROUTE_AUDIT);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, true),
+                    TEAL_RIM_ROUTE_BYPASS);
+    runtime.transitioning = true;
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false),
+                    TEAL_RIM_ROUTE_DENY);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, true, false),
+                    TEAL_RIM_ROUTE_BYPASS);
+
+    /* No live request: an ordinary invocation cannot enter the scoped
+     * lane even with activation selected. A second begin is rejected.
+     */
+    KUNIT_EXPECT_EQ(test, teal_rim_scope_begin_impl(&scope, &sock,
+                       (struct sockaddr *)&addr, sizeof(addr), true), 0);
+    KUNIT_EXPECT_TRUE(test, scope.begun);
+    KUNIT_EXPECT_EQ(test, teal_rim_scope_begin_impl(&scope, &sock,
+                       (struct sockaddr *)&addr, sizeof(addr), true), -EACCES);
+    teal_rim_scope_end(&scope);
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c3a_rim_routes_kunit),
     KUNIT_CASE(teal_c6a3c2c_rim_commit_kunit),
     KUNIT_CASE(teal_c6a3c2b_rim_request_kunit),
     KUNIT_CASE(teal_c6a3c2a_candidate_kunit),
@@ -6727,6 +6955,13 @@ static int teal_socket_connect(struct socket *sock, struct sockaddr *address, in
     // ==========================================================
     // 0. 最優先: TEAL全体がバイパスモードなら一切の処理をスキップ
     // ==========================================================
+    /* All canonical management STREAM requests are owned by AF_UNIX
+     * scope admission once enabled, regardless of current runtime mode.
+     * The standard LSM hook remains available to other LSMs.
+     */
+    if (teal_rim_defer_connect(TEAL_RIM_ENFORCEMENT_ACTIVE, sock,
+                               address, addrlen))
+        return 0;
     if (teal_should_bypass_all())
         return 0;
 

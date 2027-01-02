@@ -16,13 +16,13 @@ struct teal_rim_proof;
 struct teal_rim_connect_scope {
 	struct teal_rim_proof *proof;
 	int requested_role;
-	int capture_status; /* observation only until RIM enforcement */
+	int capture_status; /* candidate identity result */
 	bool begun;
 	bool closed;
 };
 
 #ifdef CONFIG_SECURITY_TEAL
-void teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
+int teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
 			  const struct socket *sock,
 			  const struct sockaddr *address, int addrlen);
 /* Called after standard LSM approval with both UNIX state locks held. */
@@ -30,11 +30,12 @@ int teal_rim_scope_commit(struct teal_rim_connect_scope *scope,
                           struct sock *client, struct sock *other);
 void teal_rim_scope_end(struct teal_rim_connect_scope *scope);
 #else
-static inline void
+static inline int
 teal_rim_scope_begin(struct teal_rim_connect_scope *scope,
 		     const struct socket *sock,
 		     const struct sockaddr *address, int addrlen)
 {
+	return 0;
 }
 static inline int
 teal_rim_scope_commit(struct teal_rim_connect_scope *scope,

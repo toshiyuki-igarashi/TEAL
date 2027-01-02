@@ -53,3 +53,31 @@ C6a3c2c intentionally leaves the live bridge inactive in the TEAL source.
 Enable only with dedicated early authorization, ordinary-route exclusion,
 notification-owner handling and compatibility validation in C6a3c3.
 This patch alone does not close the management socket alias gap.
+
+## 0003: scoped CONNECT admission return (C6a3c3a)
+
+Apply only after 0001 and 0002, in numeric order:
+
+- Base (0002-applied) `net/unix/af_unix.c` SHA-256:
+  `c33f1bb35b961ad4516807a04c51a26462c7108c38db7f760f816282d4daa213`
+- Patched `net/unix/af_unix.c` SHA-256:
+  `97d2e71cf362a340a5a931f2cbc7a37281a57527094d64e80146d559b75466e8`
+
+The scope-begin bridge now returns an error if scoped admission fails.
+The original out path and invocation wrapper perform cleanup, before
+BPF rewriting, peer lookup or connection state changes on this error.
+The matching header and LSM source are required. Disabled-TEAL builds
+return zero. The standard Linux LSM interfaces are unchanged.
+
+When the common source-level activation switch is enabled, the early
+TEAL socket_connect hook delegates only canonical management AF_UNIX
+STREAM requests to scope admission, independently of mode. Scope
+admission selects the AUDIT-only or dedicated ENFORCE lane, never both.
+The AUDIT lane cannot become an ordinary ENFORCE request on a race.
+Other requests retain the original early hook. Kernel-created sockets
+and other ordinary bypass subjects cannot acquire dedicated proofs
+in ENFORCE at this stage; authenticated NOTIFY owner handling follows.
+
+C6a3c3a keeps the shared activation switch at zero. Do not enable it
+before the remaining owner, lifecycle, diagnostic and compatibility
+work has been integrated and verified.

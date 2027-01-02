@@ -1,0 +1,15 @@
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+index 3e47018..5aa4c94 100644
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -1482,7 +1482,9 @@ static int unix_stream_connect_scoped(struct socket *sock,
+ 		goto out;
+ 
+ 	/* Record the original input before a possible BPF address rewrite. */
+-	teal_rim_scope_begin(scope, sock, uaddr, addr_len);
++	err = teal_rim_scope_begin(scope, sock, uaddr, addr_len);
++	if (err)
++		goto out;
+ 
+ 	err = BPF_CGROUP_RUN_PROG_UNIX_CONNECT_LOCK(sk, uaddr, &addr_len);
+ 	if (err)
