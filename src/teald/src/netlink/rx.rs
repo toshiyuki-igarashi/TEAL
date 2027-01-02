@@ -164,9 +164,16 @@ struct Shared {
 #[derive(Clone, Default)]
 pub struct RxControl {
     shared: Arc<Shared>,
+    registration_identity: Option<super::registration::RegistrationIdentity>,
 }
 
 impl RxControl {
+    /// Immutable observation owned by this RX transport; closing admission
+    /// does not erase historical provenance or establish current liveness.
+    pub fn registration_identity(&self) -> Option<super::registration::RegistrationIdentity> {
+        self.registration_identity
+    }
+
     pub fn snapshot(&self) -> RxProgress {
         let state = self.shared.state.lock().unwrap();
         RxProgress {
@@ -402,14 +409,26 @@ impl<S> RxWorker<S> {
 }
 
 impl<S: Send + 'static> RxWorker<S> {
+    #[cfg(test)]
     pub(super) fn spawn(
         socket: S,
         decision: mpsc::Sender<TealNetlinkMessage>,
         audit: mpsc::Sender<TealNetlinkMessage>,
         info: Option<mpsc::Sender<TealNetlinkMessage>>,
+        receive: impl FnMut(&mut S) -> Received + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Self::spawn_registered(socket, decision, audit, info, None, receive)
+    }
+
+    pub(super) fn spawn_registered(
+        socket: S,
+        decision: mpsc::Sender<TealNetlinkMessage>,
+        audit: mpsc::Sender<TealNetlinkMessage>,
+        info: Option<mpsc::Sender<TealNetlinkMessage>>,
+        registration_identity: Option<super::registration::RegistrationIdentity>,
         mut receive: impl FnMut(&mut S) -> Received + Send + 'static,
     ) -> std::io::Result<Self> {
-        let control = RxControl::default();
+        let control = RxControl { registration_identity, ..RxControl::default() };
         let thread_control = control.clone();
         let socket = Arc::new(Mutex::new(socket));
         let thread_socket = Arc::clone(&socket);
@@ -1118,5 +1137,41 @@ mod tests {
         assert!(!dropped.load(Ordering::SeqCst));
         drop(stopped);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod registration_identity_tests {
+    use super::*;
+    use crate::netlink::registration::tests::test_identity;
+
+    #[test]
+    fn c6a3c3c3e1b2_rx_registration_identity_is_owned_per_transport() {
+        let boot = uuid::Uuid::new_v4();
+        let first = test_identity(7, 42, boot);
+        let second = test_identity(8, 42, boot);
+        let spawn = |identity| {
+            let (decision, _decision_rx) = mpsc::channel(1);
+            let (audit, _audit_rx) = mpsc::channel(1);
+            RxWorker::spawn_registered((), decision, audit, None, identity,
+                |_| Received::Fatal("test transport stopped".into())).unwrap()
+        };
+
+        let a = spawn(Some(first));
+        let old_control = a.control();
+        let b = spawn(Some(second));
+        let new_control = b.control();
+        let legacy = spawn(None);
+        assert_eq!(old_control.registration_identity(), Some(first));
+        assert_eq!(new_control.registration_identity(), Some(second));
+        assert_eq!(legacy.control().registration_identity(), None);
+        let _ = old_control.close_requests(Instant::now() + Duration::from_secs(1));
+        let _ = old_control.close_info();
+        let _ = a.join();
+        let _ = b.join();
+        let _ = legacy.join();
+        assert_eq!(old_control.registration_identity(), Some(first));
+        assert_eq!(new_control.registration_identity(), Some(second));
+        assert_eq!(RxControl::default().registration_identity(), None);
     }
 }

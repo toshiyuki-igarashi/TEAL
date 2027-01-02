@@ -583,6 +583,7 @@ async fn rim_lifecycle_case(
 
     let epoch = Arc::new(AtomicU32::new(9));
     let writer = NlWriter {
+        registration_identity: None,
         tx: tx.clone(), family_id: 32, ticket_transition: Arc::new(AtomicBool::new(false)),
         ticket_publication: Arc::new(Mutex::new(())), test_epoch: Some(epoch.clone()),
         test_audit_capacity: None,

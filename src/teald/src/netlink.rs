@@ -35,6 +35,7 @@ pub mod info_status;
 pub mod info_health;
 pub mod rim;
 pub mod rim_final;
+pub mod registration;
 pub mod rx;
 pub mod tx;
 pub mod session;
@@ -340,6 +341,8 @@ pub enum TealAttr {
     RimFinalTerminalFlags = 119,
     RimFinalRealUid = 120,
     RimFinalThreadPid = 121,
+    RegisterGeneration = 122,
+    RegisterRxPortid = 123,
 }
 impl NlAttrType for TealAttr {}
 
@@ -702,6 +705,7 @@ pub enum NetlinkSendRequest {
 pub struct NlWriter {
     pub(crate) tx: tx::TxSender,
     pub family_id: u16,
+    registration_identity: Option<registration::RegistrationIdentity>,
     ticket_transition: Arc<AtomicBool>,
     // Serialize final admission/publication with the start of a transition.
     // Never hold this synchronous lock across an await.
@@ -724,6 +728,12 @@ impl Drop for TicketTransitionGuard {
 }
 
 impl NlWriter {
+    /// Historical identity of the RX registration paired with this writer.
+    /// This is not a check of current kernel registration or READY state.
+    pub fn registration_identity(&self) -> Option<registration::RegistrationIdentity> {
+        self.registration_identity
+    }
+
     pub fn ticket_transition_active(&self) -> bool {
         self.ticket_transition.load(Ordering::Acquire)
     }
@@ -1285,6 +1295,7 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
 
     let family_id = rx_sock.resolve_genl_family("teal_ctrl")?;
     verify_kernel_rx_peer(fd)?;
+    let rx_portid = local_rx_portid(fd)?;
     eprintln!(
         "{}[INFO] Resolved teal_ctrl family ID: {}",
         ktime_prefix(),
@@ -1301,7 +1312,7 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
     )?);
 
     let genlhdr = Genlmsghdr::new(TealCmd::Register, 1, attrs);
-    let nlhdr = Nlmsghdr::new(
+    let mut nlhdr = Nlmsghdr::new(
         None,
         family_id,
         NlmFFlags::new(&[NlmF::Request, NlmF::Ack]),
@@ -1309,41 +1320,32 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
         None,
         NlPayload::Payload(genlhdr),
     );
+    let rx_seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    nlhdr.nl_seq = rx_seq;
     rx_sock.send(nlhdr)?;
-    // REGISTERには通常のGeneric Netlink応答とNLMSG_ERROR(ACK)の両方が届く。
-    // 最初のrecv()だけを読み捨てず、必ずEpochを含む応答を待つ。
-    let next_epoch = loop {
+    // REGISTER has both a Generic Netlink reply and a successful ACK.
+    // Accept capability/identity values only from the reply for our request.
+    let registered = loop {
         let reply = rx_sock
             .recv::<u16, Genlmsghdr<TealCmd, TealAttr>>()?
             .ok_or_else(|| anyhow::anyhow!("REGISTER socket closed"))?;
-        match reply.nl_payload {
-            NlPayload::Payload(genl) if genl.cmd == TealCmd::Register => {
-                KERNEL_GUARD_VERSION
-                    .store(parse_guard_capability(&genl)? as u32, Ordering::Release);
-                KERNEL_GUARD_COMMIT_VERSION.store(
-                    parse_guard_commit_capability(&genl)? as u32,
-                    Ordering::Release,
-                );
-                let next_epoch = parse_register_epoch(&genl)?;
-                // Required: no implicit AUDIT fallback on old/invalid kernel.
-                let runtime_mode = parse_register_runtime_mode(&genl)?;
-                let ready_version = parse_register_ready_version(&genl)?;
-                KERNEL_READY_VERSION.store(ready_version as u32, Ordering::Release);
-                KERNEL_RUNTIME_MODE.store(runtime_mode, Ordering::Release);
-                break next_epoch;
-            }
-            NlPayload::Payload(_) => continue,
-            _ => continue, // Successful ACK may arrive before/after reply.
+        if let Some(parsed) = parse_rx_register_reply(
+            reply, family_id, rx_seq, rx_portid, crate::evidence::rim_boot_id(),
+        )? {
+            break parsed;
         }
     };
-    KERNEL_NEXT_EPOCH.store(next_epoch, Ordering::Release);
-    let rx_portid = rx_sock.pid().unwrap_or(0);
-    anyhow::ensure!(rx_portid != 0, "Netlink PortID missing");
+    // Publish existing capability state only after the entire reply passed.
+    KERNEL_GUARD_VERSION.store(registered.guard_version as u32, Ordering::Release);
+    KERNEL_GUARD_COMMIT_VERSION.store(registered.commit_version as u32, Ordering::Release);
+    KERNEL_READY_VERSION.store(registered.ready_version as u32, Ordering::Release);
+    KERNEL_RUNTIME_MODE.store(registered.runtime_mode, Ordering::Release);
+    KERNEL_NEXT_EPOCH.store(registered.next_epoch, Ordering::Release);
     set_rx_portid(rx_portid);
     eprintln!(
         "{}[INFO] REGISTER next kernel Epoch: {}",
         ktime_prefix(),
-        next_epoch
+        registered.next_epoch
     );
 
     // RXとは独立したTXソケット。GUARD_STATUS/ACKはこのソケットで受信する。
@@ -1428,6 +1430,18 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
         }
     }
 
+    // Retain exactly the immutable identity decoded from our RX REGISTER.
+    // Only attach it to the paired writer/worker after TX has joined.
+    // Missing legacy fields are never inferred from INFO_STATUS or Epoch.
+    let registration_identity = registered.identity;
+    match registration_identity {
+        Some(identity) => eprintln!(
+            "{}[INFO] REGISTER identity generation={} rx_portid={} boot_id={:?}",
+            ktime_prefix(), identity.generation(), identity.rx_portid(), identity.boot_id()
+        ),
+        None => eprintln!("{}[INFO] REGISTER identity unavailable (legacy reply)", ktime_prefix()),
+    }
+
     // Only the managed path changes I/O timeouts after REGISTER.
     if tracked_rx {
         configure_tracked_rx_timeout(&rx_sock)?;
@@ -1469,6 +1483,7 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
     let nl_tx = NlWriter {
         tx: send_tx,
         family_id,
+        registration_identity,
         ticket_transition,
         ticket_publication: Arc::new(StdMutex::new(())),
         #[cfg(test)]
@@ -1480,8 +1495,9 @@ async fn init_socket_inner(tracked_rx: bool, tracked_tx: bool, split_audit: bool
     if tracked_rx {
         // If RX creation fails, dropping the writer closes the TX input;
         // no receiver thread was launched and no READY was published.
-        let rx_worker = rx::RxWorker::spawn(
-            rx_sock, tx_decision, tx_audit, tx_info, move |sock| receive_tracked_rx(sock, family_id),
+        let rx_worker = rx::RxWorker::spawn_registered(
+            rx_sock, tx_decision, tx_audit, tx_info, registration_identity,
+            move |sock| receive_tracked_rx(sock, family_id),
         ).context("spawn tracked Netlink RX")?;
         return Ok((nl_tx, rx_decision, rx_audit, rx_info, Some(rx_worker), tx_worker));
     }
@@ -1607,6 +1623,62 @@ fn classify_tracked_receive_error(error: &anyhow::Error) -> rx::Received {
     } else {
         Received::Fatal(detail)
     }
+}
+
+#[derive(Debug)]
+struct RxRegisterReply {
+    next_epoch: u32,
+    guard_version: u16,
+    commit_version: u16,
+    runtime_mode: u32,
+    ready_version: u16,
+    identity: Option<registration::RegistrationIdentity>,
+}
+
+fn parse_rx_register_reply(
+    reply: Nlmsghdr<u16, Genlmsghdr<TealCmd, TealAttr>>,
+    family_id: u16,
+    expected_seq: u32,
+    local_port: u32,
+    boot_id: Option<uuid::Uuid>,
+) -> Result<Option<RxRegisterReply>> {
+    if reply.nl_seq != expected_seq {
+        return Ok(None);
+    }
+    match reply.nl_payload {
+        NlPayload::Payload(genl)
+            if reply.nl_type == family_id && genl.cmd == TealCmd::Register =>
+        {
+            let identity = registration::decode(&genl, local_port, boot_id)?;
+            Ok(Some(RxRegisterReply {
+                next_epoch: parse_register_epoch(&genl)?,
+                guard_version: parse_guard_capability(&genl)?,
+                commit_version: parse_guard_commit_capability(&genl)?,
+                runtime_mode: parse_register_runtime_mode(&genl)?,
+                ready_version: parse_register_ready_version(&genl)?,
+                identity,
+            }))
+        }
+        NlPayload::Err(e) => anyhow::bail!("RX REGISTER failed: {e:?}"),
+        _ => Ok(None),
+    }
+}
+
+/// Read the actual bound socket address, not a pid supplied in a message.
+/// The same fd is later owned by the RX worker.
+fn local_rx_portid(fd: std::os::fd::RawFd) -> Result<u32> {
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+    if unsafe { libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_nl).cast(), &mut len) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("read RX socket address");
+    }
+    anyhow::ensure!(
+        len as usize == std::mem::size_of_val(&addr)
+            && addr.nl_family == libc::AF_NETLINK as libc::sa_family_t
+            && addr.nl_pid != 0 && addr.nl_groups == 0,
+        "invalid RX Netlink local address"
+    );
+    Ok(addr.nl_pid)
 }
 
 /// Verify the connected peer after family discovery, before REGISTER.
@@ -4534,6 +4606,7 @@ pub(crate) fn ticket_transition_test_writer(epoch: u32) -> (NlWriter, mpsc::Rece
     let writer = NlWriter {
         tx: tx::TxSender::legacy(tx),
         family_id: 32,
+        registration_identity: None,
         ticket_transition: Arc::new(AtomicBool::new(false)),
         ticket_publication: Arc::new(StdMutex::new(())),
         test_epoch: Some(Arc::new(AtomicU32::new(epoch))),
