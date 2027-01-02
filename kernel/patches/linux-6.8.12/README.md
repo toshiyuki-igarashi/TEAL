@@ -81,3 +81,27 @@ in ENFORCE at this stage; authenticated NOTIFY owner handling follows.
 C6a3c3a keeps the shared activation switch at zero. Do not enable it
 before the remaining owner, lifecycle, diagnostic and compatibility
 work has been integrated and verified.
+
+## C6a3c3b: local NOTIFY owner authorization (no new core patch)
+
+Keep 0001, 0002 and 0003 unchanged. Only the TEAL LSM source changes.
+
+In stable ENFORCE, the canonical NOTIFY request from the registered
+daemon owner can enter a separate local proof lane. The owner check uses
+the existing pinned TGID object and generation under daemon_state_lock,
+not a numeric PID, UID, program name or ordinary exemption alone.
+No pending request, request ID, RIM_APPROVE response or ticket is
+generated. The proof remains invocation-local and must match the actual
+listener, role, referred inode, task, client, credentials, epoch and
+generation at commit; current owner identity is checked again.
+Owner ADMIN/PAM requests cannot use this lane. Kernel clients cannot
+acquire either management proof in ENFORCE. A failed local grant never
+falls back to ordinary or dedicated authorization. Stable AUDIT retains
+non-enforcement.
+
+This is the existing post-registration trust boundary, not new daemon
+registration authentication or independent listener-origin attestation.
+The fixed-name and filesystem protection assumptions of C6a2 remain.
+Final decision reporting is deferred to C6a3c3c. The common activation
+switch stays zero until diagnostic, lifecycle and compatibility work is
+complete; no deployed behavior is changed by this stage alone.

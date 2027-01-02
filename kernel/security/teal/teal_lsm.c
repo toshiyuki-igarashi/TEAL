@@ -2410,7 +2410,8 @@ enum teal_rim_proof_state {
     TEAL_RIM_PROOF_EMPTY = 0,
     TEAL_RIM_PROOF_IDENTIFIED, /* owns identity, no request ID or authority */
     TEAL_RIM_PROOF_PREPARED,
-    TEAL_RIM_PROOF_ARMED,
+    TEAL_RIM_PROOF_ARMED,       /* explicit RIM_APPROVE */
+    TEAL_RIM_PROOF_OWNER_ARMED, /* local registered NOTIFY owner, no request */
     TEAL_RIM_PROOF_SPENT,
 };
 
@@ -2426,6 +2427,7 @@ struct teal_rim_runtime {
     bool enforce;
     bool ready;
     bool transitioning;
+    bool current_owner; /* sampled with generation under daemon_state_lock */
 };
 
 struct teal_rim_proof {
@@ -2641,6 +2643,31 @@ teal_rim_proof_arm(struct teal_rim_proof *proof, const void *scope,
     return true;
 }
 
+/* The local owner route is intentionally distinct from a wire response.
+ * No request ID is fabricated. Only the registered owner, in the same
+ * stable ENFORCE generation/epoch as route selection and identity capture,
+ * may arm a NOTIFY proof. This is post-registration identity binding,
+ * not a replacement for trusted-daemon registration or listener provenance.
+ */
+static inline bool
+teal_rim_proof_arm_owner(struct teal_rim_proof *proof, const void *scope,
+                         const struct teal_rim_runtime *admitted,
+                         const struct teal_rim_runtime *runtime)
+{
+    bool identified = proof->state == TEAL_RIM_PROOF_IDENTIFIED;
+
+    if (proof->state != TEAL_RIM_PROOF_EMPTY)
+        proof->state = TEAL_RIM_PROOF_SPENT;
+    if (!identified || !scope || proof->scope != scope ||
+        proof->role != TEAL_RIM_NOTIFY || proof->stamp.request_id ||
+        !admitted->current_owner || !runtime->current_owner ||
+        !teal_rim_capture_matches(proof, admitted) ||
+        !teal_rim_capture_matches(proof, runtime))
+        return false;
+    proof->state = TEAL_RIM_PROOF_OWNER_ARMED;
+    return true;
+}
+
 /* Commit is a constant-size check. Every attempt spends an armed proof,
  * even when a mismatch is detected. No allocation, VFS lookup, reference
  * release or wait is allowed here; release is the caller's obligation.
@@ -2654,16 +2681,27 @@ teal_rim_proof_consume(struct teal_rim_proof *proof, const void *scope,
                        struct teal_rim_peer peer,
                        const struct teal_rim_runtime *runtime)
 {
-    bool armed = proof->state == TEAL_RIM_PROOF_ARMED;
+    bool authorized;
+
+    /* The dedicated and owner proof states have disjoint validation.
+     * In particular a zero ID is valid only for a local NOTIFY grant.
+     */
+    if (proof->state == TEAL_RIM_PROOF_OWNER_ARMED)
+        authorized = runtime->current_owner &&
+                     proof->role == TEAL_RIM_NOTIFY &&
+                     !proof->stamp.request_id &&
+                     teal_rim_capture_matches(proof, runtime);
+    else
+        authorized = proof->state == TEAL_RIM_PROOF_ARMED &&
+                     teal_rim_runtime_matches(&proof->stamp, runtime);
 
     if (proof->state != TEAL_RIM_PROOF_EMPTY)
         proof->state = TEAL_RIM_PROOF_SPENT;
-    return armed && scope && proof->scope == scope &&
+    return authorized && scope && proof->scope == scope &&
            task && proof->task == task &&
            client && proof->client == client &&
            cred && proof->cred == cred &&
-           teal_rim_identity_matches(proof->role, proof->inode, peer) &&
-           teal_rim_runtime_matches(&proof->stamp, runtime);
+           teal_rim_identity_matches(proof->role, proof->inode, peer);
 }
 
 /* Sample the existing runtime latch under its publication lock.
@@ -2679,6 +2717,8 @@ static inline struct teal_rim_runtime teal_rim_runtime_locked(void)
     owner = rcu_dereference_protected(teal_current_daemon_owner,
                          lockdep_is_held(&teal_daemon_state_lock));
     runtime.generation = owner ? owner->generation : 0;
+    runtime.current_owner = owner && !(current->flags & PF_KTHREAD) &&
+                            owner->tgid_pid == task_tgid(current);
     runtime.epoch = (u32)atomic_read(&teal_current_epoch);
     runtime.enforce = atomic_read(&teal_runtime_mode) == TEAL_RUNTIME_ENFORCE;
     runtime.ready = atomic_read(&teal_daemon_ready) &&
@@ -3064,27 +3104,33 @@ enum teal_rim_admission_route {
     TEAL_RIM_ROUTE_BYPASS,
     TEAL_RIM_ROUTE_AUDIT,
     TEAL_RIM_ROUTE_DEDICATED,
+    TEAL_RIM_ROUTE_OWNER_NOTIFY,
     TEAL_RIM_ROUTE_DENY,
 };
 
-/* Pure lane decision. No generic ENFORCE request can originate here.
- * Current-owner/no-executable/kernel-thread exemptions of the ordinary
- * hook are NOT RIM authorization in ENFORCE. NOTIFY owner support is a
- * separate step; do not synchronously ask teald to authorize itself.
+/* Pure lane decision. The ordinary bypass is NOT a RIM grant.
+ * A registered owner gets only the local NOTIFY lane, never a synchronous
+ * request to itself. Kernel clients cannot obtain that local grant.
  */
 static enum teal_rim_admission_route
 teal_rim_select_route(const struct teal_rim_runtime *runtime,
-                      bool available, bool disabled, bool ordinary_bypass)
+                      bool available, bool disabled, bool ordinary_bypass,
+                      enum teal_rim_role role, bool kernel_client)
 {
     if (disabled)
         return TEAL_RIM_ROUTE_BYPASS;
     if (runtime->transitioning)
         return TEAL_RIM_ROUTE_DENY;
     if (!runtime->enforce)
-        return ordinary_bypass ? TEAL_RIM_ROUTE_BYPASS : TEAL_RIM_ROUTE_AUDIT;
-    if (!available || !teal_rim_runtime_stable(runtime) || ordinary_bypass)
+        return (ordinary_bypass || runtime->current_owner || kernel_client) ?
+               TEAL_RIM_ROUTE_BYPASS : TEAL_RIM_ROUTE_AUDIT;
+    if (!available || !teal_rim_runtime_stable(runtime) || kernel_client ||
+        !teal_rim_is_management(role))
         return TEAL_RIM_ROUTE_DENY;
-    return TEAL_RIM_ROUTE_DEDICATED;
+    if (runtime->current_owner)
+        return role == TEAL_RIM_NOTIFY ? TEAL_RIM_ROUTE_OWNER_NOTIFY :
+                                        TEAL_RIM_ROUTE_DENY;
+    return ordinary_bypass ? TEAL_RIM_ROUTE_DENY : TEAL_RIM_ROUTE_DEDICATED;
 }
 
 /* Send a normal one-way observation only if admission still selects
@@ -3105,6 +3151,34 @@ static int teal_rim_audit_connect(enum teal_rim_role role)
     return rc;
 }
 
+/* Capture is sleepable; local arming is serialized with registration,
+ * READY and Epoch publication. No pending request, Netlink send/wait,
+ * fake RIM_APPROVE or ticket is created on this path.
+ */
+static int teal_rim_scope_authorize_owner(
+    struct teal_rim_connect_scope *scope, struct sock *client,
+    const struct teal_rim_runtime *admitted)
+{
+    struct teal_rim_runtime runtime;
+    unsigned long flags;
+    int rc = -EACCES;
+
+    if (!client || client->sk_kern_sock || (current->flags & PF_KTHREAD) ||
+        !teal_rim_scope_context_matches(scope, client, current, current_cred()))
+        goto fail;
+
+    spin_lock_irqsave(&teal_daemon_state_lock, flags);
+    runtime = teal_rim_runtime_locked();
+    if (teal_rim_available_locked() &&
+        teal_rim_proof_arm_owner(scope->proof, scope, admitted, &runtime))
+        rc = 0;
+    spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
+fail:
+    if (rc)
+        teal_rim_scope_spend(scope);
+    return rc;
+}
+
 /* Sleepable; called at most once per owning AF_UNIX invocation.
  * A retry of Linux peer lookup within the invocation cannot issue
  * another request. A later syscall/io_uring attempt has a new scope.
@@ -3115,7 +3189,7 @@ static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
     struct teal_rim_runtime runtime;
     enum teal_rim_admission_route route;
     unsigned long flags;
-    bool ordinary_bypass;
+    bool ordinary_bypass, kernel_client;
 
     might_sleep();
     if (!client || client->sk_family != AF_UNIX ||
@@ -3123,15 +3197,16 @@ static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
         return -EACCES;
 
     /* May acquire/release executable references; never under daemon lock.
-     * Kernel-created sockets remain non-observed in AUDIT and cannot
-     * acquire a management proof in ENFORCE in this stage.
+     * Kernel-created sockets and kernel threads cannot enter either
+     * management proof lane in ENFORCE.
      */
-    ordinary_bypass = client->sk_kern_sock || teal_should_bypass_all();
+    kernel_client = client->sk_kern_sock || (current->flags & PF_KTHREAD);
+    ordinary_bypass = kernel_client || teal_should_bypass_all();
     spin_lock_irqsave(&teal_daemon_state_lock, flags);
     runtime = teal_rim_runtime_locked();
     route = teal_rim_select_route(&runtime, teal_rim_available_locked(),
                  teal_is_disabled() || !READ_ONCE(teal_rim_lsm_initialized),
-                 ordinary_bypass || teal_daemon_is_current_owner());
+                 ordinary_bypass, scope->requested_role, kernel_client);
     spin_unlock_irqrestore(&teal_daemon_state_lock, flags);
 
     switch (route) {
@@ -3139,6 +3214,11 @@ static int teal_rim_scope_admit(struct teal_rim_connect_scope *scope,
         return 0;
     case TEAL_RIM_ROUTE_AUDIT:
         return teal_rim_audit_connect(scope->requested_role);
+    case TEAL_RIM_ROUTE_OWNER_NOTIFY:
+        scope->capture_status = teal_rim_scope_capture(scope, client);
+        if (scope->capture_status)
+            return -EACCES;
+        return teal_rim_scope_authorize_owner(scope, client, &runtime);
     case TEAL_RIM_ROUTE_DEDICATED:
         scope->capture_status = teal_rim_scope_capture(scope, client);
         if (scope->capture_status)
@@ -3208,6 +3288,9 @@ teal_rim_commit_peer(struct teal_rim_connect_scope *scope,
              scope->requested_role != peer.role)
         result = TEAL_RIM_COMMIT_DENY_ROLE;
     else if (!teal_rim_scope_context_matches(scope, client, task, cred))
+        result = TEAL_RIM_COMMIT_DENY_PROOF;
+    else if (scope->proof->state == TEAL_RIM_PROOF_OWNER_ARMED &&
+             client->sk_kern_sock)
         result = TEAL_RIM_COMMIT_DENY_PROOF;
     else if (scope->proof->inode != peer.inode)
         result = TEAL_RIM_COMMIT_DENY_IDENTITY;
@@ -4419,24 +4502,32 @@ static void teal_c6a3c3a_rim_routes_kunit(struct kunit *test)
     KUNIT_EXPECT_FALSE(test, teal_rim_defer_connect(true, &sock,
                               (struct sockaddr *)&addr, sizeof(addr)));
 
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_DEDICATED);
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, true),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, true,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_DENY);
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, false),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, false,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_DENY);
     runtime.ready = false;
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_DENY);
     runtime.enforce = false;
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, false),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, false,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_AUDIT);
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, true),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, false, false, true,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_BYPASS);
     runtime.transitioning = true;
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_DENY);
-    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, true, false),
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, true, false,
+                                          TEAL_RIM_ADMIN, false),
                     TEAL_RIM_ROUTE_BYPASS);
 
     /* No live request: an ordinary invocation cannot enter the scoped
@@ -4450,7 +4541,133 @@ static void teal_c6a3c3a_rim_routes_kunit(struct kunit *test)
     teal_rim_scope_end(&scope);
 }
 
+static void teal_c6a3c3b_owner_notify_kunit(struct kunit *test)
+{
+    const struct teal_rim_runtime ready = {
+        .generation = 7, .epoch = 9, .enforce = true, .ready = true,
+        .current_owner = true,
+    };
+    struct teal_rim_runtime admitted, runtime;
+    struct teal_rim_connect_scope scope = { };
+    struct teal_rim_proof proof, candidate;
+    struct teal_rim_peer peer;
+    struct inode *inode, *replacement;
+    struct super_block *sb;
+    struct sock *client;
+    struct teal_rim_request_stamp reply = { 101, 7, 9 };
+    int i;
+
+    inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+    replacement = kunit_kzalloc(test, sizeof(*replacement), GFP_KERNEL);
+    sb = kunit_kzalloc(test, sizeof(*sb), GFP_KERNEL);
+    client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, inode);
+    KUNIT_ASSERT_NOT_NULL(test, replacement);
+    KUNIT_ASSERT_NOT_NULL(test, sb);
+    KUNIT_ASSERT_NOT_NULL(test, client);
+    inode->i_sb = replacement->i_sb = sb;
+    inode->i_ino = replacement->i_ino = 100;
+    inode->i_mode = replacement->i_mode = S_IFSOCK;
+
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&ready, true, false, true,
+                        TEAL_RIM_NOTIFY, false), TEAL_RIM_ROUTE_OWNER_NOTIFY);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&ready, true, false, false,
+                        TEAL_RIM_ADMIN, false), TEAL_RIM_ROUTE_DENY);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&ready, true, false, true,
+                        TEAL_RIM_PAM, false), TEAL_RIM_ROUTE_DENY);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&ready, true, false, true,
+                        TEAL_RIM_NOTIFY, true), TEAL_RIM_ROUTE_DENY);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&ready, false, false, true,
+                        TEAL_RIM_NOTIFY, false), TEAL_RIM_ROUTE_DENY);
+    runtime = ready;
+    runtime.current_owner = false;
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, false,
+                        TEAL_RIM_NOTIFY, false), TEAL_RIM_ROUTE_DEDICATED);
+    KUNIT_EXPECT_EQ(test, teal_rim_select_route(&runtime, true, false, true,
+                        TEAL_RIM_NOTIFY, false), TEAL_RIM_ROUTE_DENY);
+
+    candidate = (struct teal_rim_proof) {
+        .state = TEAL_RIM_PROOF_IDENTIFIED, .scope = &scope,
+        .role = TEAL_RIM_NOTIFY, .task = current, .cred = current_cred(),
+        .client = client, .inode = inode,
+        .stamp = { .epoch = 9, .generation = 7 },
+    };
+    /* Reject false ownership, registration/mode races and wrong roles
+     * before granting a local proof; every failed arm spends it.
+     */
+    for (i = 0; i < 12; i++) {
+        proof = candidate;
+        admitted = runtime = ready;
+        switch (i) {
+        case 1: admitted.current_owner = false; break;
+        case 2: runtime.current_owner = false; break;
+        case 3: admitted.generation++; break;
+        case 4: runtime.generation++; break;
+        case 5: admitted.epoch++; break;
+        case 6: runtime.epoch++; break;
+        case 7: runtime.ready = false; break;
+        case 8: runtime.transitioning = true; break;
+        case 9: proof.role = TEAL_RIM_ADMIN; break;
+        case 10: proof.stamp.request_id = 101; break;
+        case 11: proof.state = TEAL_RIM_PROOF_PREPARED; break;
+        }
+        KUNIT_EXPECT_EQ(test, teal_rim_proof_arm_owner(&proof, &scope,
+                                &admitted, &runtime), i == 0);
+        KUNIT_EXPECT_EQ(test, proof.state, i == 0 ?
+                    TEAL_RIM_PROOF_OWNER_ARMED : TEAL_RIM_PROOF_SPENT);
+        KUNIT_EXPECT_FALSE(test, teal_rim_proof_arm_owner(&proof, &scope,
+                                    &ready, &ready));
+        KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+    }
+
+    /* The ordinary proof machinery cannot rebind or arm a local owner
+     * grant, and an unbound candidate is never accepted by the final gate.
+     */
+    proof = candidate;
+    KUNIT_ASSERT_TRUE(test, teal_rim_proof_arm_owner(&proof, &scope,
+                                                   &ready, &ready));
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_bind(&proof, &scope, &reply, &ready));
+    proof = candidate;
+    KUNIT_ASSERT_TRUE(test, teal_rim_proof_arm_owner(&proof, &scope,
+                                                   &ready, &ready));
+    KUNIT_EXPECT_FALSE(test, teal_rim_proof_arm(&proof, &scope, &reply,
+                                               &ready, true));
+
+    for (i = 0; i < 12; i++) {
+        runtime = ready;
+        proof = candidate;
+        scope = (struct teal_rim_connect_scope) {
+            .begun = true, .requested_role = TEAL_RIM_NOTIFY, .proof = &proof,
+        };
+        peer = (struct teal_rim_peer) { TEAL_RIM_NOTIFY, inode };
+        KUNIT_ASSERT_TRUE(test, teal_rim_proof_arm_owner(&proof, &scope,
+                                                       &ready, &ready));
+        switch (i) {
+        case 1: runtime.current_owner = false; break;
+        case 2: runtime.generation++; break;
+        case 3: runtime.epoch++; break;
+        case 4: runtime.ready = false; break;
+        case 5: runtime.transitioning = true; break;
+        case 6: peer.inode = replacement; break;
+        case 7: peer.role = TEAL_RIM_PAM; break;
+        case 8: proof.stamp.request_id = 101; break;
+        case 9: proof.state = TEAL_RIM_PROOF_IDENTIFIED; break;
+        case 10: client->sk_kern_sock = true; break;
+        case 11: scope.capture_status = -ESTALE; break;
+        }
+        KUNIT_EXPECT_EQ(test, teal_rim_commit_peer(&scope, current, client,
+                            current_cred(), peer, &runtime, true, false) ==
+                            TEAL_RIM_COMMIT_ALLOW, i == 0);
+        KUNIT_EXPECT_EQ(test, proof.state, TEAL_RIM_PROOF_SPENT);
+        KUNIT_EXPECT_NE(test, teal_rim_commit_peer(&scope, current, client,
+                            current_cred(), peer, &ready, true, false),
+                            TEAL_RIM_COMMIT_ALLOW);
+        client->sk_kern_sock = false;
+    }
+}
+
 static struct kunit_case teal_approve_epoch_cases[] = {
+    KUNIT_CASE(teal_c6a3c3b_owner_notify_kunit),
     KUNIT_CASE(teal_c6a3c3a_rim_routes_kunit),
     KUNIT_CASE(teal_c6a3c2c_rim_commit_kunit),
     KUNIT_CASE(teal_c6a3c2b_rim_request_kunit),
