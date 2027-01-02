@@ -58,8 +58,8 @@ pub struct InfoRxProgress {
     pub ticket_consumed: InfoRxCounts,
     pub ticket_expired: InfoRxCounts,
     pub epoch_mismatch: InfoRxCounts,
-    /// Valid RIM_FINAL payloads. Until Audit integration, admitted events
-    /// explicitly fail at the RX handoff; they are not malformed INFO.
+    /// Valid RIM_FINAL payloads use the existing INFO handoff.
+    /// Completion means queue admission, not Evidence persistence.
     pub rim_final: InfoRxCounts,
     /// Kernel/TEAL-family INFO with a failed payload parse. No subtype
     /// is attributed until the complete payload is validated.
@@ -84,6 +84,7 @@ impl InfoClass {
             TealInfo::TicketConsumed(_) => Self::Consumed,
             TealInfo::TicketExpired(_) => Self::Expired,
             TealInfo::EpochMismatch(_) => Self::EpochMismatch,
+            TealInfo::RimFinal(_) => Self::RimFinal,
         }
     }
 }
@@ -482,15 +483,8 @@ fn run_rx(
             Received::Request(req) => (RxKind::Request, TealNetlinkMessage::Req(req)),
             Received::RimRequest(req) => (RxKind::Request, TealNetlinkMessage::RimReq(req)),
             Received::Info(info) => (RxKind::Info, TealNetlinkMessage::Info(info)),
-            Received::RimFinal(event) => {
-                // Staging boundary: no Audit/Evidence consumer yet. Never
-                // report a successful handoff or convert observation to REQ.
-                if let Some(permit) = control.admit(RxKind::Info, Some(InfoClass::RimFinal)) {
-                    eprintln!("[ERROR-NETLINK] RIM_FINAL event {}: Audit handoff not integrated", event.event_id);
-                    permit.fail();
-                }
-                continue;
-            }
+            Received::RimFinal(event) => (RxKind::Info,
+                TealNetlinkMessage::Info(TealInfo::RimFinal(event))),
             Received::Malformed(kind, error) => {
                 let class = (kind == RxKind::Info).then_some(InfoClass::Malformed);
                 if let Some(permit) = control.admit(kind, class) {
@@ -700,17 +694,38 @@ mod tests {
     }
 
     #[test]
-    fn c6a3c3c3b_valid_final_event_is_not_a_request_or_completed_handoff() {
+    fn c6a3c3c3c_valid_final_event_uses_only_info_lane() {
         let mut f = fixture(4);
         let c = f.worker.control();
         f.input.send(Received::RimFinal(Box::new(super::super::rim_final::test_event()))).unwrap();
         f.input.send(info(12)).unwrap();
         f.input.send(req(13, false)).unwrap();
         assert_req(recv(&mut f.decision), 13);
+        assert!(matches!(recv(&mut f.audit), TealNetlinkMessage::Info(TealInfo::RimFinal(event))
+            if *event == super::super::rim_final::test_event()));
         assert!(matches!(recv(&mut f.audit), TealNetlinkMessage::Info(TealInfo::TicketConsumed(t))
             if t.ticket_id == 12));
-        until(|| c.snapshot().info.completed == 1 && c.snapshot().info.failed == 1);
+        until(|| c.snapshot().info.completed == 2 && c.snapshot().info.failed == 0);
         assert!(f.audit.try_recv().is_err() && f.decision.try_recv().is_err());
+        c.close_requests(Instant::now() + TEST_TIMEOUT);
+        c.close_info();
+        let progress = finish(f.worker).progress;
+        assert_info_accounting(progress);
+        assert_eq!(progress.info_counts.rim_final, InfoRxCounts {
+            observed: 1, admitted: 1, completed: 1, ..Default::default()
+        });
+        assert_eq!(progress.info_counts.malformed, InfoRxCounts::default());
+        assert_eq!(progress.requests.completed, 1);
+        assert!(progress.is_clean());
+    }
+
+    #[test]
+    fn c6a3c3c3c_closed_info_receiver_counts_final_handoff_failure() {
+        let f = fixture(1);
+        let c = f.worker.control();
+        drop(f.audit);
+        f.input.send(Received::RimFinal(Box::new(super::super::rim_final::test_event()))).unwrap();
+        until(|| c.snapshot().info.failed == 1);
         c.close_requests(Instant::now() + TEST_TIMEOUT);
         c.close_info();
         let progress = finish(f.worker).progress;
@@ -719,7 +734,7 @@ mod tests {
             observed: 1, admitted: 1, failed: 1, ..Default::default()
         });
         assert_eq!(progress.info_counts.malformed, InfoRxCounts::default());
-        assert_eq!(progress.requests.completed, 1);
+        assert_eq!(progress.requests.admitted, 0);
         assert!(!progress.is_clean());
     }
 

@@ -27,6 +27,7 @@ pub struct InfoEvidenceProgress {
     pub ticket_consumed: InfoEvidenceCounts,
     pub ticket_expired: InfoEvidenceCounts,
     pub epoch_mismatch: InfoEvidenceCounts,
+    pub rim_final: InfoEvidenceCounts,
     /// Saturation invalidates arithmetic comparisons, not record processing.
     pub counter_exhausted: bool,
 }
@@ -36,6 +37,7 @@ enum Class {
     Consumed,
     Expired,
     EpochMismatch,
+    RimFinal,
 }
 
 impl InfoEvidenceProgress {
@@ -44,6 +46,7 @@ impl InfoEvidenceProgress {
             Class::Consumed => &mut self.ticket_consumed,
             Class::Expired => &mut self.ticket_expired,
             Class::EpochMismatch => &mut self.epoch_mismatch,
+            Class::RimFinal => &mut self.rim_final,
         };
         let counter = field(counts);
         if let Some(next) = counter.checked_add(1) {
@@ -68,6 +71,7 @@ impl InfoEvidenceTracker {
             LogType::TicketConsumed => Class::Consumed,
             LogType::TicketExpired => Class::Expired,
             LogType::EpochMismatch => Class::EpochMismatch,
+            LogType::RimFinal => Class::RimFinal,
             _ => return None,
         };
         self.count(class, |p| &mut p.admitted);
@@ -149,4 +153,27 @@ mod tests {
         assert_eq!(progress.ticket_consumed.written, 1);
         assert_eq!(progress.ticket_expired, InfoEvidenceCounts::default());
     }
+    #[test]
+    fn c6a3c3c3c_final_evidence_counts_all_terminal_stages() {
+        let tracker = InfoEvidenceTracker::default();
+        let admit = || tracker.admit(&LogType::RimFinal).unwrap();
+        admit().queue_failed();
+        drop(admit());
+        let mut work = admit();
+        work.queued();
+        drop(work);
+        let mut work = admit();
+        work.queued();
+        work.write_failed();
+        let mut work = admit();
+        work.queued();
+        work.written();
+        let progress = tracker.snapshot();
+        assert_eq!(progress.rim_final, InfoEvidenceCounts {
+            admitted: 5, queued: 3, written: 1, queue_failed: 1, write_failed: 1,
+            abandoned_before_queue: 1, abandoned_after_queue: 1
+        });
+        assert_eq!(progress.ticket_consumed, InfoEvidenceCounts::default());
+    }
+
 }

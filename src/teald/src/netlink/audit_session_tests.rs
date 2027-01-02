@@ -784,3 +784,178 @@ async fn c6a3b2c_rim_notification_failure_preserves_evidence() {
     use teal_policy_engine::types::Effect;
     rim_lifecycle_case(rim::RimRole::Admin, Some(Effect::Deny), false, false, false, false, true).await;
 }
+
+// Real managed RX/Audit/Evidence lifecycle, isolated transport and storage.
+// RIM_FINAL cannot produce TX, policy evaluation or ticket correlation.
+async fn rim_final_evidence_case(fail_write: bool, fail_sync: bool) {
+    use crate::evidence::{EvidenceStorage, schema::AuthInfo};
+    use crate::netlink::rim_final::{Origin, Outcome, Reason, RimFinalRoleValue, Route, Stage};
+    use std::io::{self, Write};
+
+    type FirstWriteGate = (oneshot::Sender<()>, std_mpsc::Receiver<()>);
+    struct Storage {
+        file: Mutex<std::fs::File>,
+        gate: Mutex<Option<FirstWriteGate>>,
+        fail_write: bool,
+        fail_sync: bool,
+    }
+    impl EvidenceStorage for Storage {
+        fn write(&self, entry: &AuditLogEntry) -> io::Result<()> {
+            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                entered.send(()).map_err(|_| io::Error::other("fixture dropped"))?;
+                release.recv_timeout(BUDGET).map_err(io::Error::other)?;
+            }
+            let AuthInfo::RimFinal { rim } = &entry.auth_info else {
+                return Err(io::Error::other("wrong evidence kind"));
+            };
+            if self.fail_write && rim.event.event_id == 1 {
+                return Err(io::Error::other("injected RIM_FINAL write failure"));
+            }
+            let mut file = self.file.lock().unwrap();
+            serde_json::to_writer(&mut *file, entry).map_err(io::Error::other)?;
+            file.write_all(b"\n")
+        }
+        fn sync(&self) -> io::Result<()> {
+            if self.fail_sync {
+                return Err(io::Error::other("injected final synchronization failure"));
+            }
+            self.file.lock().unwrap().sync_all()
+        }
+        fn rotate(&self) -> io::Result<()> { Ok(()) }
+    }
+
+    let path = std::env::temp_dir().join(format!("teal-c6a3c3c3c-{}.jsonl", uuid::Uuid::new_v4()));
+    let (entered, wait) = oneshot::channel();
+    let (release, blocked) = std_mpsc::channel();
+    let storage = Arc::new(Storage {
+        file: Mutex::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap()),
+        gate: Mutex::new(Some((entered, blocked))),
+        fail_write, fail_sync,
+    });
+    let manager = Arc::new(EvidenceManager::managed_test_manager(1, storage).unwrap());
+    let Transport { mut session, input, tx: _tx, mut decision, audit, info: info_rx } =
+        transport(|_, _, _| panic!("RIM_FINAL must never generate TX"));
+    let worker = AuditWorkerLifecycle::new();
+    let monitor = worker.monitor();
+    let (internal, internal_rx) = mpsc::channel(1);
+    drop(internal);
+    let store = Arc::new(TicketAuditStore::new());
+    let handler_manager = manager.clone();
+    let task = tokio::spawn(worker.run_with_handlers(
+        audit, info_rx, internal_rx,
+        |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+        move |message, correlation| {
+            let (manager, store) = (handler_manager.clone(), store.clone());
+            async move { fixture::observe_info(message, &store, &manager, correlation).await }
+        },
+        |_| std::future::ready(AuditOutcome::UnexpectedMessage),
+    ));
+
+    let mut explicit = rim_final::test_event();
+    explicit.event_id = 1;
+    let mut owner = explicit.clone();
+    owner.event_id = 2;
+    owner.request = None;
+    owner.origin = Origin::Owner;
+    owner.reason = Reason::OwnerConsumed;
+    owner.route = Some(Route::OwnerNotify);
+    owner.requested_role = RimFinalRoleValue::Notify;
+    owner.peer_role = Some(RimFinalRoleValue::Notify);
+    let mut incomplete = explicit.clone();
+    incomplete.event_id = 3;
+    incomplete.request = None;
+    incomplete.origin = Origin::NoArmedProof;
+    incomplete.stage = Stage::End;
+    incomplete.outcome = Outcome::NotReached;
+    incomplete.reason = Reason::Unspecified;
+    incomplete.peer = None;
+    incomplete.peer_role = None;
+    incomplete.stage_errno = None;
+    let events = [explicit, owner, incomplete];
+    for event in &events {
+        input.send(rx::Received::RimFinal(Box::new(event.clone()))).unwrap();
+    }
+    tokio::time::timeout(BUDGET, wait).await.unwrap().unwrap();
+    let deadline = Instant::now() + BUDGET;
+    until(deadline, || {
+        let a = monitor.snapshot().info_counts.rim_final;
+        let e = manager.info_progress().unwrap().rim_final;
+        session.progress().rx.info_counts.rim_final.completed == 3
+            && a.admitted == 3 && a.evidence_queued == 2
+            && e.admitted == 3 && e.queued == 2 && e.written == 0
+    }).await;
+
+    // The third handoff is pending, not lost or written. Release only after
+    // the bounded queue is full; no further events are required for recovery.
+    release.send(()).unwrap();
+    until(deadline, || {
+        let e = manager.info_progress().unwrap().rim_final;
+        e.written + e.write_failed == 3
+    }).await;
+
+    session.begin_shutdown(deadline).unwrap();
+    until(deadline, || session.poll().rx.requests.is_drained()).await;
+    until(deadline, || monitor.snapshot().request_producer_drained()).await;
+    assert!(tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), decision.recv())
+        .await.unwrap().is_none());
+    session.close_tx_after_producers_drained().unwrap();
+    until(deadline, || session.poll().phase == SessionPhase::ReadyToRelease).await;
+    let transport = session.release().unwrap();
+    assert!(transport.is_clean());
+    let r = transport.rx.info_counts;
+    assert_eq!(r.rim_final.completed, 3);
+    assert_eq!(r.rim_final.failed, 0);
+    assert_eq!(r.ticket_consumed, Default::default());
+
+    let audit = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
+        .await.unwrap().unwrap();
+    assert!(audit.all_drained());
+    assert!(audit.info.handlers_finished_without_known_failure());
+    let a = audit.info_counts.rim_final;
+    assert_eq!(a.admitted, 3);
+    assert_eq!(a.evidence_queued, 3);
+    assert_eq!(a.correlation_matched, 0);
+    assert_eq!(a.correlation_missing, 0);
+    assert_eq!(a.failed + a.abandoned, 0);
+
+    manager.close_admission().unwrap();
+    let report = manager.shutdown_until(deadline).await.unwrap();
+    assert_eq!(report.is_clean(), !fail_write && !fail_sync);
+    assert_eq!(report.final_sync_ok, !fail_sync);
+    let e = report.info_counts.rim_final;
+    assert_eq!(e.admitted, 3);
+    assert_eq!(e.queued, 3);
+    assert_eq!(e.written, 3 - u64::from(fail_write));
+    assert_eq!(e.write_failed, u64::from(fail_write));
+    assert_eq!(e.queue_failed + e.abandoned_before_queue + e.abandoned_after_queue, 0);
+    assert_eq!(report.info_counts.ticket_consumed, Default::default());
+
+    let jsonl = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut ids = Vec::new();
+    for line in jsonl.lines() {
+        let record: AuditLogEntry = serde_json::from_str(line).unwrap();
+        assert_eq!(record.log_type, LogType::RimFinal);
+        let AuthInfo::RimFinal { rim } = record.auth_info else { panic!("wrong record"); };
+        assert_eq!(record.transaction_id, rim.event.request.map(|stamp| stamp.trans_id));
+        assert_eq!(rim.event, events[(rim.event.event_id - 1) as usize]);
+        ids.push(rim.event.event_id);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, if fail_write { vec![2, 3] } else { vec![1, 2, 3] });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3c3c3c_final_backpressure_and_jsonl_drain() {
+    rim_final_evidence_case(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3c3c3c_final_write_failure_does_not_change_upstream_outcomes() {
+    rim_final_evidence_case(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6a3c3c3c_final_sync_failure_is_not_a_write_failure() {
+    rim_final_evidence_case(false, true).await;
+}

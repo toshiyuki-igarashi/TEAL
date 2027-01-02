@@ -17,7 +17,8 @@ pub const INFO_RIM_FINAL: u8 = 3;
 
 macro_rules! wire_enum {
     ($name:ident, $ty:ident, { $($variant:ident = $value:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
         #[repr($ty)]
         pub enum $name { $($variant = $value),+ }
         impl $name {
@@ -44,7 +45,7 @@ wire_enum!(Reason, u8, {
 wire_enum!(Origin, u8, { NoArmedProof = 0, Explicit = 1, Owner = 2 });
 wire_enum!(Route, u8, { Bypass = 0, Audit = 1, Dedicated = 2, OwnerNotify = 3, Deny = 4 });
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeObservation {
     pub epoch: u32,
     pub generation: u64,
@@ -68,14 +69,14 @@ impl RuntimeObservation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InodeObservation {
     pub dev: u32,
     pub ino: u64,
 }
 
 /// Observation only; deliberately not a RimRequestStamp (authorization).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestObservation {
     pub trans_id: u64,
     pub epoch: u32,
@@ -83,7 +84,7 @@ pub struct RequestObservation {
     pub role: RimFinalRoleValue,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RimFinalEvent {
     pub version: u16,
     pub event_id: u64,
@@ -527,4 +528,4 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) fn test_event() -> RimFinalEvent { tests::fixture() }
+pub(crate) fn test_event() -> RimFinalEvent { tests::fixture() }

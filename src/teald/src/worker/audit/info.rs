@@ -28,6 +28,8 @@ pub struct InfoAuditProgress {
     pub ticket_expired: InfoAuditCounts,
     /// Correlation is not applicable: both correlation counters stay zero.
     pub epoch_mismatch: InfoAuditCounts,
+    /// No online correlation is performed for RIM_FINAL.
+    pub rim_final: InfoAuditCounts,
     /// A REQ misrouted to this lane is not a valid INFO.
     pub unexpected_message: u64,
     /// Saturation invalidates arithmetic comparisons, not event processing.
@@ -39,6 +41,7 @@ enum Class {
     Consumed,
     Expired,
     EpochMismatch,
+    RimFinal,
 }
 
 impl InfoAuditProgress {
@@ -47,6 +50,7 @@ impl InfoAuditProgress {
             Class::Consumed => &mut self.ticket_consumed,
             Class::Expired => &mut self.ticket_expired,
             Class::EpochMismatch => &mut self.epoch_mismatch,
+            Class::RimFinal => &mut self.rim_final,
         };
         if !increment(field(counts)) {
             self.counter_exhausted = true;
@@ -81,6 +85,7 @@ impl InfoAuditTracker {
             TealNetlinkMessage::Info(TealInfo::TicketConsumed(_)) => Class::Consumed,
             TealNetlinkMessage::Info(TealInfo::TicketExpired(_)) => Class::Expired,
             TealNetlinkMessage::Info(TealInfo::EpochMismatch(_)) => Class::EpochMismatch,
+            TealNetlinkMessage::Info(TealInfo::RimFinal(_)) => Class::RimFinal,
             TealNetlinkMessage::Req(_) | TealNetlinkMessage::RimReq(_) => {
                 let mut p = self.0.lock().unwrap();
                 if !increment(&mut p.unexpected_message) {
@@ -130,7 +135,7 @@ pub(super) struct InfoAuditWork {
 
 impl InfoAuditWork {
     pub(super) fn take_correlation(&mut self) -> Option<InfoAuditCorrelation> {
-        if self.correlation_issued || matches!(self.class, Class::EpochMismatch) {
+        if self.correlation_issued || matches!(self.class, Class::EpochMismatch | Class::RimFinal) {
             return None;
         }
         self.correlation_issued = true;
@@ -236,4 +241,24 @@ mod tests {
         assert_eq!(progress.ticket_consumed.evidence_queued, 1);
         assert_eq!(progress.ticket_consumed.correlation_matched, 1);
     }
+    #[test]
+    fn c6a3c3c3c_final_audit_failure_and_cancellation_are_independent() {
+        let tracker = InfoAuditTracker::default();
+        let event = || TealNetlinkMessage::Info(TealInfo::RimFinal(Box::new(
+            crate::netlink::rim_final::test_event())));
+        let mut work = tracker.admit(&event()).unwrap();
+        assert!(work.take_correlation().is_none());
+        work.finish(AuditOutcome::EvidenceFailed);
+        drop(tracker.admit(&event()).unwrap());
+        let mut work = tracker.admit(&event()).unwrap();
+        assert!(work.take_correlation().is_none());
+        work.finish(AuditOutcome::EvidenceQueued);
+        let progress = tracker.snapshot();
+        assert_eq!(progress.rim_final, InfoAuditCounts {
+            admitted: 3, evidence_queued: 1, failed: 1, abandoned: 1,
+            ..Default::default()
+        });
+        assert_eq!(progress.ticket_consumed, InfoAuditCounts::default());
+    }
+
 }

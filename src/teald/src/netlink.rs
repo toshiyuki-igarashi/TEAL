@@ -626,6 +626,7 @@ pub enum TealInfo {
     TicketConsumed(TicketInfo),
     TicketExpired(TicketInfo),
     EpochMismatch(Box<EpochMismatchEvent>),
+    RimFinal(Box<rim_final::RimFinalEvent>),
 }
 
 #[derive(Debug, Default)]

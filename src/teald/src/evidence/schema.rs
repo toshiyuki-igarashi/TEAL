@@ -47,6 +47,9 @@ pub enum LogType {
 
     /// teald rejected a stale MPA grant before approving the request.
     MpaEpochRejected,
+
+    /// Kernel RIM observation, not a policy decision or syscall result.
+    RimFinal,
 }
 
 // 共通ヘッダー的なトップレベル構造
@@ -179,6 +182,36 @@ pub enum AuthInfo {
     KernelRejection {
         kernel_rejection: KernelRejectionInfo,
     },
+    RimFinal {
+        rim: Box<RimFinalEvidence>,
+    },
+}
+
+/// Persist the immutable wire observation without fabricating policy/ticket
+/// evidence. A boot ID identifies the local boot, not the daemon registration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RimFinalEvidence {
+    pub boot_id: Option<uuid::Uuid>,
+    pub registration: RimRegistrationObservation,
+    pub canonical_path_source: RimCanonicalPathSource,
+    #[serde(flatten)]
+    pub event: crate::netlink::rim_final::RimFinalEvent,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RimRegistrationObservation {
+    /// The wire stamp was validated structurally, not matched to a
+    /// contemporaneous daemon registration. Do not join policy records.
+    Unverified,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RimCanonicalPathSource {
+    RequestedRole,
+    PeerRole,
+    Unavailable,
 }
 
 // untagged の自動導出は内部フィールドのデシリアライズエラーを
@@ -191,7 +224,18 @@ impl<'de> Deserialize<'de> for AuthInfo {
     {
         let value = serde_json::Value::deserialize(deserializer)?;
 
-        if value.get("kernel_rejection").is_some() {
+        if value.get("rim").is_some() {
+            if ["policy_eval", "mpa_proof", "ticket_context", "kernel_rejection"]
+                .iter().any(|field| value.get(*field).is_some()) {
+                return Err(D::Error::custom("ambiguous RIM final record"));
+            }
+            #[derive(Deserialize)]
+            struct RimFields {
+                rim: Box<RimFinalEvidence>,
+            }
+            let fields: RimFields = serde_json::from_value(value).map_err(D::Error::custom)?;
+            Ok(Self::RimFinal { rim: fields.rim })
+        } else if value.get("kernel_rejection").is_some() {
             if value.get("policy_eval").is_some() || value.get("mpa_proof").is_some()
                 || value.get("ticket_context").is_some() {
                 return Err(D::Error::custom("ambiguous kernel rejection record"));
@@ -226,7 +270,7 @@ impl<'de> Deserialize<'de> for AuthInfo {
             })
         } else {
             Err(D::Error::custom(
-                "AuthInfo: expected policy_eval+mpa_proof, ticket_context or kernel_rejection",
+                "AuthInfo: expected policy_eval+mpa_proof, ticket_context, kernel_rejection or rim",
             ))
         }
     }

@@ -534,7 +534,18 @@ async fn handle_kernel_info_tracked(info: TealInfo, correlation: Option<InfoAudi
             // No policy re-evaluation, TICKET_AUDIT_RECORDS lookup or policy-DENY alert.
             EvidenceManager::log_epoch_mismatch_static(*event).await
         }
+        TealInfo::RimFinal(event) => handle_rim_final_with(*event,
+            EvidenceManager::checked_instance()).await,
     }
+}
+
+/// Persist the kernel observation without policy lookup, ticket correlation,
+/// process enrichment, response publication or DENY notification.
+async fn handle_rim_final_with(
+    event: netlink::rim_final::RimFinalEvent,
+    manager: Result<&EvidenceManager>,
+) -> Result<()> {
+    manager?.enqueue_rim_final(event).await
 }
 
 /// Look up only the generation actually observed by the kernel. Terminal
@@ -1490,6 +1501,11 @@ pub(crate) mod shutdown_test_support {
         let (info, expired) = match msg {
             TealNetlinkMessage::Info(TealInfo::TicketConsumed(info)) => (info, false),
             TealNetlinkMessage::Info(TealInfo::TicketExpired(info)) => (info, true),
+            TealNetlinkMessage::Info(TealInfo::RimFinal(event)) => {
+                assert!(correlation.is_none());
+                return evidence_outcome(handle_rim_final_with(*event, Ok(manager)).await,
+                    "Fixture RIM_FINAL evidence handoff failed");
+            }
             // An epoch-mismatch rejection is unexpected in this AUDIT-only
             // fixture. Do not silently drop it as a successful observation.
             _ => return AuditOutcome::UnexpectedMessage,

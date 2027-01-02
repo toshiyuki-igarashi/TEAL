@@ -182,7 +182,7 @@ pub const NOT_MANAGED_TICKET_ID: &str = "T-000000000";
 /// 監査ログエントリが AI 分析の対象かどうかを客観的に判定
 pub fn is_target_for_ai(log: &AuditLogEntry) -> bool {
     use crate::evidence::schema::LogType;
-    if matches!(log.log_type, LogType::ResponseError | LogType::MpaEpochRejected) {
+    if matches!(log.log_type, LogType::ResponseError | LogType::MpaEpochRejected | LogType::RimFinal) {
         return false;
     }
 
@@ -199,7 +199,7 @@ pub fn is_target_for_ai(log: &AuditLogEntry) -> bool {
 
     match &log.auth_info {
         // Fast Pathは対象外
-        AuthInfo::FastPath { .. } | AuthInfo::KernelRejection { .. } => false,
+        AuthInfo::FastPath { .. } | AuthInfo::KernelRejection { .. } | AuthInfo::RimFinal { .. } => false,
 
         AuthInfo::SlowPath { policy_eval, .. } => {
             // 管理対象外は除外

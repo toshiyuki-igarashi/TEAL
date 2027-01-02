@@ -14,6 +14,7 @@ pub use lifecycle::EvidenceShutdownReport;
 pub(crate) use lifecycle::EvidenceStorage;
 pub mod schema;
 mod storage;
+mod rim_final;
 #[cfg(test)]
 mod shutdown_integration_tests;
 
@@ -103,7 +104,7 @@ impl EvidenceManager {
                 }
             },
             |entry| {
-                if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired | LogType::EpochMismatch) {
+                if matches!(entry.log_type, LogType::TicketConsumed | LogType::TicketExpired | LogType::EpochMismatch | LogType::RimFinal) {
                     crate::types::INFO_WRITE_FAILED.fetch_add(1, Ordering::Relaxed);
                 }
             },

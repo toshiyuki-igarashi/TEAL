@@ -160,6 +160,14 @@ fn format_output(entry: &AuditLogEntry, index: &TicketIndex, mode: OutputMode) {
         format!("DENY ({} {}->{}, trans_id={})", kernel_rejection.reason,
             kernel_rejection.decision_epoch, kernel_rejection.kernel_epoch,
             entry.transaction_id.map(|v| v.to_string()).unwrap_or_else(|| "unknown".to_string()))
+    } else if let AuthInfo::RimFinal { rim } = &entry.auth_info {
+        format!("{} (stage={:?} reason={:?} origin={:?} requested={:?} peer={:?} event_id={} terminal_epoch={} req_epoch={:?} req_id={:?} req_generation={:?} registration={:?} path_source={:?})",
+            extract_result(entry), rim.event.stage, rim.event.reason, rim.event.origin,
+            rim.event.requested_role, rim.event.peer_role, rim.event.event_id,
+            rim.event.terminal.epoch, rim.event.request.map(|stamp| stamp.epoch),
+            rim.event.request.map(|stamp| stamp.trans_id),
+            rim.event.request.map(|stamp| stamp.generation), rim.registration,
+            rim.canonical_path_source)
     } else {
         extract_result(entry)
     };
@@ -227,6 +235,7 @@ fn extract_log_type(entry: &AuditLogEntry) -> &'static str {
         LogType::EpochMismatch => "EPOCH_MISMATCH",
         LogType::ResponseError => "RESPONSE_ERROR",
         LogType::MpaEpochRejected => "MPA_EPOCH_REJECTED",
+        LogType::RimFinal => "RIM_FINAL",
     }
 }
 
@@ -239,7 +248,7 @@ fn extract_rule_id(entry: &AuditLogEntry) -> &str {
 
         // 2. Fast Path (TicketConsumed, TicketExpired)
         // 判定結果が存在しないため、ご要望に基づき "-" を返す
-        AuthInfo::FastPath { .. } | AuthInfo::KernelRejection { .. } => "-",
+        AuthInfo::FastPath { .. } | AuthInfo::KernelRejection { .. } | AuthInfo::RimFinal { .. } => "-",
     }
 }
 
@@ -262,6 +271,16 @@ fn extract_result(entry: &AuditLogEntry) -> String {
         }
         AuthInfo::FastPath { .. } => "FAST PATH".to_string(),
         AuthInfo::KernelRejection { .. } => "DENY".to_string(),
+        AuthInfo::RimFinal { rim } => {
+            use teald::netlink::rim_final::Outcome;
+            match rim.event.outcome {
+                Outcome::Deny => "DENY",
+                Outcome::Allow => "RIM GATE ALLOW",
+                Outcome::BypassAudit => "RIM BYPASS AUDIT",
+                Outcome::BypassDisabled => "RIM BYPASS DISABLED",
+                Outcome::NotReached => "RIM NOT REACHED",
+            }.to_string()
+        }
         // Slow Path の場合: ポリシーエンジンによる判定結果（Effect::Allow または Deny）を返す
         AuthInfo::SlowPath { policy_eval, .. } => {
             // ※ decision (Effect enum) が Display や Debug を実装している前提です
@@ -275,7 +294,7 @@ fn extract_ticket_id(entry: &AuditLogEntry) -> String {
     match &entry.auth_info {
         // FastPathの場合: 消費したチケットIDを返す
         AuthInfo::FastPath { ticket_context } => ticket_context.ticket_id.clone(),
-        AuthInfo::KernelRejection { .. } => "-".to_string(),
+        AuthInfo::KernelRejection { .. } | AuthInfo::RimFinal { .. } => "-".to_string(),
         // SlowPathの場合: チケットが発行されていればそのIDを、なければ "-" を返す
         AuthInfo::SlowPath { policy_eval, .. } => {
             if let Some(issued) = &policy_eval.issued_ticket {
@@ -705,7 +724,8 @@ fn collect_profile_events(
         // Evidence without concrete issuance context cannot generate a policy
         // rule, including anti-storm rules.
         if ticket_metadata_missing(&entry)
-            || matches!(entry.log_type, LogType::ResponseError | LogType::MpaEpochRejected)
+            || matches!(entry.log_type, LogType::ResponseError | LogType::MpaEpochRejected | LogType::RimFinal)
+            || matches!(&entry.auth_info, AuthInfo::RimFinal { .. })
         {
             continue;
         }
@@ -1953,6 +1973,80 @@ mod c5c3_response_logview_tests {
         let path = std::env::temp_dir().join(format!("teal-c5c3-{}.jsonl", uuid::Uuid::new_v4()));
         std::fs::write(&path, format!("{}\n{}\n",
             entry_json("RESPONSE_ERROR"), entry_json("MPA_EPOCH_REJECTED"))).unwrap();
+        let allow = collect_profile_events(&path, None, ProfileTarget::AllowDraft, false, None);
+        let storm = collect_profile_events(&path, None, ProfileTarget::AntiStorm, false, None);
+        std::fs::remove_file(path).unwrap();
+        assert!(allow.unwrap().is_empty());
+        assert!(storm.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod c6a3c3c3c_rim_final_view_tests {
+    use super::*;
+
+    fn record(outcome: &str) -> serde_json::Value {
+        let runtime = serde_json::json!({
+            "epoch": 8, "generation": 7, "rx_portid": 42,
+            "enforce": outcome != "BYPASS_AUDIT", "ready": true, "transitioning": false,
+            "disabled": outcome == "BYPASS_DISABLED"
+        });
+        serde_json::json!({
+            "ver": "1.7", "id": "final", "type": "RIM_FINAL",
+            "ts": "2027-01-02T00:00:00Z", "host": "test", "epoch": 8,
+            "syscall_context": {
+                "uid": 1001, "user": "1001", "pid": 100, "action": "CONNECT",
+                "subject": {"path": "unknown", "hash": "HASH_NOT_CALCULATED"},
+                "object": {"kind": "unix_socket_role", "path": "/run/teal/teald.sock",
+                    "inode": 42, "device_id": 23}
+            },
+            "rim": {
+                "boot_id": null, "registration": "UNVERIFIED",
+                "canonical_path_source": if outcome == "NOT_REACHED" { "REQUESTED_ROLE" } else { "PEER_ROLE" },
+                "version": 1, "event_id": 42, "event_time_ns": 1798848000000000000u64,
+                "stage": if outcome == "NOT_REACHED" { "END" } else { "COMMIT" },
+                "outcome": outcome,
+                "reason": match outcome {
+                    "DENY" => "PROOF_INVALID", "ALLOW" => "EXPLICIT_CONSUMED",
+                    _ => "UNSPECIFIED"
+                },
+                "origin": if outcome == "ALLOW" { "EXPLICIT" } else { "NO_ARMED_PROOF" },
+                "request": if outcome == "ALLOW" {
+                    serde_json::json!({"trans_id": 77, "epoch": 8, "generation": 7, "role": "ADMIN"})
+                } else { serde_json::Value::Null },
+                "requested_role": "ADMIN",
+                "peer_role": if outcome == "NOT_REACHED" { None } else { Some("ADMIN") },
+                "stage_errno": if outcome == "NOT_REACHED" { None } else if outcome == "DENY" { Some(-13) } else { Some(0) },
+                "selection": runtime.clone(), "terminal": runtime,
+                "tgid": 100, "thread_pid": 101, "real_uid": 1001, "effective_uid": 1001
+            }
+        })
+    }
+
+    #[test]
+    fn c6a3c3c3c_view_distinguishes_final_outcomes_without_ticket_index() {
+        let mut index = TicketIndex::new();
+        for (outcome, expected) in [
+            ("DENY", "DENY"), ("ALLOW", "RIM GATE ALLOW"),
+            ("BYPASS_AUDIT", "RIM BYPASS AUDIT"),
+            ("BYPASS_DISABLED", "RIM BYPASS DISABLED"), ("NOT_REACHED", "RIM NOT REACHED")
+        ] {
+            let entry = process_log_line(&record(outcome).to_string(), &mut index).unwrap();
+            assert_eq!(extract_log_type(&entry), "RIM_FINAL");
+            assert_eq!(extract_result(&entry), expected);
+            assert_eq!(extract_rule_id(&entry), "-");
+            assert_eq!(extract_ticket_id(&entry), "-");
+            assert_eq!(entry.epoch, 8);
+            assert_eq!(resolve_view_target_path(&entry, &index).0, "/run/teal/teald.sock");
+        }
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn c6a3c3c3c_final_observations_never_generate_profiles() {
+        let path = std::env::temp_dir().join(format!("teal-c6a3c3c3c-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("{}\n{}\n{}\n", record("DENY"), record("ALLOW"),
+            record("NOT_REACHED"))).unwrap();
         let allow = collect_profile_events(&path, None, ProfileTarget::AllowDraft, false, None);
         let storm = collect_profile_events(&path, None, ProfileTarget::AntiStorm, false, None);
         std::fs::remove_file(path).unwrap();
