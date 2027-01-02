@@ -682,11 +682,12 @@ async fn process_resolved_event(
     submit: impl for<'a> FnOnce(crate::notification::deny_event::ConfirmedDenyEvent<'a>)
         -> std::result::Result<(), crate::notification::deny_event::DenySubmitError>,
 ) -> AuditOutcome {
+    let rim_policy = audit_policy.rim_policy().cloned();
     let (mut pending, effect, log_type) = prepare_resolved_audit(&req, &response, audit_policy);
     enrich_pending_entry(&mut pending);
 
     let audit_enqueued = match manager.enqueue_resolved_slow_path(
-        log_type, effect, ticket_id.as_deref(), &pending, response.clone(),
+        log_type, effect, ticket_id.as_deref(), &pending, response.clone(), rim_policy,
     ).await {
         Ok(()) => true,
         Err(e) => {

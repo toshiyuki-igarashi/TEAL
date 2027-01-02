@@ -15,6 +15,7 @@ pub(crate) use lifecycle::EvidenceStorage;
 pub mod schema;
 mod storage;
 mod rim_final;
+pub(crate) use rim_final::boot_id as rim_boot_id;
 #[cfg(test)]
 mod shutdown_integration_tests;
 
@@ -362,12 +363,17 @@ impl EvidenceManager {
         ticket_id: Option<&str>,
         pending: &PendingEntry,
         response: ResolvedResponse,
+        rim_policy: Option<schema::RimPolicyEvidence>,
     ) -> anyhow::Result<()> {
         let mut entry = Self::slow_path_entry(
             log_type, decision, ticket_id.is_some(), ticket_id.unwrap_or("0"), pending,
         );
         if let AuthInfo::SlowPath { policy_eval, .. } = &mut entry.auth_info {
             policy_eval.response = Some(response);
+            if rim_policy.is_some() {
+                entry.ver = "1.7".into();
+            }
+            policy_eval.rim_policy = rim_policy;
         }
         self.send_entry_checked(entry).await
     }
@@ -452,6 +458,7 @@ impl EvidenceManager {
                     mpa_level_required: pending.mpa_state.threshold,
                     decision,
                     response: None,
+                    rim_policy: None,
                     issued_ticket: if is_cache {
                         Some(IssuedTicketInfo {
                             ticket_id: ticket_id.to_string(),
@@ -538,6 +545,7 @@ impl EvidenceManager {
                     mpa_level_required: draft.mpa_state.threshold,
                     decision,
                     response: None,
+                    rim_policy: None,
                     issued_ticket: Some(IssuedTicketInfo {
                         ticket_id: ticket.ticket_id.clone(),
                         ttl_sec: ticket.ttl_sec,
@@ -602,6 +610,7 @@ impl EvidenceManager {
                     mpa_level_required: draft.mpa_state.threshold,
                     decision: Effect::Deny,
                     response: None,
+                    rim_policy: None,
                     issued_ticket: None,
                 },
                 mpa_proof: draft.mpa_state.clone(),
@@ -699,6 +708,7 @@ impl EvidenceManager {
                     mpa_level_required: pending_ctl.mpa_state.threshold,
                     decision,
                     response: None,
+                    rim_policy: None,
                     issued_ticket: None,
                 },
                 mpa_proof: pending_ctl.mpa_state.clone(),
@@ -1477,7 +1487,7 @@ mod c5c3_resolved_evidence_tests {
             fallback_deny: Some(QueueAdmission::Failed), cache: CacheQueueOutcome::NotQueued,
         };
         manager.enqueue_resolved_slow_path(LogType::ResponseError, Effect::Allow,
-            None, &pending, response.clone()).await.unwrap();
+            None, &pending, response.clone(), None).await.unwrap();
         let entry = rx.recv().await.unwrap();
         assert_eq!(entry.ts, at);
         assert_eq!(entry.epoch, 37);
@@ -1492,6 +1502,8 @@ mod c5c3_resolved_evidence_tests {
         let restored: AuditLogEntry = serde_json::from_value(json.clone()).unwrap();
         let AuthInfo::SlowPath { policy_eval, .. } = restored.auth_info else { panic!("expected Slow Path") };
         assert_eq!(policy_eval.response, Some(response.clone()));
+        assert!(policy_eval.rim_policy.is_none());
+        assert!(json["policy_eval"].get("rim_policy").is_none());
         // Old logs have no response field, and must remain readable.
         json["policy_eval"].as_object_mut().unwrap().remove("response");
         json["type"] = serde_json::json!("ACCESS_ALLOWED");
@@ -1500,7 +1512,7 @@ mod c5c3_resolved_evidence_tests {
         assert!(policy_eval.response.is_none());
         drop(rx);
         assert!(manager.enqueue_resolved_slow_path(LogType::ResponseError, Effect::Allow,
-            None, &pending, response).await.is_err());
+            None, &pending, response, None).await.is_err());
     }
 }
 
@@ -1614,7 +1626,7 @@ mod c5c4_mpa_requirement_tests {
                 fallback_deny: None,
                 cache: CacheQueueOutcome::NotRequested,
             };
-            manager.enqueue_resolved_slow_path(log, effect, None, &pending, response.clone())
+            manager.enqueue_resolved_slow_path(log, effect, None, &pending, response.clone(), None)
                 .await.unwrap();
             let entry = rx.recv().await.unwrap();
             assert_eq!(entry.epoch, epoch);

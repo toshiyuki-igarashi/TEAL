@@ -1245,6 +1245,7 @@ pub struct ResolvedAuditPolicy {
     epoch: u32,
     decided_at: DateTime<Utc>,
     rule: Option<ResolvedAuditRule>,
+    rim_policy: Option<crate::evidence::schema::RimPolicyEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1258,6 +1259,18 @@ struct ResolvedAuditRule {
 }
 
 impl ResolvedAuditPolicy {
+    /// Attach audit-only metadata to the dedicated evaluated request.
+    pub(crate) fn with_rim_policy(
+        mut self, rim: crate::evidence::schema::RimPolicyEvidence,
+    ) -> Self {
+        self.rim_policy = Some(rim);
+        self
+    }
+
+    pub(crate) fn rim_policy(&self) -> Option<&crate::evidence::schema::RimPolicyEvidence> {
+        self.rim_policy.as_ref()
+    }
+
     /// Lab-only read-only view of the original captured fields.
     #[cfg(feature = "c5c4-test-hold")]
     pub(crate) fn c5c4_test_fields(&self) -> Option<(u32, &DateTime<Utc>, &str, u64, u32)> {
@@ -1273,6 +1286,7 @@ impl ResolvedAuditPolicy {
         Self {
             epoch,
             decided_at,
+            rim_policy: None,
             rule: rule.map(|r| ResolvedAuditRule {
                 id: r.id.clone(),
                 ttl_seconds: r.pre_approval.ttl_sec,

@@ -198,6 +198,122 @@ pub struct RimFinalEvidence {
     pub event: crate::netlink::rim_final::RimFinalEvent,
 }
 
+/// Audit-only copy of the actual marked REQ and its dedicated policy result.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RimPolicyEvidence {
+    pub boot_id: Option<uuid::Uuid>,
+    pub registration: RimRegistrationObservation,
+    pub request: crate::netlink::rim_final::RequestObservation,
+    pub outcome: RimPolicyDecision,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RimPolicyDecision {
+    ExplicitAllow,
+    MpaApproved,
+    NotManaged,
+    NoRuleMatched,
+    AuditOnly,
+    Denied,
+    NeedApproval,
+}
+
+/// Candidate identity only. Equality is NOT a verified correlation:
+/// receiver registration has not yet been independently established.
+/// Never use this type to authorize, deduplicate, or suppress evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RimCorrelationCandidate {
+    pub boot_id: uuid::Uuid,
+    pub request: crate::netlink::rim_final::RequestObservation,
+}
+
+fn candidate(
+    boot_id: Option<uuid::Uuid>,
+    request: crate::netlink::rim_final::RequestObservation,
+) -> Option<RimCorrelationCandidate> {
+    use crate::netlink::rim_final::RimFinalRoleValue::{Admin, Pam, Notify};
+    let boot_id = boot_id.filter(|id| !id.is_nil())?;
+    if request.trans_id == 0 || request.epoch == 0 || request.generation == 0
+        || !matches!(request.role, Admin | Pam | Notify) {
+        return None;
+    }
+    Some(RimCorrelationCandidate { boot_id, request })
+}
+
+impl RimPolicyEvidence {
+    /// Expose only unverified identity, not a match or delivery assertion.
+    fn correlation_candidate(&self) -> Option<RimCorrelationCandidate> {
+        candidate(self.boot_id, self.request)
+    }
+}
+
+impl RimFinalEvidence {
+    /// A bound request can be observed even if the final stage denied it or
+    /// was not reached. Use request epoch/role, never terminal epoch/peer role.
+    fn correlation_candidate(&self) -> Option<RimCorrelationCandidate> {
+        use crate::netlink::rim_final::{Origin, Outcome, Route, RIM_FINAL_VERSION};
+        let request = self.event.request?;
+        if self.event.version != RIM_FINAL_VERSION || self.event.event_id == 0
+            || self.event.origin == Origin::Owner
+            || matches!(self.event.outcome, Outcome::BypassAudit | Outcome::BypassDisabled)
+            || self.event.route != Some(Route::Dedicated)
+            || request.role != self.event.requested_role
+            || request.generation != self.event.selection.generation
+            || request.generation != self.event.terminal.generation
+            || self.event.selection.rx_portid == 0
+            || self.event.selection.rx_portid != self.event.terminal.rx_portid {
+            return None;
+        }
+        candidate(self.boot_id, request)
+    }
+}
+
+impl AuditLogEntry {
+    /// Extract a structurally consistent but UNVERIFIED candidate from an
+    /// evidence record. Do not join on this alone: registration verification
+    /// and duplicate/inconsistency classification are separate work.
+    pub fn rim_correlation_candidate(&self) -> Option<RimCorrelationCandidate> {
+        use crate::netlink::rim_final::RimFinalRoleValue::{Admin, Pam, Notify};
+        if self.syscall_context.action != "CONNECT" {
+            return None;
+        }
+        match &self.auth_info {
+            AuthInfo::SlowPath { policy_eval, .. } => {
+                let rim = policy_eval.rim_policy.as_ref()?;
+                let key = rim.correlation_candidate()?;
+                let path = match rim.request.role {
+                    Admin => "/run/teal/teald.sock",
+                    Pam => "/run/teal/teal_pam.sock",
+                    Notify => "/run/teal/teal-notify.sock",
+                    _ => return None,
+                };
+                if !matches!(self.log_type, LogType::AccessAllowed | LogType::AccessDenied
+                    | LogType::ResponseError | LogType::MpaEpochRejected)
+                    || self.transaction_id != Some(rim.request.trans_id)
+                    || self.epoch != rim.request.epoch
+                    || self.syscall_context.object.path != path
+                    || policy_eval.issued_ticket.is_some()
+                    || policy_eval.response.is_none() {
+                    return None;
+                }
+                Some(key)
+            }
+            AuthInfo::RimFinal { rim } => {
+                let key = rim.correlation_candidate()?;
+                if self.log_type != LogType::RimFinal
+                    || self.transaction_id != Some(key.request.trans_id)
+                    || self.epoch != rim.event.terminal.epoch {
+                    return None;
+                }
+                Some(key)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RimRegistrationObservation {
@@ -311,6 +427,10 @@ pub struct PolicyEvalResult {
     /// Queue admission is not proof of kernel execution or ticket installation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<ResolvedResponse>,
+    /// Present only for a dedicated RIM policy evaluation. Old records and
+    /// ordinary CONNECT decisions have no such identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_policy: Option<RimPolicyEvidence>,
 }
 
 impl Default for PolicyEvalResult {
@@ -322,6 +442,7 @@ impl Default for PolicyEvalResult {
             decision: Effect::Deny,
             issued_ticket: None,
             response: None,
+            rim_policy: None,
         }
     }
 }

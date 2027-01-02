@@ -735,6 +735,37 @@ async fn rim_lifecycle_case(
         if has_grant { "MPA_EPOCH_REJECTED" } else { "RESPONSE_ERROR" }
     } else if explicit { "ACCESS_ALLOWED" } else { "ACCESS_DENIED" });
     assert!(record.get("ticket_context").is_none());
+    assert_eq!(record["ver"], "1.7");
+    let observation = &record["policy_eval"]["rim_policy"];
+    assert_eq!(observation["registration"], "UNVERIFIED");
+    assert_eq!(observation["request"]["trans_id"], expected_stamp.trans_id());
+    assert_eq!(observation["request"]["epoch"], expected_stamp.epoch());
+    assert_eq!(observation["request"]["generation"], expected_stamp.generation());
+    assert_eq!(observation["request"]["role"], match role {
+        rim::RimRole::Admin => "ADMIN", rim::RimRole::Pam => "PAM", rim::RimRole::Notify => "NOTIFY",
+    });
+    assert_eq!(observation["outcome"], if has_grant { "MPA_APPROVED" }
+        else { match effect {
+            Some(Effect::Allow) => "EXPLICIT_ALLOW",
+            Some(Effect::Deny) => "DENIED",
+            Some(Effect::AuditOnly) => "AUDIT_ONLY",
+            Some(Effect::NeedApproval) => "NEED_APPROVAL",
+            None => "NOT_MANAGED",
+        } });
+    let typed: AuditLogEntry = serde_json::from_value(record.clone()).unwrap();
+    let key = typed.rim_correlation_candidate();
+    if let Some(boot) = crate::evidence::rim_boot_id().filter(|id| !id.is_nil()) {
+        let key = key.unwrap();
+        assert_eq!(key.boot_id, boot);
+        assert_eq!(key.request.trans_id, expected_stamp.trans_id());
+    } else {
+        assert!(key.is_none());
+    }
+    // Ordinary records written by the same pipeline remain in the old
+    // schema, with no RIM stamp fabricated from transaction_id or epoch.
+    for ordinary in records.iter().filter(|r| r["transaction_id"] != 101) {
+        assert!(ordinary["policy_eval"].get("rim_policy").is_none());
+    }
     let response = &record["policy_eval"]["response"];
     assert_eq!(response["policy_decision"], if has_grant { "approved" }
         else if effect == Some(Effect::Allow) { "allow" }

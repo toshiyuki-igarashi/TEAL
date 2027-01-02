@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 /// Cached once for the daemon lifetime. If unavailable, keep the original
 /// observation with null boot_id rather than inventing a correlation key.
-fn boot_id() -> Option<Uuid> {
+pub(crate) fn boot_id() -> Option<Uuid> {
     static BOOT_ID: OnceLock<Option<Uuid>> = OnceLock::new();
     *BOOT_ID.get_or_init(|| {
         let result = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -25,7 +25,7 @@ fn boot_id() -> Option<Uuid> {
         match result {
             Ok(id) => Some(id),
             Err(error) => {
-                eprintln!("[WARN] RIM_FINAL boot identity unavailable: {error}");
+                eprintln!("[WARN] RIM audit boot identity unavailable: {error}");
                 None
             }
         }
@@ -114,6 +114,142 @@ fn entry(event: RimFinalEvent, boot_id: Option<Uuid>) -> anyhow::Result<AuditLog
 mod tests {
     use super::*;
     use crate::netlink::rim_final::{self, Origin, Outcome, Reason, Stage};
+
+    #[test]
+    fn c6a3c3c3e1a_final_candidate_uses_bound_epoch_not_terminal_epoch() {
+        let mut event = rim_final::test_event();
+        let boot = Uuid::new_v4();
+        let original_stamp = event.request.unwrap();
+        event.terminal.epoch += 1;
+        event.outcome = Outcome::Deny;
+        event.reason = Reason::RoleMismatch;
+        event.peer_role = Some(RimFinalRoleValue::Notify);
+        event.stage_errno = Some(-13);
+        let record = entry(event, Some(boot)).unwrap();
+        let key = record.rim_correlation_candidate().unwrap();
+        assert_eq!(key.boot_id, boot);
+        assert_eq!(key.request, original_stamp);
+        assert_ne!(key.request.epoch, record.epoch);
+        let AuthInfo::RimFinal { rim } = &record.auth_info else { panic!("wrong record"); };
+        assert_eq!(rim.registration, RimRegistrationObservation::Unverified);
+        let mut json = serde_json::to_value(record).unwrap();
+        json["transaction_id"] = serde_json::json!(999);
+        let inconsistent: AuditLogEntry = serde_json::from_value(json).unwrap();
+        assert!(inconsistent.rim_correlation_candidate().is_none());
+    }
+
+    #[test]
+    fn c6a3c3c3e1a_final_candidate_excludes_unbound_and_inconsistent_observations() {
+        use rim_final::Route;
+        let boot = Some(Uuid::new_v4());
+        let original = rim_final::test_event();
+        assert!(entry(original.clone(), None).unwrap().rim_correlation_candidate().is_none());
+        assert!(entry(original.clone(), Some(Uuid::nil())).unwrap().rim_correlation_candidate().is_none());
+        for case in 0..7 {
+            let mut event = original.clone();
+            match case {
+                0 => { event.request = None; event.origin = Origin::Owner; }
+                1 => { event.request = None; event.origin = Origin::NoArmedProof; }
+                2 => event.route = Some(Route::Audit),
+                3 => event.request.as_mut().unwrap().generation += 1,
+                4 => event.request.as_mut().unwrap().role = RimFinalRoleValue::Notify,
+                5 => event.terminal.rx_portid += 1,
+                _ => event.outcome = Outcome::BypassAudit,
+            }
+            // Even inconsistent observations read from JSON cannot supply a
+            // candidate; evidence itself remains an independent record.
+            let record = entry(event, boot).unwrap();
+            assert!(record.rim_correlation_candidate().is_none(), "case {case}");
+        }
+    }
+
+    #[test]
+    fn c6a3c3c3e1a_candidate_identity_distinguishes_boot_generation_epoch_id_role() {
+        let original = rim_final::test_event();
+        let boot = Uuid::new_v4();
+        let key = entry(original.clone(), Some(boot)).unwrap().rim_correlation_candidate().unwrap();
+        assert_ne!(key, entry(original.clone(), Some(Uuid::new_v4())).unwrap()
+            .rim_correlation_candidate().unwrap());
+        for change in 0..4 {
+            let mut e = original.clone();
+            let request = e.request.as_mut().unwrap();
+            match change {
+                0 => {
+                    request.generation += 1;
+                    e.selection.generation = request.generation;
+                    e.terminal.generation = request.generation;
+                }
+                1 => request.epoch += 1,
+                2 => request.trans_id += 1,
+                _ => {
+                    request.role = RimFinalRoleValue::Pam;
+                    e.requested_role = RimFinalRoleValue::Pam;
+                }
+            }
+            let changed = entry(e, Some(boot)).unwrap().rim_correlation_candidate().unwrap();
+            assert_ne!(key, changed);
+        }
+    }
+
+    #[tokio::test]
+    async fn c6a3c3c3e1a_policy_and_final_share_only_unverified_candidate() {
+        use super::super::schema::{RimPolicyEvidence, RimPolicyDecision};
+        use crate::types::{Request, PendingEntry, ResolvedAuditPolicy, ResolvedResponse,
+            CacheQueueOutcome, ResolvedDecisionKind, ResponseQueueOutcome};
+        use teal_policy_engine::types::Effect;
+        let (context, stamp) = crate::netlink::rim::test_rim_request(
+            crate::netlink::rim::RimRole::Admin).into_parts();
+        let req = Request::from_enforce_teal_req(context);
+        let policy = ResolvedAuditPolicy::capture(stamp.epoch(), None, chrono::Utc::now());
+        let pending = PendingEntry::from_resolved_audit(&req, policy, Effect::Allow);
+        let boot = Uuid::new_v4();
+        let mut event = rim_final::test_event();
+        let request = event.request.as_mut().unwrap();
+        request.trans_id = stamp.trans_id();
+        request.epoch = stamp.epoch();
+        request.generation = stamp.generation();
+        event.selection.epoch = stamp.epoch();
+        event.terminal.epoch = stamp.epoch() + 1;
+        event.outcome = Outcome::Deny;
+        event.reason = Reason::RuntimeInvalid;
+        event.stage_errno = Some(-13);
+        let metadata = RimPolicyEvidence {
+            boot_id: Some(boot), registration: RimRegistrationObservation::Unverified,
+            request: *request, outcome: RimPolicyDecision::ExplicitAllow,
+        };
+        let (manager, mut queue) = EvidenceManager::isolated_test_manager(2);
+        let response = ResolvedResponse {
+            policy_decision: ResolvedDecisionKind::Allow, approval_ticket_id: None,
+            primary: ResponseQueueOutcome::ApproveQueued, mpa_epoch_rejected: false,
+            fallback_deny: None, cache: CacheQueueOutcome::NotRequested,
+        };
+        // Final can be observed before policy evidence is enqueued. Neither
+        // constructor waits for, modifies, or suppresses the other record.
+        manager.send_entry_checked(entry(event, Some(boot)).unwrap()).await.unwrap();
+        manager.enqueue_resolved_slow_path(LogType::AccessAllowed, Effect::Allow, None,
+            &pending, response, Some(metadata.clone())).await.unwrap();
+        let final_record = queue.recv().await.unwrap();
+        let policy_record = queue.recv().await.unwrap();
+        let a = final_record.rim_correlation_candidate().unwrap();
+        let b = policy_record.rim_correlation_candidate().unwrap();
+        assert_eq!(a, b);
+        assert_ne!(policy_record.epoch, final_record.epoch);
+        assert_ne!(policy_record.id, final_record.id);
+        assert_eq!(policy_record.log_type, LogType::AccessAllowed);
+        assert_eq!(final_record.log_type, LogType::RimFinal);
+        let AuthInfo::SlowPath { policy_eval, .. } = &policy_record.auth_info
+            else { panic!("expected policy record"); };
+        assert_eq!(policy_eval.rim_policy.as_ref(), Some(&metadata));
+        let AuthInfo::RimFinal { rim } = &final_record.auth_info
+            else { panic!("expected final record"); };
+        assert_eq!(rim.registration, RimRegistrationObservation::Unverified);
+        assert_eq!(rim.event.outcome, Outcome::Deny);
+        let mut json = serde_json::to_value(policy_record).unwrap();
+        // Legacy record has no stamp; transaction_id alone cannot correlate.
+        json["policy_eval"].as_object_mut().unwrap().remove("rim_policy");
+        let legacy: AuditLogEntry = serde_json::from_value(json).unwrap();
+        assert!(legacy.rim_correlation_candidate().is_none());
+    }
 
     #[test]
     fn c6a3c3c3c_final_record_roundtrip_preserves_observation() {

@@ -407,7 +407,7 @@ mod tests {
                     matched_file: "".to_string(),
                     mpa_level_required: 0,
                     decision: effect,
-                    response: None,
+                    response: None, rim_policy: None,
                     issued_ticket: ticket_id.map(|id| IssuedTicketInfo {
                         ticket_id: id.to_string(),
                         ttl_sec: 0,

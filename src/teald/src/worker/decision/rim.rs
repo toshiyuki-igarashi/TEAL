@@ -14,7 +14,10 @@ use crate::types::{CacheQueueOutcome, InternalEvent, QueueAdmission, ResolvedRes
 use tokio::sync::mpsc;
 use teal_policy_engine::util::ktime_prefix;
 use crate::bundle::policy_snapshot;
-use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request};
+use crate::evidence::{ensure_program_hash, invalidate_hash_cache_for_request, rim_boot_id};
+use crate::evidence::schema::{RimPolicyEvidence, RimPolicyDecision, RimRegistrationObservation};
+use crate::netlink::rim::RimRole;
+use crate::netlink::rim_final::{RequestObservation, RimFinalRoleValue};
 use crate::netlink::{rim::{RimRequest, RimRequestStamp}, NlWriter};
 use crate::state::app_state;
 use crate::types::{is_enforce, ApprovedTicket, FastState, Request,
@@ -57,6 +60,35 @@ impl RimPolicyOutcome {
             Self::MpaApproved { approval_ticket_id } => Some(approval_ticket_id),
             _ => None,
         }
+    }
+}
+
+/// Copy the immutable REQ stamp into evidence; never build a new authority
+/// from these fields. The current READY v8 registration reply does not carry
+/// an independently confirmed generation, so the observation is unverified.
+fn rim_policy_evidence(
+    stamp: RimRequestStamp, outcome: &RimPolicyOutcome, boot_id: Option<uuid::Uuid>,
+) -> RimPolicyEvidence {
+    RimPolicyEvidence {
+        boot_id,
+        registration: RimRegistrationObservation::Unverified,
+        request: RequestObservation {
+            trans_id: stamp.trans_id(), epoch: stamp.epoch(), generation: stamp.generation(),
+            role: match stamp.role() {
+                RimRole::Admin => RimFinalRoleValue::Admin,
+                RimRole::Pam => RimFinalRoleValue::Pam,
+                RimRole::Notify => RimFinalRoleValue::Notify,
+            },
+        },
+        outcome: match outcome {
+            RimPolicyOutcome::ExplicitAllow => RimPolicyDecision::ExplicitAllow,
+            RimPolicyOutcome::MpaApproved { .. } => RimPolicyDecision::MpaApproved,
+            RimPolicyOutcome::NotManaged => RimPolicyDecision::NotManaged,
+            RimPolicyOutcome::NoRuleMatched => RimPolicyDecision::NoRuleMatched,
+            RimPolicyOutcome::AuditOnly => RimPolicyDecision::AuditOnly,
+            RimPolicyOutcome::Denied => RimPolicyDecision::Denied,
+            RimPolicyOutcome::NeedApproval => RimPolicyDecision::NeedApproval,
+        },
     }
 }
 
@@ -266,6 +298,9 @@ where
     let (stamp, req, outcome, audit_policy) = evaluated.into_parts();
     let response = respond_to_rim_with(writer, stamp, &outcome, approve).await;
     let response_failed = response.primary.failed() || response.fallback_deny.is_some();
+    // Audit-only work after TX admission. Both stamp and outcome are owned
+    // decision-time values, unaffected by a mode/epoch change during the wait.
+    let audit_policy = audit_policy.with_rim_policy(rim_policy_evidence(stamp, &outcome, rim_boot_id()));
     let event = InternalEvent::Resolved {
         req_line: format!("RIM_REQ stamp={stamp:?} outcome={outcome:?}"),
         parsed_req: req,
@@ -330,12 +365,48 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::decide::request_to_ctx;
-    use crate::netlink::rim::{test_rim_request, RimRole};
+    use crate::netlink::rim::test_rim_request;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use teal_policy_engine::{errors::CompileWarnings, ir::*, types::{Action, AuditLevel, RuleType}};
 
     const EPOCH: u32 = 9;
+
+    #[test]
+    fn c6a3c3c3e1a_policy_evidence_preserves_stamp_and_all_outcomes() {
+        let boot_id = uuid::Uuid::new_v4();
+        for (role, observed_role) in [
+            (RimRole::Admin, RimFinalRoleValue::Admin),
+            (RimRole::Pam, RimFinalRoleValue::Pam),
+            (RimRole::Notify, RimFinalRoleValue::Notify),
+        ] {
+            let (_, stamp) = request(role);
+            for (outcome, observed) in [
+                (RimPolicyOutcome::ExplicitAllow, RimPolicyDecision::ExplicitAllow),
+                (RimPolicyOutcome::MpaApproved { approval_ticket_id: "grant".into() },
+                    RimPolicyDecision::MpaApproved),
+                (RimPolicyOutcome::NotManaged, RimPolicyDecision::NotManaged),
+                (RimPolicyOutcome::NoRuleMatched, RimPolicyDecision::NoRuleMatched),
+                (RimPolicyOutcome::AuditOnly, RimPolicyDecision::AuditOnly),
+                (RimPolicyOutcome::Denied, RimPolicyDecision::Denied),
+                (RimPolicyOutcome::NeedApproval, RimPolicyDecision::NeedApproval),
+            ] {
+                let evidence = rim_policy_evidence(stamp, &outcome, Some(boot_id));
+                assert_eq!(evidence.request, RequestObservation {
+                    trans_id: stamp.trans_id(), epoch: stamp.epoch(),
+                    generation: stamp.generation(), role: observed_role,
+                });
+                assert_eq!(evidence.outcome, observed);
+                assert_eq!(evidence.registration, RimRegistrationObservation::Unverified);
+                assert_eq!(evidence.boot_id, Some(boot_id));
+                let roundtrip: RimPolicyEvidence =
+                    serde_json::from_str(&serde_json::to_string(&evidence).unwrap()).unwrap();
+                assert_eq!(roundtrip, evidence);
+                let unknown_boot = rim_policy_evidence(stamp, &outcome, None);
+                assert!(unknown_boot.boot_id.is_none());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn c6a3b2b_decision_dispatch_rejects_stale_marked_req_without_policy_audit() {

@@ -64,7 +64,7 @@ fn entry(id: &str, denied: bool) -> AuditLogEntry {
                 rule_id: "c5c5e5".into(), matched_file: "test.json".into(),
                 mpa_level_required: 0,
                 decision: if denied { Effect::Deny } else { Effect::Allow },
-                response: None, issued_ticket: None,
+                response: None, issued_ticket: None, rim_policy: None,
             },
             mpa_proof: Default::default(),
         },
