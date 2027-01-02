@@ -34,6 +34,7 @@ use teal_policy_engine::util::ktime_prefix;
 pub mod info_status;
 pub mod info_health;
 pub mod rim;
+pub mod rim_final;
 pub mod rx;
 pub mod tx;
 pub mod session;
@@ -308,6 +309,37 @@ pub enum TealAttr {
     InfoMismatchUnicastFailed = 88,
     RimRole = 89,
     RimGeneration = 90,
+    InfoRimFinalEligible = 91,
+    InfoRimFinalSentOk = 92,
+    InfoRimFinalContextAllocFailed = 93,
+    InfoRimFinalNoReceiver = 94,
+    InfoRimFinalSkbAllocFailed = 95,
+    InfoRimFinalEncodeFailed = 96,
+    InfoRimFinalUnicastFailed = 97,
+    RimFinalVersion = 98,
+    RimFinalEventId = 99,
+    RimFinalStage = 100,
+    RimFinalOutcome = 101,
+    RimFinalReason = 102,
+    RimFinalOrigin = 103,
+    RimFinalRequestedRole = 104,
+    RimFinalPeerRole = 105,
+    RimFinalRoute = 106,
+    RimFinalStageErrno = 107,
+    RimFinalCaptureErrno = 108,
+    RimFinalCandidateDev = 109,
+    RimFinalCandidateIno = 110,
+    RimFinalPeerDev = 111,
+    RimFinalPeerIno = 112,
+    RimFinalSelectionEpoch = 113,
+    RimFinalSelectionGeneration = 114,
+    RimFinalSelectionRxPortid = 115,
+    RimFinalSelectionFlags = 116,
+    RimFinalTerminalGeneration = 117,
+    RimFinalTerminalRxPortid = 118,
+    RimFinalTerminalFlags = 119,
+    RimFinalRealUid = 120,
+    RimFinalThreadPid = 121,
 }
 impl NlAttrType for TealAttr {}
 
@@ -1633,6 +1665,12 @@ fn classify_tracked_message(
                 Ok(req) => Received::Request(Box::new(req)),
                 Err(e) => Received::Malformed(RxKind::Request, format!("{e:#}")),
             },
+            TealCmd::Info if rim_final::has_final_marker(&genl) => {
+                match rim_final::decode(&genl) {
+                    Ok(event) => Received::RimFinal(Box::new(event)),
+                    Err(e) => Received::Malformed(RxKind::Info, format!("{e:#}")),
+                }
+            }
             TealCmd::Info => match parse_info_msg(&genl) {
                 Ok(info) => Received::Info(info),
                 Err(e) => Received::Malformed(RxKind::Info, format!("{e:#}")),
@@ -1707,6 +1745,7 @@ mod tracked_rx_transport_tests {
 // ==========================================
 
 fn parse_req_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealReq> {
+    anyhow::ensure!(!rim_final::has_final_marker(genl_msg), "RIM_FINAL is not a REQ");
     if rim::has_rim_attributes(genl_msg) {
         // Legacy RX and ordinary REQ parsing must never admit marked traffic.
         // Only classify_tracked_message can select the dedicated RIM lane.
@@ -1872,6 +1911,7 @@ fn parse_epoch_mismatch(msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<EpochMism
 
 fn parse_info_msg(genl_msg: &Genlmsghdr<TealCmd, TealAttr>) -> Result<TealInfo> {
     anyhow::ensure!(genl_msg.cmd == TealCmd::Info, "wrong INFO command");
+    anyhow::ensure!(!rim_final::has_final_marker(genl_msg), "RIM_FINAL requires dedicated tracked RX");
     // TLVs are unordered. Find the discriminator before interpreting payload.
     let mut event_type = None;
     for attr in genl_msg.get_attr_handle().iter() {
