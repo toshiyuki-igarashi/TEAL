@@ -115,7 +115,8 @@ enum teal_info_evt {
 
 /* C5e2: count selected observations, not all successful operations.
  * The counters are boot-lifetime and never reset on daemon/epoch changes.
- * Wire order is fixed by INFO_STATUS schema v1.
+ * Counter order is unchanged from INFO_STATUS schema v1; v2 appends
+ * a separate RIM_FINAL group.
  */
 enum teal_info_counter {
     TEAL_INFO_ELIGIBLE = 0,
@@ -128,7 +129,7 @@ enum teal_info_counter {
     TEAL_INFO_COUNTER_COUNT,
 };
 
-#define TEAL_INFO_STATUS_VERSION 1U
+#define TEAL_INFO_STATUS_VERSION 2U
 #define TEAL_INFO_V1_EVT_COUNT 3
 #define TEAL_RIM_FINAL_VERSION 1U
 
@@ -281,9 +282,21 @@ enum teal_nl_attrs {
 };
 #define TEAL_ATTR_MAX (__TEAL_ATTR_MAX - 1)
 
-/* RIM_FINAL outbound-only attributes. 91..97 are reserved for
- * INFO_STATUS v2. Keep the incoming family maxattr/policy unchanged.
+/* INFO_STATUS v2 reply-only attributes. They are never request attributes;
+ * preserve the existing incoming family maxattr/policy and RIM_APPROVE
+ * command boundary at attribute 90.
  */
+enum teal_info_status_reply_attr {
+    TEAL_ATTR_INFO_RIM_FINAL_ELIGIBLE = 91, /* u64 */
+    TEAL_ATTR_INFO_RIM_FINAL_SENT_OK = 92, /* u64 */
+    TEAL_ATTR_INFO_RIM_FINAL_CONTEXT_ALLOC_FAILED = 93, /* u64 */
+    TEAL_ATTR_INFO_RIM_FINAL_NO_RECEIVER = 94, /* u64 */
+    TEAL_ATTR_INFO_RIM_FINAL_SKB_ALLOC_FAILED = 95, /* u64 */
+    TEAL_ATTR_INFO_RIM_FINAL_ENCODE_FAILED = 96, /* u64 */
+    TEAL_ATTR_INFO_RIM_FINAL_UNICAST_FAILED = 97, /* u64 */
+};
+
+/* RIM_FINAL outbound-only event attributes, distinct from INFO_STATUS. */
 enum teal_rim_final_attr {
     TEAL_ATTR_RIM_FINAL_VERSION = 98, /* u16 */
     TEAL_ATTR_RIM_FINAL_EVENT_ID = 99, /* u64 */
@@ -1600,7 +1613,8 @@ static bool teal_ticket_consumption_logged(const struct teal_ticket_add_payload 
             (ticket->audit_flags == 0 && uses == 0));
 }
 
-/* Flat u64 TLVs: contiguous groups in schema-v1 wire order.
+/* Flat u64 TLVs: preserve schema-v1 groups at 68..88 and append
+ * RIM_FINAL at 91..97. Do not encode counters at request attributes 89/90.
  * UNSPEC is reserved exclusively for alignment padding in this reply.
  */
 static int teal_info_put_counters(
@@ -1616,12 +1630,49 @@ static int teal_info_put_counters(
     BUILD_BUG_ON(TEAL_ATTR_INFO_MISMATCH_UNICAST_FAILED !=
                  TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
                  TEAL_INFO_V1_EVT_COUNT * TEAL_INFO_COUNTER_COUNT - 1);
+    BUILD_BUG_ON(TEAL_INFO_RIM_FINAL != TEAL_INFO_V1_EVT_COUNT);
+    BUILD_BUG_ON(TEAL_INFO_EVT_COUNT != TEAL_INFO_V1_EVT_COUNT + 1);
+    BUILD_BUG_ON(TEAL_ATTR_INFO_RIM_FINAL_ELIGIBLE !=
+                 TEAL_ATTR_RIM_GENERATION + 1);
+    BUILD_BUG_ON(TEAL_ATTR_INFO_RIM_FINAL_UNICAST_FAILED !=
+                 TEAL_ATTR_INFO_RIM_FINAL_ELIGIBLE + TEAL_INFO_COUNTER_COUNT - 1);
+    BUILD_BUG_ON(TEAL_ATTR_RIM_FINAL_VERSION !=
+                 TEAL_ATTR_INFO_RIM_FINAL_UNICAST_FAILED + 1);
     for (evt = 0; evt < TEAL_INFO_V1_EVT_COUNT; evt++)
         for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
             if (nla_put_u64_64bit(reply, TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
                                  evt * TEAL_INFO_COUNTER_COUNT + counter,
                                  values[evt][counter], TEAL_ATTR_UNSPEC))
                 return -EMSGSIZE;
+    for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
+        if (nla_put_u64_64bit(reply, TEAL_ATTR_INFO_RIM_FINAL_ELIGIBLE + counter,
+                             values[TEAL_INFO_RIM_FINAL][counter],
+                             TEAL_ATTR_UNSPEC))
+            return -EMSGSIZE;
+    return 0;
+}
+
+/* Encode every mandatory v2 field, including zero-valued counters. The
+ * caller discards the entire reply on failure. No state/INFO accounting.
+ */
+static int teal_info_put_status(
+    struct sk_buff *reply, u32 epoch, u8 ready, u32 rx_portid,
+    u64 generation, u64 begin_ns, u64 end_ns,
+    const u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT])
+{
+    if (nla_put_u16(reply, TEAL_ATTR_INFO_STATUS_VERSION,
+                    TEAL_INFO_STATUS_VERSION) ||
+        nla_put_u32(reply, TEAL_ATTR_EPOCH, epoch) ||
+        nla_put_u8(reply, TEAL_ATTR_RECOVERY_STATE, ready) ||
+        nla_put_u32(reply, TEAL_ATTR_INFO_STATUS_RX_PORTID, rx_portid) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_GENERATION,
+                         generation, TEAL_ATTR_UNSPEC) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_BEGIN_NS,
+                         begin_ns, TEAL_ATTR_UNSPEC) ||
+        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_END_NS,
+                         end_ns, TEAL_ATTR_UNSPEC) ||
+        teal_info_put_counters(reply, values))
+        return -EMSGSIZE;
     return 0;
 }
 
@@ -4147,19 +4198,25 @@ static void teal_info_wire_kunit(struct kunit *test)
     u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT];
     struct sk_buff *skb;
     struct nlattr *attr;
-    int evt, counter, id;
+    int evt, counter, id, rem, count = 0;
+    unsigned int prefix, offset;
+    bool seen[98] = {};
+
+    /* Independently pin v1 IDs and the v2 extension to literal values. */
+    static const int first[] = { 68, 75, 82, 91 };
 
     for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++)
         for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++)
             values[evt][counter] = (1ULL << 40) + evt * 100 + counter;
+    values[TEAL_INFO_RIM_FINAL][TEAL_INFO_CONTEXT_ALLOC_FAILED] = 0;
+    values[TEAL_INFO_RIM_FINAL][TEAL_INFO_UNICAST_FAILED] = U64_MAX;
 
     skb = alloc_skb(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
     KUNIT_ASSERT_NOT_NULL(test, skb);
     KUNIT_EXPECT_EQ(test, teal_info_put_counters(skb, values), 0);
-    for (evt = 0; evt < TEAL_INFO_V1_EVT_COUNT; evt++) {
+    for (evt = 0; evt < TEAL_INFO_EVT_COUNT; evt++) {
         for (counter = 0; counter < TEAL_INFO_COUNTER_COUNT; counter++) {
-            id = TEAL_ATTR_INFO_CONSUMED_ELIGIBLE +
-                 evt * TEAL_INFO_COUNTER_COUNT + counter;
+            id = first[evt] + counter;
             attr = nla_find((const struct nlattr *)skb->data, skb->len, id);
             KUNIT_EXPECT_NOT_NULL(test, attr);
             if (attr) {
@@ -4169,10 +4226,49 @@ static void teal_info_wire_kunit(struct kunit *test)
             }
         }
     }
+    nla_for_each_attr(attr, (struct nlattr *)skb->data, skb->len, rem) {
+        id = nla_type(attr);
+        if (id == TEAL_ATTR_UNSPEC) {
+            KUNIT_EXPECT_EQ(test, nla_len(attr), 0);
+            continue;
+        }
+        KUNIT_EXPECT_TRUE(test, (id >= 68 && id <= 88) ||
+                                (id >= 91 && id <= 97));
+        if (id < 0 || id >= ARRAY_SIZE(seen))
+            continue;
+        KUNIT_EXPECT_FALSE(test, seen[id]);
+        seen[id] = true;
+        count++;
+    }
+    KUNIT_EXPECT_EQ(test, rem, 0);
+    KUNIT_EXPECT_EQ(test, count, 28);
     KUNIT_EXPECT_NULL(test, nla_find((const struct nlattr *)skb->data,
                          skb->len, TEAL_ATTR_RIM_ROLE));
     KUNIT_EXPECT_NULL(test, nla_find((const struct nlattr *)skb->data,
-                         skb->len, 91));
+                         skb->len, TEAL_ATTR_RIM_GENERATION));
+
+    /* Force insufficient space after the old 21 fields have fit.
+     * Restrict tailroom to the aligned prefix before the final TLV.
+     * Even a partially encoded response must return an error.
+     */
+    attr = nla_find((const struct nlattr *)skb->data, skb->len, 97);
+    KUNIT_EXPECT_NOT_NULL(test, attr);
+    if (attr) {
+        prefix = (unsigned char *)attr - skb->data;
+        skb_trim(skb, 0);
+        if (skb_tailroom(skb) >= prefix) {
+            offset = skb_tailroom(skb) - prefix;
+            skb_put(skb, offset);
+            KUNIT_EXPECT_EQ(test, teal_info_put_counters(skb, values),
+                            -EMSGSIZE);
+            KUNIT_EXPECT_NOT_NULL(test, nla_find(
+                         (const struct nlattr *)(skb->data + offset),
+                         skb->len - offset, 88));
+            KUNIT_EXPECT_NULL(test, nla_find(
+                         (const struct nlattr *)(skb->data + offset),
+                         skb->len - offset, 97));
+        }
+    }
     kfree_skb(skb);
 
     skb = alloc_skb(0, GFP_KERNEL);
@@ -4180,6 +4276,84 @@ static void teal_info_wire_kunit(struct kunit *test)
     /* Force the encoder's first TLV to exceed the remaining tailroom. */
     skb_put(skb, skb_tailroom(skb));
     KUNIT_EXPECT_EQ(test, teal_info_put_counters(skb, values), -EMSGSIZE);
+    kfree_skb(skb);
+}
+
+static void teal_c6a3c3c2c_status_kunit(struct kunit *test)
+{
+    u64 values[TEAL_INFO_EVT_COUNT][TEAL_INFO_COUNTER_COUNT] = {};
+    struct sk_buff *skb;
+    struct nlattr *attr;
+    int i, rem, id, count = 0;
+    bool seen[98] = {};
+    static const struct {
+        int id, width;
+        u64 value;
+    } metadata[] = {
+        { TEAL_ATTR_INFO_STATUS_VERSION, sizeof(u16), 2 },
+        { TEAL_ATTR_EPOCH, sizeof(u32), 17 },
+        { TEAL_ATTR_RECOVERY_STATE, sizeof(u8), 0 },
+        { TEAL_ATTR_INFO_STATUS_RX_PORTID, sizeof(u32), 123 },
+        { TEAL_ATTR_INFO_STATUS_GENERATION, sizeof(u64), 1ULL << 40 },
+        { TEAL_ATTR_INFO_STATUS_BEGIN_NS, sizeof(u64), (1ULL << 41) + 1 },
+        { TEAL_ATTR_INFO_STATUS_END_NS, sizeof(u64), (1ULL << 41) + 2 },
+    };
+
+    skb = alloc_skb(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+    KUNIT_ASSERT_NOT_NULL(test, skb);
+    KUNIT_EXPECT_EQ(test, teal_info_put_status(skb, 17, 0, 123,
+                    1ULL << 40, (1ULL << 41) + 1, (1ULL << 41) + 2, values), 0);
+    for (i = 0; i < ARRAY_SIZE(metadata); i++) {
+        attr = nla_find((const struct nlattr *)skb->data, skb->len,
+                          metadata[i].id);
+        KUNIT_EXPECT_NOT_NULL(test, attr);
+        if (!attr)
+            continue;
+        KUNIT_EXPECT_EQ(test, nla_len(attr), metadata[i].width);
+        if (nla_len(attr) != metadata[i].width)
+            continue;
+        switch (metadata[i].width) {
+        case sizeof(u8):
+            KUNIT_EXPECT_EQ(test, (u64)nla_get_u8(attr), metadata[i].value);
+            break;
+        case sizeof(u16):
+            KUNIT_EXPECT_EQ(test, (u64)nla_get_u16(attr), metadata[i].value);
+            break;
+        case sizeof(u32):
+            KUNIT_EXPECT_EQ(test, (u64)nla_get_u32(attr), metadata[i].value);
+            break;
+        case sizeof(u64):
+            KUNIT_EXPECT_EQ(test, nla_get_u64(attr), metadata[i].value);
+            break;
+        }
+    }
+    nla_for_each_attr(attr, (struct nlattr *)skb->data, skb->len, rem) {
+        id = nla_type(attr);
+        if (id == TEAL_ATTR_UNSPEC) {
+            KUNIT_EXPECT_EQ(test, nla_len(attr), 0);
+            continue;
+        }
+        KUNIT_EXPECT_TRUE(test, id > 0 && id < ARRAY_SIZE(seen));
+        if (id <= 0 || id >= ARRAY_SIZE(seen))
+            continue;
+        KUNIT_EXPECT_FALSE(test, seen[id]);
+        seen[id] = true;
+        count++;
+        if ((id >= 68 && id <= 88) || (id >= 91 && id <= 97)) {
+            KUNIT_EXPECT_EQ(test, nla_len(attr), (int)sizeof(u64));
+            if (nla_len(attr) == sizeof(u64))
+                KUNIT_EXPECT_EQ(test, nla_get_u64(attr), (u64)0);
+        }
+    }
+    KUNIT_EXPECT_EQ(test, rem, 0);
+    KUNIT_EXPECT_EQ(test, count, 35); /* 7 metadata + 28 counters */
+    for (i = 68; i <= 97; i++)
+        KUNIT_EXPECT_EQ(test, seen[i], i != 89 && i != 90);
+    skb_trim(skb, 0);
+    skb_put(skb, skb_tailroom(skb));
+    KUNIT_EXPECT_EQ(test, teal_info_put_status(skb, 17, 0, 123,
+                    1ULL << 40, (1ULL << 41) + 1, (1ULL << 41) + 2, values),
+                    -EMSGSIZE);
     kfree_skb(skb);
 }
 
@@ -5398,6 +5572,7 @@ static struct kunit_case teal_approve_epoch_cases[] = {
     KUNIT_CASE(teal_c6a3a_peer_kunit),
     KUNIT_CASE(teal_info_accounting_kunit),
     KUNIT_CASE(teal_info_wire_kunit),
+    KUNIT_CASE(teal_c6a3c3c2c_status_kunit),
     KUNIT_CASE(teal_c5b5c_abstract_scope_kunit),
     KUNIT_CASE(teal_c4b_ticket_info_snapshot_kunit),
     KUNIT_CASE(teal_approve_epoch_status_kunit),
@@ -5892,18 +6067,8 @@ static int teal_nl_recv_info_status(struct sk_buff *skb, struct genl_info *info)
                             TEAL_CMD_INFO_STATUS);
     if (!hdr)
         goto out_free;
-    if (nla_put_u16(reply, TEAL_ATTR_INFO_STATUS_VERSION,
-                    TEAL_INFO_STATUS_VERSION) ||
-        nla_put_u32(reply, TEAL_ATTR_EPOCH, epoch) ||
-        nla_put_u8(reply, TEAL_ATTR_RECOVERY_STATE, ready) ||
-        nla_put_u32(reply, TEAL_ATTR_INFO_STATUS_RX_PORTID, rx_portid) ||
-        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_GENERATION,
-                         generation, TEAL_ATTR_UNSPEC) ||
-        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_BEGIN_NS,
-                         begin_ns, TEAL_ATTR_UNSPEC) ||
-        nla_put_u64_64bit(reply, TEAL_ATTR_INFO_STATUS_END_NS,
-                         end_ns, TEAL_ATTR_UNSPEC) ||
-        teal_info_put_counters(reply, values)) {
+    if (teal_info_put_status(reply, epoch, ready, rx_portid,
+                              generation, begin_ns, end_ns, values)) {
         genlmsg_cancel(reply, hdr);
         goto out_free;
     }
